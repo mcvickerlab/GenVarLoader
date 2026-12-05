@@ -31,7 +31,7 @@ This benchmark passes `parallel` directly to Rust to test the hypothesis properl
 
 ## Machine
 
-- `nproc`/`os.cpu_count()`: 120, shared with other jobs; CPU: INTEL(R) XEON(R) PLATINUM 8562Y+.
+- `os.cpu_count()` (recorded in `results.csv`): 128; shell `nproc` (affinity-limited) reported 120. Shared with other jobs. CPU: INTEL(R) XEON(R) PLATINUM 8562Y+.
 - Load average (1 min) was high and uncontrolled: 50.9 to 59.8 during the sweep
   (`uptime` before: 62.43, after: 50.89). Treat absolute numbers at T=16/32 with caution.
 
