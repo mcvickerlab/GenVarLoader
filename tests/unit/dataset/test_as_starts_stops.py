@@ -57,3 +57,15 @@ def test_non_int64_converted():
 def test_single_offset_gives_zero_rows():
     r = _as_starts_stops(np.array([0], dtype=np.int64))
     assert r.shape == (2, 0)
+
+
+def test_empty_1d_gives_zero_rows():
+    r = _as_starts_stops(np.array([], dtype=np.int64))
+    assert r.shape == (2, 0)
+
+
+def test_2d_non_int64_converted():
+    o = np.array([[0, 2, 5], [2, 5, 9]], dtype=np.int32)
+    r = _as_starts_stops(o)
+    assert r.dtype == np.int64
+    np.testing.assert_array_equal(r, o)

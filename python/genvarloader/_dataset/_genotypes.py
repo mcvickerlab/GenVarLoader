@@ -22,6 +22,8 @@ def _as_starts_stops(offsets: NDArray[np.integer]) -> NDArray[np.int64]:
         For 1-D int64 input, a read-only zero-copy strided view whose two rows
         overlap (row 0 is ``offsets[:-1]``, row 1 is ``offsets[1:]``). For 2-D
         int64 input, the input itself. Other dtypes are converted to int64 (copy).
+        The 1-D result aliases the input, so the input must not be mutated
+        while the view is live.
     """
     o = np.asarray(offsets)
     if o.dtype != np.int64:

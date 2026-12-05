@@ -1335,10 +1335,8 @@ class Svar1Haps(Haps[_H]):
             regions=np.ascontiguousarray(regions, np.int32),
             shifts=np.ascontiguousarray(shifts, np.int32),
             geno_offset_idx=np.ascontiguousarray(geno_idx, np.int64),
-            # Materialized once per batch rather than once per track: it is
-            # (2, regions*samples*ploidy). Dataset-scoped in principle, but
-            # caching it on the reconstructor would pin a per-sample-scale
-            # array for the dataset's lifetime.
+            # Zero-copy read-only (2, n) view over the dataset's offsets
+            # (no per-batch copy), so it is cheap to build here once per batch.
             geno_offsets=_as_starts_stops(self.genotypes.offsets),
             out_offsets=np.ascontiguousarray(out_offsets, np.int64),
             track_offsets=np.ascontiguousarray(
@@ -1664,9 +1662,9 @@ class _Svar1TrackRealigner:
     """SVAR1 :class:`TrackRealigner`: one fused FFI crossing per track.
 
     Every array here is FFI-ready, so the per-track :meth:`fill` does no
-    conversion work that does not depend on the track. ``geno_offsets`` in
-    particular is ``(2, regions*samples*ploidy)``; materializing it once per
-    track instead of once per batch was measurably wasteful.
+    conversion work that does not depend on the track. ``geno_offsets`` is a
+    zero-copy read-only ``(2, n)`` view over the dataset's offsets (from
+    ``_as_starts_stops``), so there is no per-batch copy.
     """
 
     haps: "Svar1Haps"
