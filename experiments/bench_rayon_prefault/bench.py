@@ -7,12 +7,13 @@ Rayon speedup. `parallel` is passed as a literal bool straight to Rust, bypassin
 
 import argparse
 import os
+import resource
 import time
 from pathlib import Path
 
 import numpy as np
 
-COLUMNS = "threads,kernel,alloc,parallel,batch,length,total_bytes,min_ms,median_ms,gbps,loadavg1,nproc"
+COLUMNS = "threads,kernel,alloc,parallel,batch,length,total_bytes,min_ms,median_ms,gbps,loadavg1,nproc,minflt_per_rep"
 
 
 def main():
@@ -108,11 +109,13 @@ def main():
         for _ in range(a.warmup):
             fn()
         ts = []
+        f0 = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
         for _ in range(a.reps):
             t0 = time.perf_counter_ns()
             fn()
             ts.append(time.perf_counter_ns() - t0)
-        return np.array(ts)
+        f1 = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
+        return np.array(ts), (f1 - f0) / a.reps
 
     prefault = np.empty(total, np.uint8)
     prefault[:] = 0
@@ -139,14 +142,17 @@ def main():
         if new:
             f.write(COLUMNS + "\n")
         for kernel, alloc, par, fn in configs:
-            ts = time_fn(fn)
+            load = os.getloadavg()[0]
+            ts, minflt = time_fn(fn)
             mn = ts.min()
             f.write(
                 f"{a.threads},{kernel},{alloc},{par},{a.batch},{length},{total},"
                 f"{mn / 1e6:.4f},{np.median(ts) / 1e6:.4f},{total / mn:.4f},"
-                f"{os.getloadavg()[0]:.2f},{os.cpu_count()}\n"
+                f"{load:.2f},{os.cpu_count()},{minflt:.1f}\n"
             )
-            print(kernel, alloc, par, f"min {mn / 1e6:.3f} ms")
+            print(
+                kernel, alloc, par, f"min {mn / 1e6:.3f} ms", f"minflt/rep {minflt:.1f}"
+            )
 
 
 if __name__ == "__main__":
