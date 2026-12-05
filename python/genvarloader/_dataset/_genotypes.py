@@ -11,14 +11,27 @@ from .._threads import should_parallelize
 
 
 def _as_starts_stops(offsets: NDArray[np.integer]) -> NDArray[np.int64]:
-    """Normalize offsets to a contiguous (2, n) int64 starts/stops array.
+    """Normalize offsets to a (2, n) int64 starts/stops array without copying.
 
     Accepts 1-D (n+1,) or 2-D (2, n) offsets. Both backends consume this single form.
+
+    Args:
+        offsets: 1-D offsets of length n+1, or 2-D starts/stops of shape (2, n).
+
+    Returns:
+        For 1-D int64 input, a read-only zero-copy strided view whose two rows
+        overlap (row 0 is ``offsets[:-1]``, row 1 is ``offsets[1:]``). For 2-D
+        int64 input, the input itself. Other dtypes are converted to int64 (copy).
     """
     o = np.asarray(offsets)
+    if o.dtype != np.int64:
+        o = o.astype(np.int64)
     if o.ndim == 1:
-        return np.ascontiguousarray(np.stack([o[:-1], o[1:]]), dtype=np.int64)
-    return np.ascontiguousarray(o, dtype=np.int64)
+        s = o.strides[0]
+        return np.lib.stride_tricks.as_strided(
+            o, shape=(2, max(len(o) - 1, 0)), strides=(s, s), writeable=False
+        )
+    return o
 
 
 def get_diffs_sparse(
