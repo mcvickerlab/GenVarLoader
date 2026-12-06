@@ -337,7 +337,10 @@ Optional (`pip install genvarloader[gpu]`: torch>=2, triton>=3; `import genvarlo
 - `VarWindowOpt(build="deferred")` / `with_settings(flank_build="deferred")`: `ds[...]` returns a picklable CPU `gvl.WindowPayload` (needs neither torch nor triton). Flank-token deferral applies only when `flank_length` and a token LUT are set; otherwise output is eager.
 - `VarWindowOpt(device="cuda:0")` / `with_settings(flank_device="cuda:0")`: `ds[...]` builds on the device and returns device-backed outputs.
 - `payload.to_device(gpu_ref)` == `gvl.build_windows(payload, gpu_ref)`; `gpu_ref = gvl.GpuReference.from_reference(ds.reference, "cuda:0")` (~0.8 GB device for hg38; packed cache `twobit-v1.npz` next to the `.gvlfa` cache).
-- `ds.to_dataloader(device="cuda:0")` returns a DataLoader-like iterable; workers build CPU payloads (a user `transform` receives `WindowPayload`, not tensors) and the main-process iterator converts them.
+- `ds.to_dataloader(device="cuda:0")` returns a DataLoader-like iterable; workers build CPU payloads (a user `transform` receives `WindowPayload`, not tensors) and the main-process iterator converts them (payloads inside tuple/namedtuple/list/dict batches too).
+- Batched indexing `ds[r_idxs, s_idxs]` returns ONE `WindowPayload` per batch: with a plain torch `DataLoader` use `batch_size=None` + `sampler=td.BatchSampler(...)` over `ds.to_torch_dataset(False, None)` (or a custom `collate_fn`), then `payload.to_device(gpu_ref)` in the main process.
+- Without the extra, any device request (`VarWindowOpt(device=)`, `flank_device=`, `to_dataloader(device=)`, `GpuReference.from_reference`, `to_device`/`build_windows`) raises `ImportError` naming `genvarloader[gpu]` at setting time; `build="deferred"` alone does not.
+- When it pays off: large batches (thousands+ variants per batch) and/or large `flank_length`. At ~hundreds of variants per batch it can be slower end-to-end (fixed ~0.25–0.35 ms host cost per batch). Numbers: `experiments/bench_gpu_windows/README.md`.
 
 ```python
 opt = gvl.VarWindowOpt(flank_length=128, token_alphabet=b"ACGT", unknown_token=4, build="deferred")

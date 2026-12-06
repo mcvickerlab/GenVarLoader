@@ -125,6 +125,16 @@ so no scaling from chr21/22 was needed.
   the CPU takes ~27 s; with the default `cache=True` it is written once as
   `twobit-v1.npz` in the `.gvlfa` directory and reused.
 
+## Single-process caveat
+
+This benchmark is single-process: both paths run `ds[...]` and the device step
+in one process, back to back. With DataLoader workers (`num_workers > 0`) the
+two parts land on different processes. `ds[...]` runs in the workers, so the
+deferred path also cuts worker CPU time: 0.54 ms per deferred `ds[...]` versus
+2.37 ms eager at 14,835 variants / L=128 (the `getitem` column above). The
+device step (`to_device`) is serial main-process cost on every batch, so its
+fixed ~0.25-0.35 ms floor is paid once per batch on the training-loop thread.
+
 ## Where the GPU time goes (not tuned here)
 
 The kernels themselves are fast (9-117 us). The per-call floor of

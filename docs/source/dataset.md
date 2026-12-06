@@ -194,7 +194,9 @@ Install the extra (`torch>=2`, `triton>=3`):
 pip install genvarloader[gpu]
 ```
 
-Importing `genvarloader` never imports torch or triton, and `build="deferred"` (the CPU payload) needs neither.
+Importing `genvarloader` never imports torch or triton, and `build="deferred"` (the CPU payload) needs neither. Asking for a device build without the extra (a `device` on `VarWindowOpt`, `flank_device`, `to_dataloader(device=)`, `GpuReference.from_reference`, or `payload.to_device`) raises an `ImportError` naming `genvarloader[gpu]` right away.
+
+The GPU path pays off for large batches (thousands or more variants per batch) and/or long flanks (large `flank_length`). At around a few hundred variants per batch it can be slower end-to-end than the CPU path, because each batch carries a fixed host-side cost of about 0.25–0.35 ms. See `experiments/bench_gpu_windows/README.md` for measurements.
 
 The flow has two steps: (1) the dataset returns a CPU `WindowPayload` instead of the window output, and (2) `payload.to_device(gpu_ref)` (equivalently `gvl.build_windows(payload, gpu_ref)`) builds the tokens on the device using a `GpuReference`.
 
@@ -217,23 +219,29 @@ for batch in dl:
 
 ### With your own DataLoader
 
-Set `build="deferred"` so `ds[...]` returns a `WindowPayload`, then finish the build yourself.
+Set `build="deferred"` so `ds[...]` returns a `WindowPayload`, then finish the build yourself. Indexing with a whole batch of instances (`ds[region_idxs, sample_idxs]`) already returns one `WindowPayload` for the batch, so a plain torch `DataLoader` must not collate per-instance items: pass `batch_size=None` and a `BatchSampler` as the `sampler` (or supply your own `collate_fn`). Then call `payload.to_device(gpu_ref)` in the main process, e.g. in the training loop.
 
 ```python
+import torch.utils.data as td
+
 opt = gvl.VarWindowOpt(
     flank_length=128, token_alphabet=b"ACGT", unknown_token=4, build="deferred"
 )
 ds = ds.with_output_format("flat").with_seqs("variant-windows", opt)
 
 gpu_ref = gvl.GpuReference.from_reference(ds.reference, "cuda:0")
-dl = ds.to_dataloader(batch_size=32, num_workers=4)  # yields WindowPayload batches
-for payload in dl:
+tds = ds.to_torch_dataset(return_indices=False, transform=None)
+sampler = td.BatchSampler(td.RandomSampler(tds), batch_size=32, drop_last=False)
+dl = td.DataLoader(tds, batch_size=None, sampler=sampler, num_workers=4)
+for payload in dl:  # one WindowPayload per batch, built in the workers
     win = payload.to_device(gpu_ref)  # same as gvl.build_windows(payload, gpu_ref)
 ```
 
+`ds.to_dataloader(batch_size=32, num_workers=4)` (without `device=`) sets up the same batch sampling and also yields one `WindowPayload` per batch.
+
 For ride-along flank tokens the equivalent setting is `with_settings(flank_build="deferred")`. Deferral applies only when `flank_length` and a token lookup table (`token_alphabet` + `unknown_token`) are set; otherwise the output is eager.
 
-`GpuReference` holds the genome 2-bit packed on the device (about 0.8 GB for hg38; host packing peaks at about 0.5 GB). The packed form is cached as `twobit-v1.npz` next to the `.gvlfa` reference cache. `gvl.GpuReference.from_reference(ref, device)` builds one; the `device=` paths reuse a process-wide cache so the genome is packed and uploaded once per device.
+`GpuReference` holds the genome 2-bit packed on the device (about 0.8 GB for hg38; packing it the first time takes about 1.2 GB of host memory beyond the reference itself). The packed form is cached as `twobit-v1.npz` next to the `.gvlfa` reference cache. `gvl.GpuReference.from_reference(ref, device)` builds one; the `device=` paths reuse a process-wide cache so the genome is packed and uploaded once per device.
 
 ### Restrictions (v1)
 

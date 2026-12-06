@@ -113,3 +113,11 @@ The reference layout must already serve all three.
 - Exact module layout: a new `python/genvarloader/_gpu/` package is suggested.
 - Where the packed reference cache is written. A sibling file in the `.gvlfa/` directory with a format version is suggested.
 - Internal names, and whether the payload is a dataclass or a dict.
+
+## Deviations as built
+
+Recorded after the final whole-branch review; the shipped code differs from the text above in these deliberate ways.
+
+- **`reshape` / `squeeze` work on device-backed objects.** Goal 3 lists them among the numpy helpers that raise on device-backed objects. As built they only rewrite `.shape` metadata and pass the buffers through untouched, so they are allowed on device objects (no host copy, no tensor op). `to_ragged`, `__getitem__` slicing, `fill_empty_groups` and `reverse_masked` still raise `TypeError`.
+- **Fixed BLOCK, no `@triton.autotune`.** Constraints call for `@triton.autotune` with a short config list. As built, `build_windows` picks `BLOCK = next_power_of_2(longest output row)`, clamped to `[16, 512]`, per launch. Autotuning on variable batch shapes would re-benchmark on new keys during training; the kernels are memory-bound gathers where the fixed choice was sufficient for parity and the measured speedups.
+- **Benchmark outcome** (`experiments/bench_gpu_windows/README.md`). Window build with the payload on device: 15x at 4096 variants / L=128 and 26-27x at 16,384 variants, but under 10x at smaller sizes. Net end-to-end gain was **missed** at small batches: 0.51x-0.63x at ~350 variants and 0.86x at ~4096 variants / L=16, because `to_device` has a fixed ~0.25-0.35 ms host cost per batch (pinned staging plus per-output launches). It wins at 4096 / L=128 (1.75x) and the whole 14.8k-variant dataset (1.21x at L=16, 2.95x at L=128). The feature therefore ships **opt-in** (default `build="eager"`, `device=None`), documented as paying off only for large batches and/or long flanks, with the host-cost reduction (reused pinned staging buffer, fused launches, CUDA graphs) left as a performance follow-up.
