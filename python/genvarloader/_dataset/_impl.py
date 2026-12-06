@@ -1140,6 +1140,11 @@ class Dataset:
             case Ref():
                 return ["reference"]
             case Haps():
+                from ._svar3_haps import Svar3Haps
+
+                if isinstance(self._seqs, Svar3Haps):
+                    # .svar3 supports haplotype output only (see _svar3_haps).
+                    return ["reference", "haplotypes"]
                 return [
                     "reference",
                     "haplotypes",
@@ -1170,7 +1175,7 @@ class Dataset:
             seq_type = None
         else:
             seqs = self._available_sequences
-            if self.sequence_type is not None:
+            if self.sequence_type in seqs:
                 seqs[seqs.index(self.sequence_type)] = f"[{self.sequence_type}]"
             seq_type = " ".join(seqs)
 

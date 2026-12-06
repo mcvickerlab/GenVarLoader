@@ -122,6 +122,8 @@ SparseVar3.from_vcf("cohort.svar3", "normed.bcf", reference="ref.fa", ploidy=2)
 gvl.write(path="cohort.gvl", bed="tiling_windows.bed", variants="cohort.svar3")
 ```
 
+Building a `.svar3` store needs a `genoray` that has `SparseVar3`, which is not on PyPI yet: install `genoray` from git until it is released. Writing and reading `.svar3`-backed datasets works with the released `genoray`, since gvl reads the store through its own compiled reader.
+
 `gvl.write` writes no genotype cache for a `.svar3` source. It only computes the extended end of each region (so deletions cannot leave a haplotype shorter than the region) and writes `genotypes/svar3_meta.json`. The haplotypes are then queried from the store on every read. The dataset stores a back-reference to the store in `metadata.json`, so the store must stay reachable when you call [`gvl.Dataset.open()`](api.md#genvarloader.Dataset.open). Override its location with `svar3=`. The store is found in this order: the `svar3=` argument, the recorded relative path, the recorded absolute path, then a single sibling `*.svar3`.
 
 A `.svar3`-backed dataset supports:
@@ -129,7 +131,7 @@ A `.svar3`-backed dataset supports:
 - `with_seqs("haplotypes")`, plain and spliced, with every `output_length` mode, jitter, `rc_neg`, and sample subsets, given a `reference`.
 - Output byte-identical to a `.svar`-backed dataset of the same data.
 
-A `.svar3` dataset needs `reference=` at open time. Without one, the default view is `"variants"`, which `.svar3` does not support, so indexing raises `NotImplementedError` ("with_seqs('variants') / 'variant-windows' is not supported for SVAR3"). Opening still succeeds and logs a no-reference warning. If the dataset also holds tracks, the default haplotype view with tracks raises, so call `with_seqs("reference")` or `with_seqs(None)` before `with_tracks(...)`.
+A `.svar3` dataset needs `reference=` at open time. Without one, opening still succeeds and logs a no-reference warning, but indexing raises `ValueError` ("SVAR3 (.svar3) datasets need reference= at Dataset.open"). If the dataset also holds tracks, the default haplotype view with tracks raises, so call `with_seqs("reference")` or `with_seqs(None)` before `with_tracks(...)`.
 
 These raise `NotImplementedError` in this version:
 
@@ -139,6 +141,7 @@ These raise `NotImplementedError` in this version:
 - Any non-default `var_fields`
 - `min_af` / `max_af` filtering
 - Splicing with `var_filter="exonic"`
+- `gvl.concat`
 
 `extend_to_length=False` raises `ValueError` for a `.svar3` source. `Dataset.n_variants()` returns zeros, as it does for `.svar2`.
 

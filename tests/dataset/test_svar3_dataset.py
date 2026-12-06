@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -471,3 +472,117 @@ def test_svar3_spliced_is_exon_concatenation(spliced_written, src, rc_neg):
             for p in range(2):
                 want = b"".join(bytes(np.asarray(e[p])) for e in exons)
                 assert bytes(np.asarray(got[p])) == want, (tid, s, p)
+
+
+def test_svar3_exonic_filter_raises(spliced_written, src):
+    _, ref = src
+    _, p3 = spliced_written
+    ds = gvl.Dataset.open(
+        p3,
+        reference=ref,
+        splice_info=("transcript_id", "exon_number"),
+        var_filter="exonic",
+    )
+    with pytest.raises(NotImplementedError, match="SVAR3"):
+        ds.with_seqs("haplotypes")[0, 0]
+
+
+# ---- review follow-ups ----
+
+
+def test_svar3_chr_stripped_bed_matches_svar1(stores, src, tmp_path):
+    """A BED without the store's ``chr`` prefix reads byte-identical to SVAR1."""
+    from genoray import SparseVar
+
+    svar1, svar3 = stores
+    _, ref = src
+    bed = _BED.with_columns(pl.col("chrom").str.strip_prefix("chr"))
+    p1, p3 = tmp_path / "svar1.gvl", tmp_path / "svar3.gvl"
+    gvl.write(p1, bed, variants=SparseVar(svar1), max_jitter=_MAX_JITTER)
+    gvl.write(p3, bed, variants=svar3, max_jitter=_MAX_JITTER)
+    ds1, ds3 = _open_pair((p1, p3), ref)
+    ds1 = _configure(ds1, 50, _MAX_JITTER, False, True)
+    ds3 = _configure(ds3, 50, _MAX_JITTER, False, True)
+    for _ in range(2):
+        _assert_same(ds1[:, :], ds3[:, :])
+
+
+def test_svar3_runtime_needs_no_python_sparsevar3(
+    written, stores, src, tmp_path, monkeypatch
+):
+    """``gvl.write`` and ``Dataset.open`` read ``.svar3`` without ``genoray.SparseVar3``.
+
+    Released genoray has no ``SparseVar3``; gvl reads the store through its own
+    compiled ``Svar3Store``. Building the store (the fixture) is the only step
+    that needs the Python class.
+    """
+    import genoray
+
+    _, svar3 = stores
+    _, ref = src
+    _, p3_ref = written
+    want = gvl.Dataset.open(p3_ref, reference=ref).with_seqs("haplotypes")[:, :]
+
+    # genoray resolves SparseVar3 lazily (PEP 562): drop any cached attribute and
+    # make its module unimportable, as on a released genoray without SVAR3.
+    monkeypatch.delattr(genoray, "SparseVar3", raising=False)
+    monkeypatch.setitem(sys.modules, "genoray._svar3", None)
+    with pytest.raises(ImportError):
+        from genoray import SparseVar3  # noqa: F401
+
+    p3 = tmp_path / "svar3.gvl"
+    gvl.write(p3, _BED, variants=svar3, max_jitter=_MAX_JITTER)
+    np.testing.assert_array_equal(
+        np.load(p3 / "regions.npy"), np.load(p3_ref / "regions.npy")
+    )
+    got = gvl.Dataset.open(p3, reference=ref).with_seqs("haplotypes")[:, :]
+    _assert_same(want, got)
+
+
+def test_svar3_write_accepts_sparsevar3_instance(written, stores, tmp_path):
+    from genoray import SparseVar3
+
+    _, svar3 = stores
+    _, p3_ref = written
+    p3 = tmp_path / "svar3.gvl"
+    gvl.write(p3, _BED, variants=SparseVar3(svar3), max_jitter=_MAX_JITTER)
+    np.testing.assert_array_equal(
+        np.load(p3 / "regions.npy"), np.load(p3_ref / "regions.npy")
+    )
+
+
+def test_svar3_haplotype_lengths_respect_unsupported_guard(written, src):
+    _, ref = src
+    _, p3 = written
+    ds = gvl.Dataset.open(p3, reference=ref, min_af=0.1)
+    with pytest.raises(NotImplementedError, match="SVAR3"):
+        ds.haplotype_lengths()
+    from genvarloader._dataset._svar3_haps import Svar3Haps
+
+    seqs = ds._seqs
+    assert isinstance(seqs, Svar3Haps)
+    regions = np.load(p3 / "regions.npy")[:2]
+    with pytest.raises(NotImplementedError, match="SVAR3"):
+        seqs.haplotype_lengths_for_plan(np.arange(2), regions)
+
+
+def test_svar3_no_reference_raises_actionable(written):
+    _, p3 = written
+    ds = gvl.Dataset.open(p3)
+    with pytest.raises(ValueError, match="reference="):
+        ds[0, 0]
+    str(ds)  # the repr must not fail on the no-reference default view
+
+
+def test_svar3_repr_lists_supported_kinds(written, src):
+    _, ref = src
+    _, p3 = written
+    ds = gvl.Dataset.open(p3, reference=ref).with_seqs("haplotypes")
+    assert "Sequence type: reference [haplotypes]\n" in str(ds)
+
+
+def test_svar3_concat_not_supported(written, tmp_path):
+    _, p3 = written
+    with pytest.raises(NotImplementedError, match="SVAR3"):
+        gvl.concat(tmp_path / "cat.gvl", [p3, p3], axis="regions")
+    assert not (tmp_path / "cat.gvl").exists()

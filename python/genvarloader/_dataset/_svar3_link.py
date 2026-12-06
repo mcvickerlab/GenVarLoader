@@ -12,7 +12,12 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from typing import TYPE_CHECKING
+
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from ..genvarloader import Svar3Store
 
 
 class Svar3Fingerprint(BaseModel):
@@ -28,26 +33,31 @@ class Svar3Link(BaseModel):
     fingerprint: Svar3Fingerprint
 
 
-def _svar3_store_fingerprint(store_path: Path) -> Svar3Fingerprint:
+def _svar3_store_fingerprint(
+    store_path: Path, store: "Svar3Store | None" = None
+) -> Svar3Fingerprint:
     """Read the content fingerprint of the ``.svar3`` store at ``store_path``.
+
+    Reads through gvl's compiled Rust ``Svar3Store``, so it needs no Python
+    ``genoray.SparseVar3``.
 
     Args:
         store_path: Path to the ``.svar3`` store.
+        store: An open handle on that store, opened for every store contig, to
+            reuse. Opened here when None.
 
     Returns:
         The store's sample names, ploidy, contig names (store order), and the
         number of site ids on each contig.
     """
-    from genoray import SparseVar3
+    if store is None:
+        from ..genvarloader import Svar3Store
 
-    from ..genvarloader import Svar3Store
-
-    sv = SparseVar3(store_path)
-    contigs = list(sv.contigs)
-    store = Svar3Store(str(store_path), contigs)
+        store = Svar3Store(str(store_path))
+    contigs = list(store.store_contigs())
     return Svar3Fingerprint(
-        samples=list(sv.available_samples),
-        ploidy=int(sv.ploidy),
+        samples=list(store.samples()),
+        ploidy=int(store.ploidy()),
         contigs=contigs,
         n_sites={c: int(store.n_sites(c)) for c in contigs},
     )
@@ -91,16 +101,19 @@ def _resolve_svar3(
     )
 
 
-def _verify_svar3_fingerprint(store_path: Path, link: Svar3Link | None) -> None:
+def _verify_svar3_fingerprint(
+    store_path: Path, link: Svar3Link | None, store: "Svar3Store | None" = None
+) -> None:
     """Compare the recorded fingerprint against the resolved svar3 store.
 
-    No-op when ``link`` is None. Raises ValueError on mismatch.
+    No-op when ``link`` is None. Raises ValueError on mismatch. ``store``, if
+    given, is an open handle (on every store contig) to reuse.
     """
     if link is None:
         return
 
     exp = link.fingerprint
-    obs = _svar3_store_fingerprint(store_path)
+    obs = _svar3_store_fingerprint(store_path, store)
     if obs == exp:
         return
 
@@ -132,12 +145,16 @@ def _verify_svar3_fingerprint(store_path: Path, link: Svar3Link | None) -> None:
     )
 
 
-def make_svar3_link(gvl_path: Path, store: Path) -> Svar3Link:
+def make_svar3_link(
+    gvl_path: Path, store: Path, handle: "Svar3Store | None" = None
+) -> Svar3Link:
     """Build a :class:`Svar3Link` recording the on-disk relationship between a gvl dataset and the ``.svar3`` store it reads from.
 
     Args:
         gvl_path: Path to the gvl dataset directory.
         store: Path to the ``.svar3`` store the dataset links to.
+        handle: An open handle on that store (every store contig) to reuse for
+            the fingerprint. Opened here when None.
 
     Returns:
         Svar3Link: Relative/absolute paths to the store plus its content
@@ -148,5 +165,5 @@ def make_svar3_link(gvl_path: Path, store: Path) -> Svar3Link:
     return Svar3Link(
         relative_path=os.path.relpath(resolved, start=gvl_path).replace(os.sep, "/"),
         absolute_path=str(resolved),
-        fingerprint=_svar3_store_fingerprint(resolved),
+        fingerprint=_svar3_store_fingerprint(resolved, handle),
     )

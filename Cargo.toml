@@ -22,9 +22,10 @@ seqpro-core = "0.1"
 # genoray crates are pulled straight from GitHub (no crates.io publish). Cargo finds
 # each package by name inside the repo — no in-repo path is given or needed. Bump `rev`
 # to pull newer genoray code; both crates must share the same rev (one clone, one repo).
-# Currently rev d6b4fc6 (genoray 6.1.0+, adds the SVAR3 reader + site ids). Keep this rev in step with the `genoray` Python pin: the Rust
-# code here reads svar2 stores that the Python package writes, so a format change that
-# lands in one and not the other is invisible until it corrupts a read.
+# Currently rev d6b4fc6 (genoray 6.1.0+, adds the SVAR3 reader + site ids).
+# The Rust code here reads svar2/svar3 stores that genoray's Python package writes,
+# so check on any bump that the released genoray (runtime pin) still writes stores
+# this rev reads. The test envs' git genoray pin (pixi.toml) uses this same rev.
 # `default-features = false` selects genoray's query-only core; since 4.0.1 that also
 # excludes `tracing`/`tracing-subscriber`, which are gated behind its `conversion`
 # feature (d-laub/genoray#165).

@@ -1,4 +1,5 @@
 import errno
+from dataclasses import dataclass
 import gc
 import json
 import shutil
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
     from .._ragged import RaggedIntervals
     from ._impl import Dataset
     from genoray import SparseVar3
+    from ..genvarloader import Svar3Store
 
 import numpy as np
 import polars as pl
@@ -251,13 +253,16 @@ def write(
                     elif variants.is_dir() and variants.suffix == ".svar2":
                         variants = SparseVar2(variants)
                     elif variants.is_dir() and variants.suffix == ".svar3":
-                        from genoray import SparseVar3
-
-                        variants = SparseVar3(variants)
+                        variants = _Svar3Source.open(variants)
                     else:
                         raise ValueError(
                             f"File {variants} has an unrecognized file extension. Please provide either a VCF or PGEN file.`"
                         )
+
+                elif _is_svar3(variants):
+                    # Read a SparseVar3 instance through gvl's own Rust store
+                    # handle, like a path, so both share one code path.
+                    variants = _Svar3Source.open(Path(variants.path))
 
                 if available_samples is None:
                     available_samples = set(variants.available_samples)
@@ -367,7 +372,7 @@ def write(
                         effective_max_mem,
                     )
                     metadata["svar2_link"] = _svar2_link
-                elif _is_svar3(variants):
+                elif isinstance(variants, _Svar3Source):
                     gvl_bed, _svar3_link = _write_from_svar3(
                         path, gvl_bed, variants, samples, extend_to_length
                     )
@@ -1110,6 +1115,49 @@ def _write_from_svar(
     ), svar_link
 
 
+@dataclass(frozen=True)
+class _Svar3Source:
+    """A ``.svar3`` variant source, read through gvl's compiled Rust ``Svar3Store``.
+
+    Writing a ``.svar3``-backed dataset needs no Python ``genoray.SparseVar3``
+    (absent from released genoray): samples, ploidy, contigs and per-contig
+    site counts all come from this handle.
+    """
+
+    path: Path
+    store: "Svar3Store"
+    """Handle on every store contig (readers open lazily)."""
+
+    @classmethod
+    def open(cls, path: Path) -> "_Svar3Source":
+        """Open the ``.svar3`` store at ``path``.
+
+        Args:
+            path: The ``.svar3`` store directory.
+
+        Returns:
+            The source.
+        """
+        from ..genvarloader import Svar3Store
+
+        return cls(path=path, store=Svar3Store(str(path)))
+
+    @property
+    def available_samples(self) -> list[str]:
+        """Store sample names, in store order."""
+        return list(self.store.samples())
+
+    @property
+    def ploidy(self) -> int:
+        """The store's ploidy."""
+        return int(self.store.ploidy())
+
+    @property
+    def contigs(self) -> list[str]:
+        """The store's contig names, in store order."""
+        return list(self.store.store_contigs())
+
+
 def _is_svar3(variants: object) -> bool:
     """Whether ``variants`` is a :class:`genoray.SparseVar3`.
 
@@ -1126,7 +1174,7 @@ def _is_svar3(variants: object) -> bool:
 def _write_from_svar3(
     path: Path,
     bed: pl.DataFrame,
-    svar3: "SparseVar3",
+    svar3: _Svar3Source,
     samples: list[str],
     extend_to_length: bool,
 ) -> tuple[pl.DataFrame, Svar3Link]:
@@ -1160,12 +1208,13 @@ def _write_from_svar3(
             "Use a .svar/VCF/PGEN source if you need un-extended haplotypes."
         )
 
-    from ..genvarloader import Svar3Store, svar3_max_ends
+    from ..genvarloader import svar3_max_ends
 
-    store_path = Path(svar3.path)
-    store_samples = list(svar3.available_samples)
-    ploidy = int(svar3.ploidy)
-    store_contigs = list(svar3.contigs)
+    store_path = svar3.path
+    store = svar3.store
+    store_samples = svar3.available_samples
+    ploidy = svar3.ploidy
+    store_contigs = svar3.contigs
 
     s2i_map = {s: i for i, s in enumerate(store_samples)}
     if len(s2i_map) != len(store_samples):
@@ -1187,7 +1236,6 @@ def _write_from_svar3(
         if sc is not None:
             contig_map[c] = sc
 
-    store = Svar3Store(str(store_path), sorted(set(contig_map.values())))
     required, optional = store.features()
 
     out_dir = path / "genotypes"
@@ -1230,7 +1278,7 @@ def _write_from_svar3(
     pbar.close()
 
     return bed.with_columns(chromEnd=pl.Series(max_ends)), make_svar3_link(
-        path, store_path
+        path, store_path, store
     )
 
 

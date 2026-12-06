@@ -235,9 +235,16 @@ class Svar3Haps(Haps[_H]):
         )
 
         store_path = _resolve_svar3(path, svar3_link, svar3_override)
-        _verify_svar3_fingerprint(store_path, svar3_link)
+        # One handle on every store contig (readers open lazily) serves both the
+        # fingerprint check and the reads.
+        store = Svar3Store(str(store_path))
+        _verify_svar3_fingerprint(store_path, svar3_link, store)
         contig_map: dict[str, str] = dict(meta["contig_map"])
-        store = Svar3Store(str(store_path), sorted(set(contig_map.values())))
+        if missing_c := sorted(set(contig_map.values()) - set(store.store_contigs())):
+            raise ValueError(
+                f"The .svar3 store at {store_path} lacks contigs {missing_c} that this"
+                " dataset was written against. Re-run `gvl.write` against this store."
+            )
 
         stored = np.load(path / "regions.npy")
         regions = np.asarray(regions, np.int32)
@@ -280,6 +287,11 @@ class Svar3Haps(Haps[_H]):
         flat: bool = False,
         to_rc: "NDArray[np.bool_] | None" = None,
     ) -> _H:
+        if self.reference is None:
+            raise ValueError(
+                "SVAR3 (.svar3) datasets need reference= at Dataset.open (only"
+                " haplotype output is supported)."
+            )
         if issubclass(self.kind, (RaggedVariants, _FlatVariantWindows)):
             _unsupported("with_seqs('variants') / 'variant-windows'")
         if issubclass(self.kind, RaggedAnnotatedHaps):
@@ -292,7 +304,7 @@ class Svar3Haps(Haps[_H]):
             output_length=output_length,
             rng=rng,
             deterministic=deterministic,
-            splice_plan=splice_plan,
+            splice_plan=None,
         )
         if to_rc is None or not bool(np.asarray(to_rc).any()):
             return cast(_H, haps)
@@ -358,8 +370,10 @@ class Svar3Haps(Haps[_H]):
         """Per-haplotype length deltas. Backs ``Dataset.haplotype_lengths``.
 
         Raises:
-            NotImplementedError: A ``keep`` mask is given (exonic filter).
+            NotImplementedError: ``min_af``/``max_af`` or the exonic filter is
+                set, or a ``keep`` mask is given.
         """
+        self._guard_unsupported()
         if keep is not None or keep_offsets is not None:
             _unsupported("var_filter='exonic'")
         return self._haplotype_diffs(idx, np.asarray(regions, np.int32))
@@ -367,7 +381,12 @@ class Svar3Haps(Haps[_H]):
     def haplotype_lengths_for_plan(
         self, idx: NDArray[np.integer], regions: NDArray[np.int32]
     ) -> NDArray[np.int32]:
-        """Per-query haplotype lengths (reference span plus deltas)."""
+        """Per-query haplotype lengths (reference span plus deltas).
+
+        Raises:
+            NotImplementedError: ``min_af``/``max_af`` or the exonic filter is set.
+        """
+        self._guard_unsupported()
         regions = np.asarray(regions, np.int32)
         lengths = regions[:, 2] - regions[:, 1]
         return (lengths[:, None] + self._haplotype_diffs(idx, regions)).astype(np.int32)

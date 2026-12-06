@@ -41,12 +41,15 @@ impl Svar3Store {
 
 #[pymethods]
 impl Svar3Store {
-    /// Loads metadata from `store_path`; readers for `contigs` open lazily.
+    /// Loads metadata from `store_path`; readers for `contigs` (default: every
+    /// store contig) open lazily.
     #[new]
-    fn new(store_path: &str, contigs: Vec<String>) -> PyResult<Self> {
+    #[pyo3(signature = (store_path, contigs=None))]
+    fn new(store_path: &str, contigs: Option<Vec<String>>) -> PyResult<Self> {
         let path = PathBuf::from(store_path);
         let meta = Meta3::load(&path)
             .map_err(|e| PyIOError::new_err(format!("load SVAR3 meta {store_path}: {e}")))?;
+        let contigs = contigs.unwrap_or_else(|| meta.contigs.clone());
         let readers = contigs.into_iter().map(|c| (c, OnceLock::new())).collect();
         Ok(Self {
             store_path: path,
@@ -63,6 +66,11 @@ impl Svar3Store {
     /// Returns the store ploidy.
     fn ploidy(&self) -> u32 {
         self.meta.ploidy
+    }
+
+    /// Returns the store's contig names (`meta.contigs`), in conversion order.
+    fn store_contigs(&self) -> Vec<String> {
+        self.meta.contigs.clone()
     }
 
     /// Returns the sorted contigs this handle was opened for.

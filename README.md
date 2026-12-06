@@ -35,7 +35,7 @@ A PyTorch dependency is **not** included since it may require [special instructi
 1. Clone the repo.
 2. Assuming you have [Pixi](https://pixi.sh/latest/), install pre-commit hooks `pixi run -e dev pre-commit`. If you forget to do this, your PR will likely fail to pass CI checks.
 3. Activate and use the appropriate Pixi environment for your needs. A decent catch-all is `dev` but you might need a different environment if using a GPU.
-4. The `dev` environment builds `genoray` from a pinned git revision (it needs the SVAR3 builder to create test stores), so the first install compiles Rust code and needs a Rust toolchain and clang 18. Runtime users still install `genoray` from PyPI.
+4. The `dev` and `py310`–`py313` test environments build `genoray` from a pinned git revision (the tests need its `SparseVar3` builder to create `.svar3` stores), so the first install compiles Rust code and needs a Rust toolchain and clang 18. Opening and reading `.svar3` datasets works with the released `genoray` from PyPI; only building a `.svar3` store needs a `genoray` with `SparseVar3`, which is not on PyPI yet (install it from git until it is released).
 5. If you are developing with osx-arm64 you will need to install plink2 manually from [here](https://www.cog-genomics.org/plink/2.0/) in order to run the tests (needs plink2 to convert VCF -> PGEN).
 
 All the tests are designed to use pytest (sans Rust extension code) and live under `tests/`. These tests ensure the code works as intended so they must all pass before any features are merged into `main` and subsequently released. These tests will automatically run on every PR and failing tests will block PRs from being merged.
