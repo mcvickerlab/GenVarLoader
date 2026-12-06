@@ -340,7 +340,7 @@ Optional (`pip install genvarloader[gpu]`: torch>=2, triton>=3; `import genvarlo
 - `ds.to_dataloader(device="cuda:0")` returns a DataLoader-like iterable; workers build CPU payloads (a user `transform` receives `WindowPayload`, not tensors) and the main-process iterator converts them (payloads inside tuple/namedtuple/list/dict batches too).
 - Batched indexing `ds[r_idxs, s_idxs]` returns ONE `WindowPayload` per batch: with a plain torch `DataLoader` use `batch_size=None` + `sampler=td.BatchSampler(...)` over `ds.to_torch_dataset(False, None)` (or a custom `collate_fn`), then `payload.to_device(gpu_ref)` in the main process.
 - Without the extra, any device request (`VarWindowOpt(device=)`, `flank_device=`, `to_dataloader(device=)`, `GpuReference.from_reference`, `to_device`/`build_windows`) raises `ImportError` naming `genvarloader[gpu]` at setting time; `build="deferred"` alone does not.
-- When it pays off: large batches (thousands+ variants per batch) and/or large `flank_length`. At ~hundreds of variants per batch it can be slower end-to-end (fixed ~0.25–0.35 ms host cost per batch). Numbers: `experiments/bench_gpu_windows/README.md`.
+- When it pays off: batches of a few thousand+ variants (~1.1x end-to-end at ~4k variants / `flank_length=16`, ~2.4x at 128; 1.6x / 4.3x at ~15k), more so with large `flank_length`. At ~hundreds of variants per batch it is still slower end-to-end (~0.7x at L=16, ~0.9x at L=128; fixed ~0.14–0.27 ms host cost per batch). Numbers: `experiments/bench_gpu_windows/README.md`.
 
 ```python
 opt = gvl.VarWindowOpt(flank_length=128, token_alphabet=b"ACGT", unknown_token=4, build="deferred")
