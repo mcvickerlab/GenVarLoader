@@ -7,6 +7,7 @@ pub mod reconstruct;
 pub mod reference;
 pub mod reverse;
 pub mod svar2;
+pub mod svar3;
 pub mod tables;
 pub mod tracks;
 pub mod variants;
@@ -21,6 +22,7 @@ fn genvarloader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bigwig_write_track, m)?)?;
     m.add_class::<tables::RustTable>()?;
     m.add_class::<svar2::store::Svar2Store>()?;
+    m.add_class::<svar3::store::Svar3Store>()?;
     m.add_function(wrap_pyfunction!(ragged::ragged_to_padded, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::intervals_to_tracks, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::get_diffs_sparse, m)?)?;
