@@ -3094,7 +3094,7 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
     keep: Option<PyReadonlyArray1<bool>>,
     keep_offsets: Option<PyReadonlyArray1<i64>>,
 ) -> PyResult<Bound<'py, PyArray1<u8>>> {
-    use pyo3::exceptions::{PyIOError, PyValueError};
+    use pyo3::exceptions::PyValueError;
     let regions_a = regions.as_array();
     let windows_a = windows.as_array();
     let haps_a = haps.as_array();
@@ -3102,16 +3102,10 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
     let off_a = out_offsets.as_array();
     let ref_a = ref_.as_array();
     let ref_off_a = ref_offsets.as_array();
+    let keep_a = keep.as_ref().map(|k| k.as_array());
+    let keep_off_a = keep_offsets.as_ref().map(|k| k.as_array());
     let (n, ploidy) = haps_a.dim();
-    if regions_a.dim() != (n, 3) || windows_a.dim() != (n, 3) || shifts_a.dim() != (n, ploidy) {
-        return Err(PyValueError::new_err(format!(
-            "shape mismatch: haps {:?}, regions {:?}, windows {:?}, shifts {:?}",
-            haps_a.dim(),
-            regions_a.dim(),
-            windows_a.dim(),
-            shifts_a.dim()
-        )));
-    }
+    check_svar3_recon_inputs(regions_a, windows_a, haps_a, shifts_a, ref_off_a, keep_off_a, keep_a.is_some())?;
     let row_lens: Vec<i64> = off_a.windows(2).into_iter().map(|w| w[1] - w[0]).collect();
     if off_a.len() != n * ploidy + 1 || off_a[0] != 0 || row_lens.iter().any(|&l| l < 0) {
         return Err(PyValueError::new_err(
@@ -3123,35 +3117,7 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
             "output_length={output_length} but out_offsets has rows of another length"
         )));
     }
-    let n_ref = ref_off_a.len().saturating_sub(1);
-    if regions_a
-        .column(0)
-        .iter()
-        .any(|&c| c < 0 || c as usize >= n_ref)
-    {
-        return Err(PyValueError::new_err(
-            "regions[:, 0] out of range for ref_offsets",
-        ));
-    }
-    if keep.is_some() != keep_offsets.is_some() {
-        return Err(PyValueError::new_err("keep and keep_offsets go together"));
-    }
-    let keep_a = keep.as_ref().map(|k| k.as_array());
-    let keep_off_a = keep_offsets.as_ref().map(|k| k.as_array());
-    if keep_off_a
-        .as_ref()
-        .is_some_and(|ko| ko.len() != n * ploidy + 1)
-    {
-        return Err(PyValueError::new_err("keep_offsets must be (n * P + 1,)"));
-    }
-    let reader = match contig {
-        Some(c) => {
-            let r = store.reader(c)?;
-            check_svar3_haps(haps_a, r.n_haps())?;
-            Some(r)
-        }
-        None => None,
-    };
+    let reader = svar3_reader(&store, contig, haps_a)?;
     let out = py
         .detach(|| {
             crate::svar3::reconstruct::reconstruct_haplotypes(
@@ -3159,12 +3125,142 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
                 parallel, keep_a, keep_off_a,
             )
         })
-        .map_err(|e| match e {
-            crate::svar3::reconstruct::ReconError::Keep(m) => PyValueError::new_err(m),
-            crate::svar3::reconstruct::ReconError::Read(m) => PyIOError::new_err(format!(
-                "reconstruct_haplotypes_from_svar3 {}: {m}",
-                contig.unwrap_or("<none>")
-            )),
-        })?;
+        .map_err(|e| svar3_recon_err(e, "reconstruct_haplotypes_from_svar3", contig))?;
     Ok(out.into_pyarray(py))
+}
+
+/// Shape/range checks shared by the SVAR3 reconstruct entries.
+#[allow(clippy::too_many_arguments)]
+fn check_svar3_recon_inputs(
+    regions: numpy::ndarray::ArrayView2<i32>,
+    windows: numpy::ndarray::ArrayView2<i32>,
+    haps: numpy::ndarray::ArrayView2<u32>,
+    shifts: numpy::ndarray::ArrayView2<i32>,
+    ref_offsets: numpy::ndarray::ArrayView1<i64>,
+    keep_offsets: Option<numpy::ndarray::ArrayView1<i64>>,
+    has_keep: bool,
+) -> PyResult<()> {
+    use pyo3::exceptions::PyValueError;
+    let (n, ploidy) = haps.dim();
+    if regions.dim() != (n, 3) || windows.dim() != (n, 3) || shifts.dim() != (n, ploidy) {
+        return Err(PyValueError::new_err(format!(
+            "shape mismatch: haps {:?}, regions {:?}, windows {:?}, shifts {:?}",
+            haps.dim(),
+            regions.dim(),
+            windows.dim(),
+            shifts.dim()
+        )));
+    }
+    let n_ref = ref_offsets.len().saturating_sub(1);
+    if regions.column(0).iter().any(|&c| c < 0 || c as usize >= n_ref) {
+        return Err(PyValueError::new_err(
+            "regions[:, 0] out of range for ref_offsets",
+        ));
+    }
+    if has_keep != keep_offsets.is_some() {
+        return Err(PyValueError::new_err("keep and keep_offsets go together"));
+    }
+    if keep_offsets.is_some_and(|ko| ko.len() != n * ploidy + 1) {
+        return Err(PyValueError::new_err("keep_offsets must be (n * P + 1,)"));
+    }
+    Ok(())
+}
+
+/// The contig's reader (`None` for a contig the store lacks), with `haps` range-checked.
+fn svar3_reader<'a>(
+    store: &'a crate::svar3::store::Svar3Store,
+    contig: Option<&str>,
+    haps: numpy::ndarray::ArrayView2<u32>,
+) -> PyResult<Option<&'a genoray_core::svar3::reader::ContigReader3>> {
+    match contig {
+        Some(c) => {
+            let r = store.reader(c)?;
+            check_svar3_haps(haps, r.n_haps())?;
+            Ok(Some(r))
+        }
+        None => Ok(None),
+    }
+}
+
+fn svar3_recon_err(
+    e: crate::svar3::reconstruct::ReconError,
+    entry: &str,
+    contig: Option<&str>,
+) -> PyErr {
+    use crate::svar3::reconstruct::ReconError;
+    match e {
+        ReconError::Keep(m) | ReconError::Plan(m) => pyo3::exceptions::PyValueError::new_err(m),
+        ReconError::Read(m) => pyo3::exceptions::PyIOError::new_err(format!(
+            "{entry} {}: {m}",
+            contig.unwrap_or("<none>")
+        )),
+    }
+}
+
+/// Reconstruct spliced haplotypes from an SVAR3 store straight into spliced
+/// layout (see `svar3::reconstruct::reconstruct_haplotypes_spliced`).
+///
+/// Same inputs as `reconstruct_haplotypes_from_svar3` for one contig group,
+/// except that the output addresses come from the batch's splice plan instead
+/// of `out_offsets`/`output_length` (spliced output is always ragged):
+/// `qsel` (`n,`) maps local queries to batch query indices; `permutation` and
+/// `permuted_out_offsets` are `SplicePlan.permutation` /
+/// `.permuted_out_offsets`; `out` is the shared spliced buffer
+/// (`permuted_out_offsets[-1]` bytes) that this call fills for its group's
+/// rows only; `to_rc` (permuted order) reverse-complements per exon element.
+/// Mirrors `reconstruct_haplotypes_spliced_fused`.
+#[pyfunction]
+#[pyo3(signature = (store, contig, regions, windows, haps, shifts, qsel, permutation, permuted_out_offsets, out, ref_, ref_offsets, pad_char, parallel, to_rc=None, keep=None, keep_offsets=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_haplotypes_spliced_from_svar3<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar3::store::Svar3Store>,
+    contig: Option<&str>,
+    regions: PyReadonlyArray2<i32>,
+    windows: PyReadonlyArray2<i32>,
+    haps: PyReadonlyArray2<u32>,
+    shifts: PyReadonlyArray2<i32>,
+    qsel: PyReadonlyArray1<i64>,
+    permutation: PyReadonlyArray1<i64>,
+    permuted_out_offsets: PyReadonlyArray1<i64>,
+    mut out: PyReadwriteArray1<u8>,
+    ref_: PyReadonlyArray1<u8>,
+    ref_offsets: PyReadonlyArray1<i64>,
+    pad_char: u8,
+    parallel: bool,
+    to_rc: Option<PyReadonlyArray1<bool>>,
+    keep: Option<PyReadonlyArray1<bool>>,
+    keep_offsets: Option<PyReadonlyArray1<i64>>,
+) -> PyResult<()> {
+    let regions_a = regions.as_array();
+    let windows_a = windows.as_array();
+    let haps_a = haps.as_array();
+    let shifts_a = shifts.as_array();
+    let qsel_a = qsel.as_array();
+    let perm_a = permutation.as_array();
+    let off_a = permuted_out_offsets.as_array();
+    let ref_a = ref_.as_array();
+    let ref_off_a = ref_offsets.as_array();
+    let to_rc_a = to_rc.as_ref().map(|r| r.as_array());
+    let keep_a = keep.as_ref().map(|k| k.as_array());
+    let keep_off_a = keep_offsets.as_ref().map(|k| k.as_array());
+    check_svar3_recon_inputs(regions_a, windows_a, haps_a, shifts_a, ref_off_a, keep_off_a, keep_a.is_some())?;
+    if qsel_a.len() != haps_a.nrows() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "qsel must be ({},), got {}",
+            haps_a.nrows(),
+            qsel_a.len()
+        )));
+    }
+    require_contiguous_1d_mut(&mut out, "out")?;
+    let reader = svar3_reader(&store, contig, haps_a)?;
+    let mut out_a = out.as_array_mut();
+    let out_s = out_a.as_slice_mut().expect("checked contiguous");
+    py.detach(|| {
+        crate::svar3::reconstruct::reconstruct_haplotypes_spliced(
+            reader, regions_a, windows_a, haps_a, shifts_a, qsel_a, perm_a, off_a, out_s, to_rc_a,
+            ref_a, ref_off_a, pad_char, parallel, keep_a, keep_off_a,
+        )
+    })
+    .map_err(|e| svar3_recon_err(e, "reconstruct_haplotypes_spliced_from_svar3", contig))
 }

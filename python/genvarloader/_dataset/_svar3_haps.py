@@ -14,9 +14,10 @@ read window: see ``src/svar3/reconstruct.rs``. Each query therefore carries a
 from ``regions.npy`` and the input regions.
 
 Supported: ``with_seqs("haplotypes")`` / ``"reference"`` with any output length,
-jitter, ``deterministic`` and ``rc_neg``. Everything else (annotated haps,
-variants and variant windows, haplotype-realigned tracks, ``min_af``/``max_af``,
-``var_fields``, the exonic filter, splicing) raises ``NotImplementedError``.
+jitter, ``deterministic`` and ``rc_neg``, and spliced haplotypes
+(``splice_info``). Everything else (annotated haps, variants and variant
+windows, haplotype-realigned tracks, ``min_af``/``max_af``, ``var_fields``, the
+exonic filter) raises ``NotImplementedError``.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from .._utils import lengths_to_offsets
 from ..genvarloader import (
     Svar3Store,
     reconstruct_haplotypes_from_svar3,
+    reconstruct_haplotypes_spliced_from_svar3,
     svar3_hap_diffs,
 )
 from ._flat_variants import _FlatVariantWindows
@@ -282,6 +284,8 @@ class Svar3Haps(Haps[_H]):
             _unsupported("with_seqs('variants') / 'variant-windows'")
         if issubclass(self.kind, RaggedAnnotatedHaps):
             _unsupported("with_seqs('annotated')")
+        if splice_plan is not None:
+            return cast(_H, self._reconstruct_spliced(idx, regions, splice_plan, to_rc))
         haps, *_ = self.get_haps_and_shifts(
             idx=idx,
             regions=regions,
@@ -297,13 +301,11 @@ class Svar3Haps(Haps[_H]):
         ).view("S1")
         return cast(_H, out.reverse_masked(np.asarray(to_rc, np.bool_), comp=_COMP))
 
-    def _guard_unsupported(self, splice_plan: "SplicePlan | None") -> None:
+    def _guard_unsupported(self) -> None:
         if self.min_af is not None or self.max_af is not None:
             _unsupported("min_af/max_af filtering")
         if self.filter == "exonic":
             _unsupported("var_filter='exonic'")
-        if splice_plan is not None:
-            _unsupported("Spliced haplotypes")
 
     # ---- lengths ----
 
@@ -394,9 +396,15 @@ class Svar3Haps(Haps[_H]):
 
         ``geno_offset_idx`` is a placeholder (there are no stored genotypes);
         ``keep``/``keep_offsets`` are None. ``to_rc`` is applied by
-        :meth:`__call__`, not here.
+        :meth:`__call__`, not here. Spliced reads go through :meth:`__call__`
+        (:meth:`_reconstruct_spliced`), so ``splice_plan`` must be None.
+
+        Raises:
+            NotImplementedError: A ``splice_plan`` is given.
         """
-        self._guard_unsupported(splice_plan)
+        self._guard_unsupported()
+        if splice_plan is not None:
+            _unsupported("get_haps_and_shifts with a splice plan")
         assert self.reference is not None, "haplotypes need a reference"
         regions = np.asarray(regions, np.int32)
         P = self.ploidy
@@ -477,6 +485,76 @@ class Svar3Haps(Haps[_H]):
             hap_lengths,
             None,
             None,
+        )
+
+    def _reconstruct_spliced(
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        splice_plan: "SplicePlan",
+        to_rc: "NDArray[np.bool_] | None",
+    ) -> "Ragged[np.bytes_]":
+        """Reconstruct spliced haplotypes straight into the plan's spliced layout.
+
+        Each contig group's FFI call writes its rows to their spliced addresses in
+        one shared buffer and reverse-complements the rows ``to_rc`` marks, as
+        SVAR1's ``reconstruct_haplotypes_spliced_fused`` does. The plan's row index
+        ``k = query * P + p`` (``_splice.build_splice_plan``) is the kernel's row
+        index. ``_getitem_spliced`` asserts ``jitter == 0`` and ``deterministic``,
+        so every shift is zero.
+
+        Args:
+            idx: Dataset indices of the queries.
+            regions: ``(b, 4)`` query regions.
+            splice_plan: The batch's splice plan.
+            to_rc: Per-element reverse-complement mask in permuted order, or None.
+
+        Returns:
+            The spliced haplotypes, ``(len(permutation), None)``.
+        """
+        self._guard_unsupported()
+        assert self.reference is not None, "haplotypes need a reference"
+        regions = np.asarray(regions, np.int32)
+        P = self.ploidy
+        b = len(idx)
+        perm = np.ascontiguousarray(splice_plan.permutation, np.int64)
+        off = np.ascontiguousarray(splice_plan.permuted_out_offsets, np.int64)
+        if len(perm) != b * P:
+            raise AssertionError(
+                f"splice permutation length {len(perm)} != n_queries*ploidy {b * P}"
+            )
+        rc = (
+            None
+            if to_rc is None or not bool(np.asarray(to_rc).any())
+            else np.ascontiguousarray(to_rc, np.bool_)
+        )
+        r_q, haps = self._cells(idx)
+        out = np.empty(int(off[-1]), np.uint8)
+        pad = np.uint8(self.reference.pad_char)
+        for ci, qsel in self._contig_groups(regions):
+            ref_, ref_offsets = self._ref_for_contig(ci)
+            g_regions = np.ascontiguousarray(regions[qsel, :3], np.int32)
+            g_regions[:, 0] = 0  # index into the single-contig ref slice
+            reconstruct_haplotypes_spliced_from_svar3(
+                self.store,
+                self._ds_to_store[ci],
+                g_regions,
+                np.ascontiguousarray(self.windows[r_q[qsel]], np.int32),
+                np.ascontiguousarray(haps[qsel], np.uint32),
+                np.zeros((len(qsel), P), np.int32),
+                qsel.astype(np.int64),
+                perm,
+                off,
+                out,
+                ref_,
+                ref_offsets,
+                pad,
+                should_parallelize(int(off[-1])),
+                rc,
+            )
+        return cast(
+            "Ragged[np.bytes_]",
+            _Flat.from_offsets(out, (len(perm), None), off).view("S1"),
         )
 
     def _ref_for_contig(

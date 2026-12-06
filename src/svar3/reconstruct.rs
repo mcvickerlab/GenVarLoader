@@ -93,6 +93,8 @@ pub enum ReconError {
     Read(String),
     /// `keep`/`keep_offsets` do not match the cells' kept calls.
     Keep(String),
+    /// A malformed splice plan (spliced entry only).
+    Plan(String),
 }
 
 /// Per-cell calls handed to the kernel: CSR offsets plus the walk-kept count.
@@ -180,8 +182,165 @@ pub fn reconstruct_haplotypes(
     keep: Option<ArrayView1<bool>>,
     keep_offsets: Option<ArrayView1<i64>>,
 ) -> Result<Vec<u8>, ReconError> {
+    let n_work = haps.len();
+    let total = out_offsets[n_work] as usize;
+    let mut out = vec![0u8; total];
+    // `out_offsets` is gap-free and non-decreasing: carve one disjoint slice per row.
+    let mut chunks: Vec<(usize, &mut [u8])> = Vec::with_capacity(n_work);
+    let mut rest = &mut out[..];
+    for k in 0..n_work {
+        let len = (out_offsets[k + 1] - out_offsets[k]) as usize;
+        let (head, tail) = rest.split_at_mut(len);
+        chunks.push((k, head));
+        rest = tail;
+    }
+    reconstruct_cells_into(
+        reader,
+        regions,
+        windows,
+        haps,
+        shifts,
+        ref_,
+        ref_offsets,
+        pad_char,
+        parallel,
+        keep,
+        keep_offsets,
+        chunks,
+    )?;
+    Ok(out)
+}
+
+/// Spliced counterpart of [`reconstruct_haplotypes`]: write each `(query, hap)`
+/// row straight to its spliced address in `out` and reverse-complement the
+/// rows `to_rc` marks.
+///
+/// `permutation` and `permuted_out_offsets` are the batch's splice plan
+/// (`SplicePlan.permutation` / `.permuted_out_offsets`): permuted position `j`
+/// holds kernel row `permutation[j]` (`k = q * P + p` over the WHOLE batch) at
+/// `out[permuted_out_offsets[j]..permuted_out_offsets[j + 1]]`. This call
+/// reconstructs only its own contig group: `qsel[i]` is the batch query index
+/// of local query `i` (`regions`, `windows`, `haps`, `shifts` are local).
+/// Rows of other groups are left untouched, so one `out` buffer is shared
+/// across the per-contig calls. `to_rc` is in permuted order (length
+/// `permutation.len()`), as `_getitem_spliced` builds it.
+///
+/// Mirrors `reconstruct_haplotypes_spliced_fused` (SVAR1) and the SVAR2
+/// read-bound spliced scatter. Errors as [`reconstruct_haplotypes`] does, or
+/// with [`ReconError::Plan`] on a malformed plan.
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_haplotypes_spliced(
+    reader: Option<&ContigReader3>,
+    regions: ArrayView2<i32>,
+    windows: ArrayView2<i32>,
+    haps: ArrayView2<u32>,
+    shifts: ArrayView2<i32>,
+    qsel: ArrayView1<i64>,
+    permutation: ArrayView1<i64>,
+    permuted_out_offsets: ArrayView1<i64>,
+    out: &mut [u8],
+    to_rc: Option<ArrayView1<bool>>,
+    ref_: ArrayView1<u8>,
+    ref_offsets: ArrayView1<i64>,
+    pad_char: u8,
+    parallel: bool,
+    keep: Option<ArrayView1<bool>>,
+    keep_offsets: Option<ArrayView1<i64>>,
+) -> Result<(), ReconError> {
     let (n, ploidy) = haps.dim();
-    let n_work = n * ploidy;
+    let n_perm = permutation.len();
+    let off = permuted_out_offsets;
+    if off.len() != n_perm + 1 || off[0] != 0 || off[n_perm] as usize != out.len() {
+        return Err(ReconError::Plan(format!(
+            "permuted_out_offsets must be ({n_perm} + 1,), start at 0 and end at out.len() = {}",
+            out.len()
+        )));
+    }
+    if off.windows(2).into_iter().any(|w| w[1] < w[0]) {
+        return Err(ReconError::Plan(
+            "permuted_out_offsets must be non-decreasing".into(),
+        ));
+    }
+    if to_rc.as_ref().is_some_and(|r| r.len() != n_perm) {
+        return Err(ReconError::Plan(format!("to_rc must be ({n_perm},)")));
+    }
+    // dest_rank[k] = permuted position of batch kernel row k.
+    let mut dest_rank = vec![usize::MAX; n_perm];
+    for (j, &k) in permutation.iter().enumerate() {
+        let k = usize::try_from(k)
+            .ok()
+            .filter(|&k| k < n_perm && dest_rank[k] == usize::MAX)
+            .ok_or_else(|| {
+                ReconError::Plan(format!("permutation is not a permutation (at {j})"))
+            })?;
+        dest_rank[k] = j;
+    }
+    // (permuted position, local cell) for this group, in address order.
+    let mut dests: Vec<(usize, usize)> = Vec::with_capacity(n * ploidy);
+    for (i, &q) in qsel.iter().enumerate() {
+        for p in 0..ploidy {
+            let k = usize::try_from(q)
+                .ok()
+                .map(|q| q * ploidy + p)
+                .filter(|&k| k < n_perm)
+                .ok_or_else(|| ReconError::Plan(format!("qsel[{i}] = {q} out of range")))?;
+            dests.push((dest_rank[k], i * ploidy + p));
+        }
+    }
+    dests.sort_unstable();
+    // Carve one disjoint slice per row; other groups' bytes are skipped (gaps).
+    let mut chunks: Vec<(usize, &mut [u8])> = Vec::with_capacity(dests.len());
+    let mut rest = &mut out[..];
+    let mut at = 0usize;
+    for &(j, cell) in &dests {
+        let (s, e) = (off[j] as usize, off[j + 1] as usize);
+        let (_, tail) = rest.split_at_mut(s - at);
+        let (head, tail) = tail.split_at_mut(e - s);
+        chunks.push((cell, head));
+        rest = tail;
+        at = e;
+    }
+    reconstruct_cells_into(
+        reader,
+        regions,
+        windows,
+        haps,
+        shifts,
+        ref_,
+        ref_offsets,
+        pad_char,
+        parallel,
+        keep,
+        keep_offsets,
+        chunks,
+    )?;
+    // RC per exon element, in place (matches `rc_flat_rows_inplace` in SVAR1's
+    // fused spliced entry, restricted to this group's rows).
+    if let Some(rc) = to_rc {
+        for &(j, _) in dests.iter().filter(|&&(j, _)| rc[j]) {
+            crate::reverse::rc_row(&mut out[off[j] as usize..off[j + 1] as usize]);
+        }
+    }
+    Ok(())
+}
+
+/// Reconstruct each local cell `k` (`= q * P + p`) into its `chunks` slice.
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_cells_into(
+    reader: Option<&ContigReader3>,
+    regions: ArrayView2<i32>,
+    windows: ArrayView2<i32>,
+    haps: ArrayView2<u32>,
+    shifts: ArrayView2<i32>,
+    ref_: ArrayView1<u8>,
+    ref_offsets: ArrayView1<i64>,
+    pad_char: u8,
+    parallel: bool,
+    keep: Option<ArrayView1<bool>>,
+    keep_offsets: Option<ArrayView1<i64>>,
+    chunks: Vec<(usize, &mut [u8])>,
+) -> Result<(), ReconError> {
+    let ploidy = haps.ncols();
     let calls = query_cells(reader, windows, haps).map_err(|e| ReconError::Read(e.to_string()))?;
     if let (Some(k), Some(ko)) = (keep.as_ref(), keep_offsets.as_ref()) {
         for (w, &(_, n_kept)) in calls.spans.iter().enumerate() {
@@ -195,8 +354,6 @@ pub fn reconstruct_haplotypes(
         }
     }
 
-    let total = out_offsets[n_work] as usize;
-    let mut out = vec![0u8; total];
     let ref_s = ref_.as_slice().expect("ref_ must be contiguous");
 
     let do_work = |k: usize, out_chunk: &mut [u8]| {
@@ -246,15 +403,6 @@ pub fn reconstruct_haplotypes(
         );
     };
 
-    // `out_offsets` is gap-free and non-decreasing: carve one disjoint slice per row.
-    let mut chunks: Vec<(usize, &mut [u8])> = Vec::with_capacity(n_work);
-    let mut rest = &mut out[..];
-    for k in 0..n_work {
-        let len = (out_offsets[k + 1] - out_offsets[k]) as usize;
-        let (head, tail) = rest.split_at_mut(len);
-        chunks.push((k, head));
-        rest = tail;
-    }
     if parallel {
         chunks
             .into_par_iter()
@@ -264,7 +412,7 @@ pub fn reconstruct_haplotypes(
             do_work(k, chunk);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -304,6 +452,68 @@ mod tests {
         let ilen = [-3, 0];
         assert_eq!(walk_keep_len(&pos, &ilen, -2, 6), 2);
         assert_eq!(walk_keep_len(&[], &[], -2, 6), 0);
+    }
+
+    #[test]
+    fn spliced_writes_group_rows_to_plan_addresses() {
+        use ndarray::{array, Array1};
+        // Contig "ACGTACGTAC"; batch of 3 queries, P = 1. This call is the group
+        // holding batch queries 0 and 2; query 1 belongs to another group, so its
+        // bytes (the gap between ours in spliced order) must stay untouched.
+        let ref_: Array1<u8> = Array1::from(b"ACGTACGTAC".to_vec());
+        let ref_offsets = array![0i64, 10];
+        let regions = array![[0i32, 0, 3], [0, 5, 7]]; // local q0 = batch 0, q1 = batch 2
+        let windows = array![[0i32, 3, 3], [5, 7, 7]];
+        let haps = array![[0u32], [0]];
+        let shifts = array![[0i32], [0]];
+        let qsel = array![0i64, 2];
+        // Spliced order: batch row 2, then row 1 (other group), then row 0.
+        let permutation = array![2i64, 1, 0];
+        let off = array![0i64, 2, 6, 9];
+        let mut out = vec![b'x'; 9];
+        let to_rc = array![false, false, true];
+        reconstruct_haplotypes_spliced(
+            None,
+            regions.view(),
+            windows.view(),
+            haps.view(),
+            shifts.view(),
+            qsel.view(),
+            permutation.view(),
+            off.view(),
+            &mut out,
+            Some(to_rc.view()),
+            ref_.view(),
+            ref_offsets.view(),
+            b'N',
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        // row 2 = ref[5..7] "CG"; row 1 untouched; row 0 = rc("ACG") = "CGT".
+        assert_eq!(&out, b"CGxxxxCGT");
+
+        let bad = array![0i64, 0, 2];
+        let err = reconstruct_haplotypes_spliced(
+            None,
+            regions.view(),
+            windows.view(),
+            haps.view(),
+            shifts.view(),
+            qsel.view(),
+            bad.view(),
+            off.view(),
+            &mut out,
+            None,
+            ref_.view(),
+            ref_offsets.view(),
+            b'N',
+            false,
+            None,
+            None,
+        );
+        assert!(matches!(err, Err(ReconError::Plan(_))));
     }
 
     #[test]

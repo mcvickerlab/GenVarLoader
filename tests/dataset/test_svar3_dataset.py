@@ -384,3 +384,90 @@ def test_svar3_store_appended_rejected(src, tmp_path):
 
     with pytest.raises(ValueError, match="(?i)re-run `gvl.write`"):
         gvl.Dataset.open(tmp_path / "ds.gvl", reference=ref)
+
+
+# ---- spliced haplotypes ----
+
+# Four transcripts alternating contigs (Ta: chr2, Tb: chr1, Tc: chr2, Td: chr1)
+# so splice order splits each contig group's rows into gapped, non-monotonic
+# destinations. Exons overlap SNPs, insertions and deletions (including chr2's
+# contig-end deletion); exon order differs from BED order for Tb and Tc.
+_SPLICE_BED = pl.DataFrame(
+    {
+        "chrom": [
+            "chr2",
+            "chr1",
+            "chr2",
+            "chr1",
+            "chr2",
+            "chr2",
+            "chr1",
+            "chr1",
+            "chr1",
+        ],
+        "chromStart": [0, 0, 20, 45, 60, 25, 28, 95, 140],
+        "chromEnd": [13, 22, 45, 75, 100, 50, 40, 130, 175],
+        "strand": ["+", "-", "+", "-", "-", "-", "+", "+", "+"],
+        "transcript_id": ["Ta", "Tb", "Ta", "Tb", "Tc", "Tc", "Td", "Td", "Td"],
+        "exon_number": [1, 2, 2, 1, 2, 1, 1, 2, 3],
+    }
+)
+# Batch SVAR1 is the oracle (see module doc): <= 16 regions per contig.
+assert max(_SPLICE_BED["chrom"].value_counts()["count"]) <= 16
+
+
+@pytest.fixture(scope="module", params=[0, _MAX_JITTER], ids=lambda j: f"mj{j}")
+def spliced_written(request, stores, tmp_path_factory) -> tuple[Path, Path]:
+    """The splice BED written via SVAR1 and via SVAR3."""
+    from genoray import SparseVar
+
+    svar1, svar3 = stores
+    d = tmp_path_factory.mktemp("svar3_ds_spliced")
+    p1, p3 = d / "svar1.gvl", d / "svar3.gvl"
+    mj = request.param
+    gvl.write(p1, _SPLICE_BED, variants=SparseVar(svar1), max_jitter=mj)
+    gvl.write(p3, _SPLICE_BED, variants=svar3, max_jitter=mj)
+    return p1, p3
+
+
+@pytest.mark.parametrize("rc_neg", [True, False])
+def test_svar3_spliced_match_svar1(spliced_written, src, rc_neg):
+    _, ref = src
+    ds1, ds3 = _open_pair(
+        spliced_written, ref, splice_info=("transcript_id", "exon_number")
+    )
+    ds1 = ds1.with_seqs("haplotypes").with_settings(rc_neg=rc_neg)
+    ds3 = ds3.with_seqs("haplotypes").with_settings(rc_neg=rc_neg)
+    a, b = ds1[:, :], ds3[:, :]
+    assert a.shape == (4, 3, 2, None), a.shape
+    _assert_same(a, b)
+    # Single cells and a reordered transcript/sample subset.
+    for t, s in [(0, 0), (1, 2), (3, 1)]:
+        _assert_same(ds1[t, s], ds3[t, s])
+    _assert_same(ds1[[2, 0], [2, 0]], ds3[[2, 0], [2, 0]])
+    # The fixture exercises indels in exons: some spliced haps differ in length
+    # from their reference transcript and from each other.
+    lens = np.asarray(b.lengths)
+    ref_lens = np.asarray(ds3.with_seqs("reference")[:, :].lengths)
+    assert (lens != ref_lens[..., None]).any() and (lens[..., 0] != lens[..., 1]).any()
+
+
+@pytest.mark.parametrize("rc_neg", [True, False])
+def test_svar3_spliced_is_exon_concatenation(spliced_written, src, rc_neg):
+    """Each spliced hap is its exons' unspliced haps, in exon order (RC per exon)."""
+    _, ref = src
+    _, p3 = spliced_written
+    spl = gvl.Dataset.open(
+        p3, reference=ref, splice_info=("transcript_id", "exon_number")
+    ).with_seqs("haplotypes")
+    uns = gvl.Dataset.open(p3, reference=ref).with_seqs("haplotypes")
+    spl, uns = spl.with_settings(rc_neg=rc_neg), uns.with_settings(rc_neg=rc_neg)
+    bed = _SPLICE_BED.with_row_index()
+    for t, tid in enumerate(["Ta", "Tb", "Tc", "Td"]):
+        rows = bed.filter(pl.col("transcript_id") == tid).sort("exon_number")["index"]
+        for s in range(3):
+            got = spl[t, s]
+            exons = [uns[int(r), s] for r in rows]
+            for p in range(2):
+                want = b"".join(bytes(np.asarray(e[p])) for e in exons)
+                assert bytes(np.asarray(got[p])) == want, (tid, s, p)
