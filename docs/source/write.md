@@ -129,11 +129,14 @@ A `.svar3`-backed dataset supports:
 - `with_seqs("haplotypes")`, plain and spliced, with every `output_length` mode, jitter, `rc_neg`, and sample subsets, given a `reference`.
 - Output byte-identical to a `.svar`-backed dataset of the same data.
 
+A `.svar3` dataset needs `reference=` at open time. Without one, the default view is `"variants"`, which `.svar3` does not support, so indexing raises `NotImplementedError` ("with_seqs('variants') / 'variant-windows' is not supported for SVAR3"). Opening still succeeds and logs a no-reference warning. If the dataset also holds tracks, the default haplotype view with tracks raises, so call `with_seqs("reference")` or `with_seqs(None)` before `with_tracks(...)`.
+
 These raise `NotImplementedError` in this version:
 
 - `with_seqs("annotated")`
 - `with_seqs("variants")` and variant windows
-- Tracks together with a `.svar3` variant source
+- Haplotype-realigned tracks (`with_seqs("haplotypes").with_tracks(...)`). Tracks with `with_seqs("reference")` or without sequences still work.
+- Any non-default `var_fields`
 - `min_af` / `max_af` filtering
 - Splicing with `var_filter="exonic"`
 
