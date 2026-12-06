@@ -104,7 +104,7 @@ zlib = "*"
 LIBCLANG_PATH = "$CONDA_PREFIX/lib"
 
 [feature.dev.pypi-dependencies]
-genoray = { git = "https://github.com/d-laub/genoray", rev = "1677af9dc9c498a8a6c60c80da9c082b047dd0c8" }
+genoray = { git = "https://github.com/d-laub/genoray", rev = "d6b4fc6f9284bdfdd6740b718bf4b6290a9f1be4" }
 
 [feature.py310.dependencies]
 python = "3.10.*"

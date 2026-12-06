@@ -1184,6 +1184,9 @@ def _write_from_svar3(
         if sc is not None:
             contig_map[c] = sc
 
+    store = Svar3Store(str(store_path), sorted(set(contig_map.values())))
+    required, optional = store.features()
+
     out_dir = path / "genotypes"
     out_dir.mkdir(parents=True, exist_ok=True)
     with open(out_dir / "svar3_meta.json", "w") as f:
@@ -1192,11 +1195,14 @@ def _write_from_svar3(
                 "store_samples": store_samples,
                 "ploidy": ploidy,
                 "contig_map": contig_map,
+                # Diagnostics only; deliberately not part of the fingerprint, so a
+                # re-convert under a newer format_minor stays valid.
+                "format_minor": store.format_minor(),
+                "features": {"required": required, "optional": optional},
             },
             f,
         )
 
-    store = Svar3Store(str(store_path), sorted(set(contig_map.values())))
     max_ends = bed["chromEnd"].to_numpy().astype(np.int32, copy=True)
     contig_offset = 0
     pbar = tqdm(total=bed.height, unit=" region")

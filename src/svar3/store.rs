@@ -72,6 +72,21 @@ impl Svar3Store {
         v
     }
 
+    /// Returns the store's `meta.format_minor` (the writer's format revision).
+    /// Diagnostic only.
+    fn format_minor(&self) -> u32 {
+        self.meta.format_minor
+    }
+
+    /// Returns the store's `meta.features` as `(required, optional)` names.
+    /// Diagnostic only.
+    fn features(&self) -> (Vec<String>, Vec<String>) {
+        (
+            self.meta.features.required.clone(),
+            self.meta.features.optional.clone(),
+        )
+    }
+
     /// Returns the number of site ids on `contig` (the count `query_batch_ids` uses).
     fn n_sites(&self, contig: &str) -> PyResult<u64> {
         self.reader(contig)?

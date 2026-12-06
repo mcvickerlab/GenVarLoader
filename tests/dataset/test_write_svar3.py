@@ -76,6 +76,9 @@ def test_write_svar3_regions_match_svar1(
     assert md["svar_link"] is None and md["svar2_link"] is None
 
     meta = json.loads((p3 / "genotypes" / "svar3_meta.json").read_text())
+    # format_minor / features are diagnostics: asserted for presence in a dedicated test.
+    diag = {k: meta.pop(k) for k in ("format_minor", "features")}
+    assert isinstance(diag["format_minor"], int)
     assert meta == {
         "store_samples": ["S0", "S1", "S2"],
         "ploidy": 2,
@@ -422,3 +425,29 @@ def test_svar3_resolve_order(svar3_store: Path, tmp_path: Path):
         update={"relative_path": "nope.svar3", "absolute_path": "/nope.svar3"}
     )
     assert _resolve_svar3(gvl_path, gone, None) == other
+
+
+def test_write_svar3_records_format_diagnostics(svar3_store: Path, tmp_path: Path):
+    """`format_minor`/`features` are recorded but never part of the fingerprint."""
+    from genoray import SparseVar3
+
+    from genvarloader._dataset._svar3_link import _verify_svar3_fingerprint
+
+    store_meta = json.loads((svar3_store / "meta.json").read_text())
+    out = tmp_path / "ds.gvl"
+    gvl.write(out, _SHARED_BED, variants=SparseVar3(svar3_store), overwrite=True)
+    meta_path = out / "genotypes" / "svar3_meta.json"
+    meta = json.loads(meta_path.read_text())
+    assert meta["format_minor"] == store_meta["format_minor"]
+    assert set(meta["features"]) == {"required", "optional"}
+    assert meta["features"] == {
+        "required": store_meta["features"]["required"],
+        "optional": store_meta["features"]["optional"],
+    }
+
+    # A different format_minor in the dataset's record must not invalidate the link.
+    meta["format_minor"] += 5
+    meta_path.write_text(json.dumps(meta))
+    md = json.loads((out / "metadata.json").read_text())
+    link = Svar3Link.model_validate(md["svar3_link"])
+    _verify_svar3_fingerprint(svar3_store, link)
