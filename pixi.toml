@@ -158,6 +158,9 @@ test-join-audit = { cmd = "pytest tests -p tests._join_audit_plugin", depends-on
     "gen",
     "gen-1kg",
 ] }
+# Triton kernel tests. Run under the interpreter (TRITON_INTERPRET=1, the default)
+# or on a real GPU with GVL_TEST_CUDA=1.
+test-gpu = "pytest tests/gpu -q"
 typecheck = { cmd = "pyrefly check python/genvarloader tests" }
 # Inventory/verify docstring styles. Add --check to fail on any NumPy/mixed docstring.
 docstring-style = { cmd = "python scripts/docstring_style.py python/genvarloader" }
