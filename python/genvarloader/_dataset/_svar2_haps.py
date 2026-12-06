@@ -528,6 +528,12 @@ class Svar2Haps(Haps[_H]):
                     "Spliced output is not supported for the 'variants' or "
                     "'variant-windows' sequence types."
                 )
+            if self.deferred_requested:
+                raise NotImplementedError(
+                    "Deferred/device window builds (VarWindowOpt(build='deferred' /"
+                    " device=...), with_settings(flank_build='deferred' /"
+                    " flank_device=...)) are not supported for SVAR2 (.svar2) datasets."
+                )
             if self.filter == "exonic" and issubclass(self.kind, _FlatVariantWindows):
                 raise NotImplementedError(
                     "var_filter='exonic' is not supported for SVAR2 "

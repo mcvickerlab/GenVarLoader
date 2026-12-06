@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Generic, Literal, NoReturn, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, NoReturn, TypeVar, overload
 
 import numpy as np
 import polars as pl
@@ -234,6 +234,8 @@ class Dataset:
         token_alphabet: "str | bytes | sp.NucleotideAlphabet | None" = None,
         unknown_token: int | None = None,
         flank_source: Literal["reference", "haplotype"] | None = None,
+        flank_build: Literal["eager", "deferred"] | None = None,
+        flank_device: str | None = None,
         dummy_variant: "DummyVariant | Literal[False] | None" = None,
         unphased_union: bool | None = None,
         realign_tracks: bool | None = None,
@@ -275,6 +277,14 @@ class Dataset:
                 applied (flank bases past the region edge stay reference). Incompatible with
                 ``unphased_union``. For ``"variant-windows"`` set
                 :class:`VarWindowOpt(flank_source=...) <genvarloader.VarWindowOpt>` instead.
+            flank_build: Where ride-along ``flank_tokens`` are built. ``"eager"`` (default) builds them on
+                the CPU. ``"deferred"`` makes ``ds[...]`` return a picklable, CPU-only ``WindowPayload``
+                (in place of the flat variants output) whenever flank tokens are requested, to be finished
+                on a device later. Requires ``output_format="flat"``; not supported with
+                ``flank_source="haplotype"``, tracks, or ``.svar2`` datasets. For ``"variant-windows"`` set
+                :class:`VarWindowOpt(build=...) <genvarloader.VarWindowOpt>` instead.
+            flank_device: Device (e.g. ``"cuda:0"``; a ``torch.device`` is stored as its ``str``) to build
+                ride-along ``flank_tokens`` on. Same restrictions as ``flank_build="deferred"``.
             dummy_variant: A :class:`DummyVariant` to insert into empty (region, sample, ploid) variant
                 groups so every group has at least one variant. Valid for the ``"variants"``
                 and ``"variant-windows"`` outputs (see
@@ -462,6 +472,23 @@ class Dataset:
                 )
             haps = to_evolve.get("_seqs", self._seqs)
             to_evolve["_seqs"] = replace(haps, flank_source=flank_source)
+
+        if flank_build is not None or flank_device is not None:
+            if not isinstance(self._seqs, Haps):
+                raise ValueError(
+                    "flank_build/flank_device require a dataset with genotypes (variants)."
+                )
+            haps = to_evolve.get("_seqs", self._seqs)
+            build_kw: dict[str, Any] = {}
+            if flank_build is not None:
+                if flank_build not in ("eager", "deferred"):
+                    raise ValueError(
+                        f"flank_build must be 'eager' or 'deferred', got {flank_build!r}"
+                    )
+                build_kw["flank_build"] = flank_build
+            if flank_device is not None:
+                build_kw["flank_device"] = str(flank_device)
+            to_evolve["_seqs"] = replace(haps, **build_kw)
 
         if unphased_union is not None:
             if not isinstance(self._seqs, Haps):

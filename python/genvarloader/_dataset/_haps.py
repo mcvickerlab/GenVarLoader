@@ -307,6 +307,10 @@ class Haps(Reconstructor[_H], ABC):
     """Number of reference flank bases on each side for flank/window tokenization. ``0``/``None`` disables."""
     flank_source: Literal["reference", "haplotype"] = "reference"
     """Source of ride-along ``flank_tokens`` bases: the reference, or the sample's haplotype (other ALTs in the row applied)."""
+    flank_build: Literal["eager", "deferred"] = "eager"
+    """Where ride-along ``flank_tokens`` are built: ``"eager"`` (CPU) or ``"deferred"`` (``ds[...]`` returns a ``WindowPayload``)."""
+    flank_device: str | None = None
+    """Device to build ride-along ``flank_tokens`` on (implies a deferred CPU payload)."""
     token_lut: NDArray | None = None
     """256-entry byte->token lookup table (see ``build_token_lut``). Set together with ``token_dtype``."""
     token_dtype: np.dtype | None = None
@@ -326,6 +330,24 @@ class Haps(Reconstructor[_H], ABC):
     (union of called ALTs per region/sample) for variant/variant-windows output. Phase is
     discarded; suited to unphased somatic calls. Set via ``with_settings(unphased_union=True)``.
     See issue #222."""
+
+    @property
+    def flank_deferred(self) -> bool:
+        """Whether ride-along ``flank_tokens`` are deferred (``flank_build="deferred"`` or a ``flank_device``)."""
+        return self.flank_build == "deferred" or self.flank_device is not None
+
+    @property
+    def deferred_requested(self) -> bool:
+        """Whether this reconstructor's output kind would return a ``WindowPayload``.
+
+        True for variant-windows with a deferred/device ``window_opt``, or for
+        variants with deferred/device flank tokens.
+        """
+        if issubclass(self.kind, _FlatVariantWindows):
+            return self.window_opt is not None and self.window_opt.deferred
+        if issubclass(self.kind, RaggedVariants):
+            return self.flank_deferred
+        return False
 
     # ---- backend-agnostic query surface ----
     #
@@ -937,6 +959,17 @@ class Svar1Haps(Haps[_H]):
                 raise ValueError(
                     "with_seqs('variant-windows') requires the flat output format;"
                     " call with_output_format('flat')."
+                )
+            if (
+                not flat
+                and issubclass(self.kind, RaggedVariants)
+                and self.flank_deferred
+                and bool(self.flank_length)
+                and self.token_lut is not None
+            ):
+                raise ValueError(
+                    "with_settings(flank_build='deferred' / flank_device=...) requires"
+                    " the flat output format; call with_output_format('flat')."
                 )
             from ._flat_variants import get_variants_flat
 
