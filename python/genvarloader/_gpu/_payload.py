@@ -168,8 +168,10 @@ class WindowPayload:
             )
 
         is_dummy = np.zeros(n_real, np.bool_)
-        empty = np.diff(row_offsets) == 0
-        if dummy is not None and empty.any():
+        empty = np.diff(row_offsets) == 0 if dummy is not None else None
+        has_dummy = empty is not None and bool(empty.any())
+        if has_dummy:
+            assert dummy is not None and empty is not None
             ins = row_offsets[:-1][empty]  # insertion points, variant index space
             pos = ins + np.arange(len(ins))  # positions in the filled arrays
             n = n_real + len(ins)
@@ -195,17 +197,16 @@ class WindowPayload:
         L = int(flank_length)
         out_offsets: dict[str, NDArray[np.int64]] = {}
         for name in outputs:
+            # Dummy spans are only patched in when a dummy was inserted.
+            d_len = None
             if name == "ref_window":
+                lens = 2 * L + 1 - np.minimum(ilens.astype(np.int64), 0)
                 d_len = 2 * L + (len(dummy.ref) if dummy is not None else 0)
-                lens = np.where(
-                    is_dummy, d_len, 2 * L + 1 - np.minimum(ilens.astype(np.int64), 0)
-                )
             elif name == "alt_window":
                 assert alt_offsets is not None
                 alt_len = np.diff(alt_offsets)
+                lens = 2 * L + np.where((alt_len == 0) & (ilens < 0), 1, alt_len)
                 d_len = 2 * L + (len(dummy.alt) if dummy is not None else 0)
-                seg = np.where((alt_len == 0) & (ilens < 0), 1, alt_len)
-                lens = np.where(is_dummy, d_len, 2 * L + seg)
             elif name == "ref":
                 assert ref_offsets is not None
                 lens = np.diff(ref_offsets)
@@ -214,6 +215,8 @@ class WindowPayload:
                 lens = np.diff(alt_offsets)
             else:  # flank_tokens
                 lens = np.full(len(starts), 2 * L, np.int64)
+            if has_dummy and d_len is not None:
+                lens = np.where(is_dummy, d_len, lens)
             off = np.zeros(len(starts) + 1, np.int64)
             np.cumsum(lens, out=off[1:])
             out_offsets[name] = off

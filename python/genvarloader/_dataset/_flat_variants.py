@@ -1102,7 +1102,7 @@ def get_variants_flat(
             # build="deferred" (or a device): hand back the per-variant inputs as a
             # CPU WindowPayload instead of assembling the windows here.
             return _windows_payload(
-                haps, opt, v_idxs, row_offsets, fields, regions, eff_ploidy,
+                haps, opt, v_idxs, row_offsets, fields, v_contigs,
                 ref_global, ref_off_global,
             )  # fmt: skip
         ref_mode = 1 if opt.ref == "window" else 2
@@ -1219,15 +1219,28 @@ def get_variants_flat(
         flat = flat.fill_empty_groups(haps.dummy_variant, unk=haps.unknown_token)
 
     if flank_deferred:
-        return _flank_payload(haps, v_idxs, row_offsets, flat, regions, eff_ploidy)
+        return _flank_payload(haps, v_idxs, row_offsets, flat, v_contigs)
 
     return flat
 
 
-def _real_v_contigs(regions, eff_ploidy: int, row_offsets) -> NDArray[np.int32]:
-    """Contig index of every selected variant (one per variant, row order)."""
-    group_contigs = np.repeat(np.asarray(regions)[:, 0], eff_ploidy)
-    return np.repeat(group_contigs, np.diff(row_offsets)).astype(np.int32)
+def _gathered(field: Any, global_arr: NDArray, v_idxs) -> NDArray:
+    """``global_arr[v_idxs]``, reusing ``field``'s data when it is that same gather.
+
+    The scalar fields are gathered from the same global arrays the FFI statics hold
+    (``variants.start`` / ``variants.ilen``), so a field whose data has the same
+    dtype and one entry per selected variant (no dummy rows) holds exactly these
+    values. Reusing it skips a gather here and lets the device build stage the
+    array once.
+    """
+    data = getattr(field, "data", None)
+    if (
+        isinstance(data, np.ndarray)
+        and data.dtype == global_arr.dtype
+        and len(data) == len(v_idxs)
+    ):
+        return data
+    return global_arr[v_idxs]
 
 
 def _require_ref_offsets(haps: "Svar1Haps") -> NDArray[np.int64]:
@@ -1245,8 +1258,7 @@ def _windows_payload(
     v_idxs,
     row_offsets,
     fields: dict[str, Any],
-    regions,
-    eff_ploidy: int,
+    v_contigs: NDArray[np.int32],
     ref_global,
     ref_off_global,
 ) -> "WindowPayload":
@@ -1287,9 +1299,9 @@ def _windows_payload(
         pad_char=haps.reference.pad_char,
         unknown_token=haps.unknown_token,
         contig_lengths=np.diff(ref_offsets),
-        v_contigs=_real_v_contigs(regions, eff_ploidy, row_offsets),
-        starts=stat.v_starts[v_idxs],
-        ilens=stat.ilens[v_idxs],
+        v_contigs=v_contigs,
+        starts=_gathered(fields.get("start"), stat.v_starts, v_idxs),
+        ilens=_gathered(fields.get("ilen"), stat.ilens, v_idxs),
         row_offsets=row_offsets,
         fields=wfields,
         alt_bytes=alt_bytes,
@@ -1305,8 +1317,7 @@ def _flank_payload(
     v_idxs,
     row_offsets,
     flat: "_FlatVariants",
-    regions,
-    eff_ploidy: int,
+    v_contigs: NDArray[np.int32],
 ) -> "WindowPayload":
     """Build the ``kind="variants"`` (flank tokens) ``WindowPayload`` at the variants seam."""
     from .._gpu._payload import WindowPayload
@@ -1322,9 +1333,9 @@ def _flank_payload(
         pad_char=haps.reference.pad_char,
         unknown_token=haps.unknown_token,
         contig_lengths=np.diff(ref_offsets),
-        v_contigs=_real_v_contigs(regions, eff_ploidy, row_offsets),
-        starts=stat.v_starts[v_idxs],
-        ilens=stat.ilens[v_idxs],
+        v_contigs=v_contigs,
+        starts=_gathered(flat.fields.get("start"), stat.v_starts, v_idxs),
+        ilens=_gathered(flat.fields.get("ilen"), stat.ilens, v_idxs),
         row_offsets=row_offsets,
         fields=flat.fields,
         dummy=haps.dummy_variant,
