@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from ._hap_payload import DeviceHaps, HapPayload
 from ._payload import WindowPayload
 from ._reference import GpuReference
+from ._translate import translate_on_device
 
 if TYPE_CHECKING:
     from .._dataset._flat_variants import _FlatVariants, _FlatVariantWindows
@@ -18,6 +19,7 @@ __all__ = [
     "WindowPayload",
     "build_haplotypes",
     "build_windows",
+    "translate_on_device",
 ]
 
 

@@ -221,4 +221,6 @@ the "GPU variant windows" and "GPU haplotypes" sections of `dataset.md`.
     :exclude-members: __init__
 
 .. autofunction:: build_haplotypes
+
+.. autofunction:: translate_on_device
 ```

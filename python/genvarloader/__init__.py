@@ -50,6 +50,7 @@ _LAZY_GPU = {
     "WindowPayload",
     "build_haplotypes",
     "build_windows",
+    "translate_on_device",
 }
 
 
@@ -111,6 +112,7 @@ __all__ = [
     "read_bedlike",
     "sites_vcf_to_table",
     "to_nested_tensor",
+    "translate_on_device",
     "update",
     "with_length",
     "write",

@@ -301,3 +301,20 @@ for payload in td.DataLoader(tds, batch_size=None, sampler=sampler, num_workers=
 - A haplotype build and a deferred/device flank-token build (`flank_build` / `flank_device`) cannot both be set (`ValueError`).
 - `hap_device` cannot be used while indexing inside a DataLoader worker (`RuntimeError`); use `hap_build="deferred"` or `to_dataloader(device=)`. See the [FAQ](faq.md).
 - A token alphabet set with `with_settings(token_alphabet=...)` applies to flank tokens only; haplotypes stay bytes, matching the CPU output.
+
+### Translating DNA to protein on the device
+
+`gvl.translate_on_device(seqs, offsets, truncate_stop=False)` translates ragged DNA rows that are already on a device (any torch device, including CPU) into protein without a round trip through the host. `seqs` is a 1-D `uint8` tensor of ASCII nucleotides and `offsets` a 1-D `int64` tensor of `n_rows + 1` row boundaries; it returns `(aa, aa_offsets)` on the same device, with `aa` as ASCII amino-acid bytes and `aa_offsets` starting at 0.
+
+The output is byte-identical to `seqpro.AA.translate(..., unknown="X")` on the same rows trimmed to a multiple of 3:
+
+- Each row is read in frame from its first base. A trailing partial codon (1 or 2 bases) is dropped, so a row of length `n` yields `n // 3` amino acids.
+- Only the standard genetic code is supported (`seqpro.alphabets.canonical_codons_to_aas`); stops (`TAA`, `TAG`, `TGA`) become `*`.
+- Translation is case-insensitive. A codon containing any byte outside `ACGTacgt` (`N`, IUPAC codes, `-`) becomes `X`.
+- `truncate_stop=True` cuts each row right after its first `*` (the stop is kept).
+
+It needs the `gpu` extra; without it the call raises `ImportError`.
+
+```python
+aa, aa_offsets = gvl.translate_on_device(seqs, offsets, truncate_stop=True)
+```
