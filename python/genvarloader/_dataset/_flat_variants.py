@@ -5,6 +5,7 @@ Converts to RaggedVariants only via to_ragged().
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -35,6 +36,27 @@ from ._genotypes import _as_starts_stops
 if TYPE_CHECKING:
     from .._gpu._payload import WindowPayload
     from ._haps import Svar1Haps
+
+
+def _is_device_array(a: Any) -> bool:
+    """Whether ``a`` is a torch tensor (without importing torch)."""
+    torch = sys.modules.get("torch")
+    return torch is not None and isinstance(a, torch.Tensor)
+
+
+def _field_arrays(obj: Any) -> list[Any]:
+    """The data buffers of a flat field object (``_Flat`` / ``_FlatAlleles`` / ``_FlatWindow``)."""
+    return [getattr(obj, n) for n in ("data", "byte_data") if hasattr(obj, n)]
+
+
+def _require_host(arrays, what: str) -> None:
+    """Raise ``TypeError`` if any buffer is device-backed (a torch tensor)."""
+    if any(_is_device_array(a) for a in arrays):
+        raise TypeError(
+            f"{what} only supports numpy (host) buffers, but this object is"
+            " device-backed (torch tensors from a device window build). Use the"
+            " tensors directly, or move them to the host first."
+        )
 
 
 @dataclass(frozen=True)
@@ -206,6 +228,7 @@ class _FlatWindow:
     def to_ragged(self):
         from seqpro.rag import Ragged
 
+        _require_host([self.data], "_FlatWindow.to_ragged")
         # Build a numeric Ragged with shape (b, p, ~v, ~w): two ragged axes.
         # var_offsets: per-(b*p)-group variant boundaries (len b*p + 1)
         # seq_offsets: per-variant window token boundaries (len n_variants + 1)
@@ -249,6 +272,7 @@ class _FlatWindow:
 
     def __getitem__(self, key) -> "_FlatWindow":
         """Slice the leading (instance) axis, rebasing both offset levels."""
+        _require_host([self.data], "_FlatWindow.__getitem__")
         if not isinstance(key, slice):
             raise TypeError(
                 f"_FlatWindow supports only instance-axis slicing, got {key!r}"
@@ -387,7 +411,12 @@ class _FlatVariantWindows:
             if getattr(self, n) is not None
         }
 
+    def _buffers(self) -> list[Any]:
+        bufs = [a for f in self.fields.values() for a in _field_arrays(f)]
+        return bufs + [w.data for w in self._present().values()]
+
     def to_ragged(self):
+        _require_host(self._buffers(), "_FlatVariantWindows.to_ragged")
         out = {k: v.to_ragged() for k, v in self.fields.items()}
         for n, w in self._present().items():
             out[n] = w.to_ragged()
@@ -414,6 +443,7 @@ class _FlatVariantWindows:
         Window length: ``2*flank_length + len(dummy allele)`` for ref/alt
         windows, ``len(dummy allele)`` for bare ref/alt alleles.
         """
+        _require_host(self._buffers(), "_FlatVariantWindows.fill_empty_groups")
         from .._flat import _Flat
 
         new_fields: dict[str, Any] = {}
@@ -435,6 +465,7 @@ class _FlatVariantWindows:
 
     def __getitem__(self, key) -> "_FlatVariantWindows":
         """Slice the leading (instance) axis of every scalar field and window slot."""
+        _require_host(self._buffers(), "_FlatVariantWindows.__getitem__")
         present = {n: w[key] for n, w in self._present().items()}
         return _FlatVariantWindows(
             {k: v[key] for k, v in self.fields.items()}, **present
@@ -454,6 +485,12 @@ class _FlatVariants:
         None  # _Flat | None — ride-along, shape (b, p, ~v, 2L); flat-mode only
     )
 
+    def _buffers(self) -> list[Any]:
+        bufs = [a for f in self.fields.values() for a in _field_arrays(f)]
+        if self.flank_tokens is not None:
+            bufs.append(self.flank_tokens.data)
+        return bufs
+
     @property
     def shape(self) -> tuple[int | None, ...]:
         return self.fields["start"].shape
@@ -461,6 +498,7 @@ class _FlatVariants:
     def to_ragged(self):
         from ._rag_variants import RaggedVariants
 
+        _require_host(self._buffers(), "_FlatVariants.to_ragged")
         kw = {}
         for name, f in self.fields.items():
             kw[name] = f.to_ragged()
@@ -502,6 +540,7 @@ class _FlatVariants:
         two-level rebasing as ``_FlatAlleles``/``_FlatWindow`` rather than the
         generic instance-axis-leading ``_Flat.__getitem__``.
         """
+        _require_host(self._buffers(), "_FlatVariants.__getitem__")
         out = _FlatVariants({k: v[key] for k, v in self.fields.items()})
         if self.flank_tokens is not None:
             from .._flat import _Flat
@@ -530,6 +569,7 @@ class _FlatVariants:
         return out
 
     def reverse_masked(self, mask: NDArray[np.bool_]) -> "_FlatVariants":
+        _require_host(self._buffers(), "_FlatVariants.reverse_masked")
         # Only alt/ref alleles are reverse-complemented; scalar fields unchanged
         # (matches RaggedVariants.rc_ which only touches alt/ref).
         for name in ("alt", "ref"):
@@ -546,6 +586,7 @@ class _FlatVariants:
         the rebuilt offsets stay consistent across fields. When ``flank_tokens``
         is present, its empty rows are filled with ``2L`` ``unk`` tokens.
         """
+        _require_host(self._buffers(), "_FlatVariants.fill_empty_groups")
         from .._flat import _Flat
 
         new_fields: dict[str, Any] = {}

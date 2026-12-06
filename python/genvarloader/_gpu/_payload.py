@@ -306,7 +306,7 @@ class WindowPayload:
         Returns:
             The device-backed ``_FlatVariantWindows`` or ``_FlatVariants``.
         """
-        from ._build import build_windows  # pyrefly: ignore[missing-import]
+        from ._build import build_windows
 
         return build_windows(self, gpu_ref)
 

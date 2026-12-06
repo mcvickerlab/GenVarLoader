@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import numpy as np
 import pytest
 
@@ -9,31 +7,6 @@ from genvarloader._fasta_cache import _cache_dir_for
 from genvarloader._gpu import GpuReference
 
 CACHE_NAME = "twobit-v1.npz"
-
-
-@pytest.fixture
-def fasta(tmp_path: Path) -> Path:
-    rng = np.random.default_rng(1)
-    c2 = bytearray(rng.choice(np.frombuffer(b"ACGT", np.uint8), 1000).tobytes())
-    c2[400:407] = b"NNNNNNN"  # run in the middle of an ACGT contig
-    seqs = {
-        "c0": b"N",  # length-1 contig, a run touching the next contig's start run
-        "c1": b"NNACGRYKMTANN",  # runs at start/end + IUPAC bytes in the middle
-        "c2": bytes(c2),
-    }
-    assert [len(s) for s in seqs.values()] == [1, 13, 1000]
-    fa = tmp_path / "ref.fa"
-    with open(fa, "wb") as f:
-        for name, s in seqs.items():
-            f.write(b">" + name.encode() + b"\n")
-            for i in range(0, len(s), 60):
-                f.write(s[i : i + 60] + b"\n")
-    return fa
-
-
-@pytest.fixture
-def ref(fasta: Path) -> Reference:
-    return Reference.from_path(fasta)
 
 
 def _expected(ref: Reference, c: int, s: int, e: int) -> np.ndarray:
