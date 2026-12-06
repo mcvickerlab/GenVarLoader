@@ -91,6 +91,10 @@ The setting is per-dataset and travels with it, including into dataloader worker
 This governs *whether* to parallelize, not how many threads to use. The worker count is fixed at import from `GVL_NUM_THREADS`, because rayon reads it when its global thread pool initializes — so it cannot be varied per dataset.
 ```
 
+## Can I use a `.svar3` store as my variant source?
+
+Yes, for haplotypes. `gvl.write(variants="cohort.svar3")` links the dataset to a pre-built genoray `.svar3` store and queries haplotypes from it at read time, with no write-time genotype cache. Output is byte-identical to a `.svar` dataset of the same data. Annotated haplotypes, `variants` and variant-window output, tracks, `min_af`/`max_af`, and splicing with `var_filter="exonic"` raise `NotImplementedError`. Do not append samples or sites to the store after `gvl.write`: the dataset is then rejected on open and you must re-run `gvl.write`. See [write.md](write.md) for the details.
+
 ## Should I use `.svar` or `.svar2` as my variant source?
 
 Both are sparse columnar variant archives from [`genoray`](https://github.com/mcvickerlab/genoray) that `gvl.write(variants=...)` accepts alongside BCF/PGEN; see [write.md](write.md) for how to build one. The two differ in their read-time behavior:

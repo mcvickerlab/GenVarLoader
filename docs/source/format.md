@@ -16,7 +16,8 @@ dataset_dir/
 │   ├── variant_idxs.npy   # variant indices; absent when sourced from .svar or .svar2
 │   ├── dosages.npy        # optional, absent when sourced from .svar or .svar2
 │   ├── variants.arrow     # variant table; absent when sourced from .svar or .svar2
-│   └── svar2_ranges/      # present iff source was .svar2 — see "svar2_ranges layout" below
+│   ├── svar2_ranges/      # present iff source was .svar2 — see "svar2_ranges layout" below
+│   └── svar3_meta.json    # present iff source was .svar3 — see "`.svar3` sources" below
 └── intervals/             # or annot_intervals/ when annotated; present iff tracks given
 ```
 
@@ -44,6 +45,7 @@ cohort scale.
 | `version` | `SemanticVersion \| None` | Package version that wrote this dataset. Drives format dispatch. |
 | `svar_link` | `SvarLink \| None` | Back-reference to a source `.svar`, when present. |
 | `svar2_link` | `Svar2Link \| None` | Back-reference to a source `.svar2`, when present. |
+| `svar3_link` | `Svar3Link \| None` | Back-reference to a source `.svar3`, when present. |
 | `variants_fingerprint` | `Fingerprint \| None` | Bounded content fingerprint of `genotypes/variants.arrow` (blake2b over the first 1 MiB + total size). Set only when [`gvl.concat`](api.md#genvarloader.concat) hardlinks `variants.arrow` from a PGEN/VCF-backed input; `None` for datasets written directly by `gvl.write`. `Dataset.open` verifies it against the on-disk file and raises `ValueError` on mismatch (e.g. the source variant index was rewritten out-of-band); absent (`None`) skips the check. |
 
 `SvarLink`:
@@ -78,6 +80,23 @@ cohort scale.
 
 `.svar2` has no `variant_idxs.npy`/`index.arrow` analogue exposed cheaply, so its fingerprint
 keys on file count + total byte size of the store's data files rather than a variant count.
+
+## `.svar3` sources
+
+`Svar3Link` has the same `relative_path` and `absolute_path` fields as `Svar2Link`, and is resolved at open time in the same order: the `svar3=` argument, the relative path, the absolute path, then a single sibling `*.svar3`.
+
+Its `fingerprint` (`Svar3Fingerprint`) describes the store's content, not its file layout:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `samples` | `list[str]` | Store sample names, in store order. |
+| `ploidy` | `int` | Store ploidy. |
+| `contigs` | `list[str]` | Store contig names. |
+| `n_sites` | `dict[str, int]` | Number of sites on each contig. |
+
+A store re-converted from the same data has the same fingerprint and opens. A store with added samples or sites does not, and `Dataset.open` raises a `ValueError` asking you to re-run `gvl.write`.
+
+`genotypes/svar3_meta.json` holds the store sample order, the ploidy, and the map from dataset contig names to store contig names (the Rust reader does no `chr` normalization). It also records the store's `format_minor` and `features`, which are for diagnostics only and are not checked on open. A `.svar3` dataset has no per-region genotype arrays and no range cache: haplotypes are queried from the store at read time.
 
 ## `genotypes/svar2_ranges/` layout
 

@@ -136,6 +136,9 @@ def write(
             command can do all of this normalization. Likewise, see the `PLINK2 documentation <https://www.cog-genomics.org/plink/2.0>`_
             for PGEN files. Commands of interest include :code:`--make-bpgen` for splitting variants,
             :code:`--normalize` for left-aligning and atomizing overlapping variants, and :code:`--ref-from-fa` for REF allele correction.
+            A path to a pre-built genoray sparse store is also accepted: a ``.svar``, ``.svar2`` or ``.svar3`` directory (or the matching
+            :code:`SparseVar`, :code:`SparseVar2` or :code:`SparseVar3` instance). A ``.svar3`` source supports haplotype output only (see
+            the write guide) and must not be appended to after this call.
         tracks: An :class:`IntervalTrack` (e.g. :class:`BigWigs`, :class:`Table`) or a
             sequence of them. Each track must have a unique ``name``; the on-disk
             layout writes to ``<path>/intervals/<track.name>/``.
