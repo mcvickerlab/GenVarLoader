@@ -41,6 +41,25 @@ from ._variants._sitesonly import DatasetWithSites, SitesSchema, sites_vcf_to_ta
 
 __version__ = importlib.metadata.version("genvarloader")
 
+# GPU symbols resolve lazily so `import genvarloader` never imports torch/triton
+# (and never initializes CUDA) for them.
+_LAZY_GPU = {"GpuReference", "WindowPayload", "build_windows"}
+
+
+def __getattr__(name: str):
+    if name in _LAZY_GPU:
+        from . import _gpu
+
+        value = getattr(_gpu, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | _LAZY_GPU)
+
+
 __all__ = [
     "AnnotatedHaps",
     "ArrayDataset",
@@ -56,6 +75,7 @@ __all__ = [
     "FlatRagged",
     "FlatVariantWindows",
     "FlatVariants",
+    "GpuReference",
     "InsertionFill",
     "Interpolate",
     "Ragged",
@@ -70,6 +90,8 @@ __all__ = [
     "SitesSchema",
     "Table",
     "VarWindowOpt",
+    "WindowPayload",
+    "build_windows",
     "concat",
     "data_registry",
     "get_dummy_dataset",

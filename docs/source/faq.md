@@ -176,3 +176,12 @@ Example of SeqPro translate for RNA and AA -->
 ## Why aren't the methods `with_len()`, `with_seqs()`, etc. combined into `with_settings()`?
 
 These methods modify the type of output returned by a `gvl.Dataset`. In order to allow type checkers like mypy and pyright to know how these settings modify state, they are given their own methods. As a result, if you use a type checker, you will have access to an improved developer workflow with compile-time errors for many common issues. For example, using an incompatible transform or unpacking return values into the wrong number of arguments.
+
+## Why does `device=` raise a `RuntimeError` inside a DataLoader worker?
+
+Setting `VarWindowOpt(device=...)` or `with_settings(flank_device=...)` makes `ds[...]` build tokens on the GPU. Indexing from inside a `torch.utils.data.DataLoader` worker would initialize CUDA in a forked or spawned worker process, which is unsafe, so gvl raises `RuntimeError` there. Keep the workers on the CPU and move only the final step to the GPU, in one of two ways:
+
+- `ds.to_dataloader(device="cuda:0")` (or set the device on the options and call `to_dataloader()`): workers build CPU `WindowPayload` objects and the main-process iterator builds the device tensors.
+- Set `build="deferred"` (or `flank_build="deferred"`), iterate your own `DataLoader` over the payloads, and call `payload.to_device(gpu_ref)` in the main process.
+
+See the "GPU variant windows" section of `dataset.md`.

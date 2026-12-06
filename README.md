@@ -15,6 +15,7 @@ GenVarLoader provides a fast, memory efficient data structure for training seque
 - Generate haplotypes up to 1,000 times faster than reading a FASTA file
 - Generate tracks up to 450 times faster than reading a BigWig
 - **Supports indels** and re-aligns tracks to haplotypes that have them
+- Optionally build variant windows and flank tokens on the GPU from a 2-bit packed reference (`pip install genvarloader[gpu]`)
 - Extensible to new file formats: drop a feature request! Currently supports VCF, PGEN, BigWig, and [genoray](https://github.com/mcvickerlab/genoray)'s sparse `.svar`/`.svar2` variant stores
 
 Documentation is available [here](https://genvarloader.readthedocs.io/). See our [preprint](https://www.biorxiv.org/content/10.1101/2025.01.15.633240) for benchmarking and implementation details.
@@ -24,6 +25,8 @@ Documentation is available [here](https://genvarloader.readthedocs.io/). See our
 ```bash
 pip install genvarloader
 ```
+
+For GPU variant windows, install the optional extra with `pip install genvarloader[gpu]` (adds `torch>=2` and `triton>=3`).
 
 A PyTorch dependency is **not** included since it may require [special instructions](https://pytorch.org/get-started/locally/). GenVarLoader parallelizes its data-loading hot paths in Rust (rayon) out of the box, with no extra dependencies required; you can tune the worker count with the `GVL_NUM_THREADS` environment variable (see the [FAQ](https://genvarloader.readthedocs.io/en/latest/faq.html)).
 

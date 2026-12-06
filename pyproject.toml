@@ -46,6 +46,7 @@ dependencies = [
 cli = ["genvarloader-cli>=0.1.0"]
 tbb = ['tbb']
 pyomp = ['pyomp']
+gpu = ["torch>=2", "triton>=3"]
 
 [project.urls]
 source = "https://github.com/mcvickerlab/GenVarLoader"

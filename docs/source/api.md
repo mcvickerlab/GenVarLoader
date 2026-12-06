@@ -191,3 +191,22 @@ Returned in place of the ragged containers when a Dataset uses [`with_output_for
 
 .. autofunction:: to_nested_tensor
 ```
+
+### GPU variant windows
+
+Needs the `gpu` extra (`pip install genvarloader[gpu]`). See
+the "GPU variant windows" section of `dataset.md`.
+
+```{eval-rst}
+.. currentmodule:: genvarloader
+
+.. autoclass:: GpuReference
+    :members:
+    :exclude-members: __init__
+
+.. autoclass:: WindowPayload
+    :members:
+    :exclude-members: __init__
+
+.. autofunction:: build_windows
+```

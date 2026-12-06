@@ -1,0 +1,4 @@
+reference,n_contigs,n_bases,nbytes,n_runs,pack_s,total_s
+hg38_chr21_chr22,2,97528451,24383837,100,2.256,0.876
+hg38_full (GRCh38.d1.vd1.fa),2779,3107576521,776933694,1019,27.202,26.718
+"hg38_primary (chr1-22,X,Y,M)",25,3088286401,772087500,923,26.445,26.058

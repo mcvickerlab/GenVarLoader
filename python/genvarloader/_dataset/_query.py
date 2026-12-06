@@ -18,6 +18,7 @@ from typing_extensions import assert_never
 
 from .._flat import _Flat, _FlatAnnotatedHaps
 from ._flat_variants import _FlatVariants, _FlatVariantWindows
+from .._gpu._payload import WindowPayload
 from .._ragged import (
     FlatIntervals,
     RaggedAnnotatedHaps,
@@ -140,7 +141,14 @@ def _reshape_outer(o, out_reshape: tuple[int, ...]):
     """
     if isinstance(
         o,
-        (_Flat, _FlatAnnotatedHaps, _FlatVariants, _FlatVariantWindows, FlatIntervals),
+        (
+            _Flat,
+            _FlatAnnotatedHaps,
+            _FlatVariants,
+            _FlatVariantWindows,
+            FlatIntervals,
+            WindowPayload,
+        ),
     ):
         # _FlatVariantWindows.shape mirrors _FlatVariants ((b, p, None) — one None,
         # taken from its scalar `start` field), so it shares this branch: drop the
@@ -197,7 +205,12 @@ def _getitem_unspliced(
         # reverse_complement_ragged; RaggedVariants is Target 7.)
         _VARIANT_TYPES = (RaggedVariants, _FlatVariants, _FlatVariantWindows)
         recon = tuple(
-            reverse_complement_ragged(r, to_rc) if isinstance(r, _VARIANT_TYPES) else r
+            reverse_complement_ragged(r, to_rc)
+            if isinstance(r, _VARIANT_TYPES)
+            # A deferred payload RCs its allele fields like the CPU output would.
+            else r.reverse_masked(to_rc)
+            if isinstance(r, WindowPayload)
+            else r
             for r in recon
         )
 
