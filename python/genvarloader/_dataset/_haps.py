@@ -346,7 +346,12 @@ class Haps(Reconstructor[_H], ABC):
         if issubclass(self.kind, _FlatVariantWindows):
             return self.window_opt is not None and self.window_opt.deferred
         if issubclass(self.kind, RaggedVariants):
-            return self.flank_deferred
+            # Flank tokens are only built when a flank length and LUT are set.
+            return (
+                self.flank_deferred
+                and bool(self.flank_length)
+                and self.token_lut is not None
+            )
         return False
 
     # ---- backend-agnostic query surface ----

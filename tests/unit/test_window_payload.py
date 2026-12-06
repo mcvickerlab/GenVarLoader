@@ -215,12 +215,21 @@ def test_payload_index_forms(ds, idx):
         assert_flat_equal(fpay.fields[k], fcpu.fields[k])
 
 
-def test_payload_device_alone_behaves_deferred(ds):
+def test_payload_device_routes_through_deferred(ds):
+    # A device build is a deferred CPU payload finished on the device in
+    # Dataset.__getitem__ (tests/gpu/test_device_delivery.py covers that step);
+    # its deferred copy (what DataLoader workers run) returns the payload.
     opt = _opt()
-    pay = ds.with_seqs("variant-windows", replace(opt, device="cuda:0"))[:, :]
-    assert isinstance(pay, WindowPayload)
-    fpay = _flank_ds(ds, flank_device="cuda:0")[:, :]
-    assert isinstance(fpay, WindowPayload)
+    dev = ds.with_seqs("variant-windows", replace(opt, device="cuda:0"))
+    assert dev._window_device() == "cuda:0"
+    deferred = dev._as_deferred()
+    assert deferred._window_device() is None
+    assert isinstance(deferred[:, :], WindowPayload)
+    fdev = _flank_ds(ds, flank_device="cuda:0")
+    assert fdev._window_device() == "cuda:0"
+    fdeferred = fdev._as_deferred()
+    assert fdeferred._window_device() is None
+    assert isinstance(fdeferred[:, :], WindowPayload)
 
 
 def test_payload_no_torch_import(phased_svar_gvl, reference):

@@ -21,7 +21,7 @@ from .._ragged import (
 )
 from .._torch import TORCH_AVAILABLE, TorchDataset, get_dataloader
 from .._types import AnnotatedHaps, Idx, StrIdx
-from ._flat_variants import DummyVariant
+from ._flat_variants import DummyVariant, _FlatVariantWindows
 from ._indexing import DatasetIndexer, SpliceIndexer, is_str_arr
 from ._insertion_fill import InsertionFill
 from ._rag_variants import RaggedVariants
@@ -40,6 +40,8 @@ from ._splice import SpliceMap
 
 if TYPE_CHECKING:
     import seqpro as sp
+
+    from .._gpu._loader import DeviceDataLoader
 
 if TORCH_AVAILABLE:
     import torch
@@ -1866,6 +1868,67 @@ class Dataset:
 
         return replace(self, _tracks=new_tracks)  # type: ignore[bad-return]  # dataclasses.replace returns Self but pyrefly widens to base Dataset union
 
+    def _deferred_haps(self) -> Haps | None:
+        """The active reconstructor when it would return a ``WindowPayload``, else ``None``."""
+        recon = self._recon
+        if isinstance(recon, Haps) and recon.deferred_requested:
+            return recon
+        return None
+
+    def _window_device(self) -> str | None:
+        """Device set on the active window / flank-token build (``VarWindowOpt.device`` or ``flank_device``)."""
+        haps = self._deferred_haps()
+        if haps is None:
+            return None
+        if issubclass(haps.kind, _FlatVariantWindows):
+            assert haps.window_opt is not None
+            return haps.window_opt.device
+        return haps.flank_device
+
+    def _as_deferred(self) -> Self:
+        """Copy with the window / flank-token build set to ``"deferred"`` and the device cleared.
+
+        Raises:
+            ValueError: If the dataset does not output variant windows or variants
+                with flank tokens, or its output format is not ``"flat"``.
+        """
+        if self.output_format != "flat":
+            raise ValueError(
+                "Deferred/device window builds require the flat output format;"
+                " call with_output_format('flat')."
+            )
+        recon = self._recon
+        seqs = self._seqs
+        if (
+            isinstance(recon, Haps)
+            and isinstance(seqs, Haps)
+            and issubclass(recon.kind, _FlatVariantWindows)
+        ):
+            assert seqs.window_opt is not None
+            new_seqs = replace(
+                seqs,
+                window_opt=replace(seqs.window_opt, build="deferred", device=None),
+            )
+        elif (
+            isinstance(recon, Haps)
+            and isinstance(seqs, Haps)
+            and issubclass(recon.kind, RaggedVariants)
+            and bool(recon.flank_length)
+            and recon.token_lut is not None
+        ):
+            new_seqs = replace(seqs, flank_build="deferred", flank_device=None)
+        else:
+            raise ValueError(
+                "device= requires variant-window output (with_seqs('variant-windows',"
+                " ...)) or variants with flank tokens (with_seqs('variants') and"
+                " with_settings(flank_length=..., token_alphabet=...,"
+                " unknown_token=...))."
+            )
+        new_recon = _build_reconstructor(
+            new_seqs, self._tracks, self._seqs_kind, self.realign_tracks
+        )
+        return replace(self, _seqs=new_seqs, _recon=new_recon)
+
     def to_torch_dataset(
         self, return_indices: bool, transform: Callable | None
     ) -> TorchDataset:
@@ -1912,7 +1975,8 @@ class Dataset:
         buffer_bytes: int = 2 * 1024**3,
         copy: bool = True,
         heartbeat_seconds: float = 60.0,
-    ) -> td.DataLoader:
+        device: str | torch.device | None = None,
+    ) -> td.DataLoader | DeviceDataLoader:
         """Convert the dataset to a PyTorch :class:`DataLoader <torch.utils.data.DataLoader>`.
 
         The parameters are the same as a :class:`DataLoader <torch.utils.data.DataLoader>`
@@ -1962,8 +2026,35 @@ class Dataset:
             copy: Only used when :code:`mode="double_buffered"`. If :code:`True` (default), each batch owns its data. If :code:`False`,
                 batches are zero-copy views into shared memory and are only valid until the next batch is yielded.
             heartbeat_seconds: Only used when :code:`mode="double_buffered"`. Seconds to wait per slot before checking that the producer is still alive.
+            device: Device (e.g. :code:`"cuda"` or :code:`"cuda:0"`) to build variant-window or flank tokens on. Defaults to
+                the device set with :code:`VarWindowOpt(device=...)` (variant-windows output), else
+                :code:`with_settings(flank_device=...)` (variants output), if any. With a device, the workers (or the main
+                process when :code:`num_workers=0`) only build CPU :class:`WindowPayload` objects, exactly as with
+                :code:`build="deferred"` (so a :code:`transform` receives payloads), and each batch's payloads are built on
+                the device in the main process. Needs the :code:`gpu` extra (torch and triton), the flat output format and
+                :code:`mode=None`.
+
+        Returns:
+            A :class:`DataLoader <torch.utils.data.DataLoader>`, or a :code:`DeviceDataLoader` wrapping one when a device is
+            in effect. The wrapper yields the same batches with every :class:`WindowPayload` (the whole batch, or an
+            element of a top-level tuple, list or dict) replaced by its device-built output; :code:`len()` and every other
+            attribute are forwarded to the wrapped loader.
+
+        Raises:
+            NotImplementedError: If :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"` and a device or a
+                deferred window / flank-token build is set.
+            ValueError: If a device is given but the dataset outputs neither variant windows nor variants with flank
+                tokens.
         """
+        eff_device = device if device is not None else self._window_device()
         if mode is not None:
+            if eff_device is not None or self._deferred_haps() is not None:
+                raise NotImplementedError(
+                    f"mode={mode!r} does not support deferred or device window /"
+                    " flank-token builds (VarWindowOpt(build='deferred' / device=...),"
+                    " with_settings(flank_build='deferred' / flank_device=...), or"
+                    " to_dataloader(device=...)). Use mode=None."
+                )
             # Buffered modes operate directly on the Dataset, not on a TorchDataset wrapper,
             # because they need access to _output_bytes_per_instance and raw indexing.
             return get_dataloader(
@@ -1982,8 +2073,16 @@ class Dataset:
                 copy=copy,
                 heartbeat_seconds=heartbeat_seconds,
             )
-        return get_dataloader(
-            dataset=self.to_torch_dataset(return_indices, transform),
+        dataset = self
+        gpu_ref = None
+        if eff_device is not None:
+            from .._gpu._reference import get_gpu_reference
+
+            # Workers only build CPU payloads: no CUDA in worker processes.
+            dataset = self._as_deferred()
+            gpu_ref = get_gpu_reference(self._require_reference(), eff_device)
+        loader = get_dataloader(
+            dataset=dataset.to_torch_dataset(return_indices, transform),
             batch_size=batch_size,
             shuffle=shuffle,
             sampler=sampler,
@@ -1999,6 +2098,11 @@ class Dataset:
             persistent_workers=persistent_workers,
             pin_memory_device=pin_memory_device,
         )
+        if gpu_ref is None:
+            return loader
+        from .._gpu._loader import DeviceDataLoader
+
+        return DeviceDataLoader(loader, gpu_ref)
 
     def __getitem__(
         self, idx: StrIdx | tuple[StrIdx] | tuple[StrIdx, StrIdx]
@@ -2035,6 +2139,17 @@ class Dataset:
 
         from ._query import QueryView, getitem
 
+        device = self._window_device()
+        if device is not None and TORCH_AVAILABLE and td.get_worker_info() is not None:
+            raise RuntimeError(
+                f"Indexing with a device window build (device={device!r}) is not"
+                " allowed inside a DataLoader worker: workers must not use CUDA."
+                ' Set build="deferred" (VarWindowOpt(build="deferred") or'
+                ' with_settings(flank_build="deferred")) for the worker and build on'
+                " the device in the main process, or use"
+                " Dataset.to_dataloader(device=...), which does this for you."
+            )
+
         view = QueryView(
             idxer=self._idxer,
             sp_idxer=self._sp_idxer,
@@ -2050,13 +2165,35 @@ class Dataset:
         if self.parallel == "auto":
             # Default policy: nothing to establish, so skip the scope entirely
             # and leave the hot path exactly as cheap as it was before #352.
-            return getitem(view, idx)
-        # Set at read time, not when the setting was chosen: this is what carries
-        # the policy into dataloader worker processes, which receive a pickled
-        # copy of this dataset and re-enter here. A ContextVar set in the parent
-        # would not survive a spawn.
-        with parallel_policy(self.parallel):
-            return getitem(view, idx)
+            out = getitem(view, idx)
+        else:
+            # Set at read time, not when the setting was chosen: this is what carries
+            # the policy into dataloader worker processes, which receive a pickled
+            # copy of this dataset and re-enter here. A ContextVar set in the parent
+            # would not survive a spawn.
+            with parallel_policy(self.parallel):
+                out = getitem(view, idx)
+        if device is not None:
+            out = self._payloads_to_device(out, device)
+        return out
+
+    def _require_reference(self) -> Reference:
+        reference = self.reference
+        if reference is None:
+            raise ValueError("A device window build requires a reference genome.")
+        return reference
+
+    def _payloads_to_device(self, out: Any, device: str) -> Any:
+        """Build every ``WindowPayload`` in ``out`` (one output or a tuple) on ``device``."""
+        from .._gpu._payload import WindowPayload
+        from .._gpu._reference import get_gpu_reference
+
+        gpu_ref = get_gpu_reference(self._require_reference(), device)
+        if isinstance(out, tuple):
+            return tuple(
+                o.to_device(gpu_ref) if isinstance(o, WindowPayload) else o for o in out
+            )
+        return out.to_device(gpu_ref) if isinstance(out, WindowPayload) else out
 
 
 SEQ = TypeVar("SEQ", NDArray[np.bytes_], AnnotatedHaps, RaggedVariants)

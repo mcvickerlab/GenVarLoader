@@ -1,0 +1,195 @@
+"""Device delivery: ``ds[...]`` with a device, ``to_dataloader(device=)``, the cache.
+
+The eager CPU path is the oracle: every device-built batch must equal it.
+"""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+import torch
+import torch.utils.data as td
+
+import genvarloader as gvl
+from genvarloader._dataset._flat_variants import _FlatVariants, _FlatVariantWindows
+from genvarloader._gpu._loader import DeviceDataLoader
+from genvarloader._gpu._reference import get_gpu_reference
+
+from .test_build_windows import _assert_fields_equal, _assert_obj_equal, _opt
+
+_WINDOW_NAMES = ("ref_window", "alt_window", "ref", "alt")
+
+
+@pytest.fixture
+def ds(phased_svar_gvl, reference):
+    return gvl.Dataset.open(phased_svar_gvl, reference=reference).with_output_format(
+        "flat"
+    )
+
+
+def _assert_windows_equal(out, cpu, device):
+    assert isinstance(out, _FlatVariantWindows)
+    assert out.shape == cpu.shape
+    for name in _WINDOW_NAMES:
+        w, cw = getattr(out, name), getattr(cpu, name)
+        assert (w is None) == (cw is None), name
+        if cw is not None:
+            assert isinstance(w.data, torch.Tensor)
+            _assert_obj_equal(w, cw, device, name)
+    _assert_fields_equal(out.fields, cpu.fields, device)
+
+
+def _assert_flank_equal(out, cpu, device):
+    assert isinstance(out, _FlatVariants)
+    assert out.shape == cpu.shape
+    assert isinstance(out.flank_tokens.data, torch.Tensor)
+    _assert_obj_equal(out.flank_tokens, cpu.flank_tokens, device, "flank_tokens")
+    _assert_fields_equal(out.fields, cpu.fields, device)
+
+
+def _flank_ds(ds, **kw):
+    return ds.with_seqs("variants").with_settings(
+        flank_length=4, token_alphabet="ACGT", unknown_token=4, **kw
+    )
+
+
+def _check_payload(x):
+    # Runs inside the DataLoader workers: they must hold a deferred CPU payload.
+    assert isinstance(x, gvl.WindowPayload), type(x)
+    return x
+
+
+def _batch_indices(ds, i, batch_size):
+    idx = np.arange(i * batch_size, min((i + 1) * batch_size, len(ds)))
+    return np.unravel_index(idx, ds.shape)
+
+
+def test_direct_getitem_device(ds, device):
+    opt = _opt("window", "window", 4)
+    cpu = ds.with_seqs("variant-windows", opt)[:, :]
+    out = ds.with_seqs("variant-windows", replace(opt, device=device))[:, :]
+    _assert_windows_equal(out, cpu, device)
+
+    fcpu = _flank_ds(ds)[:, :]
+    fout = _flank_ds(ds, flank_device=device)[:, :]
+    _assert_flank_equal(fout, fcpu, device)
+
+
+def test_dataloader_device_workers(ds, device):
+    opt = _opt("allele", "window", 4)
+    eager = ds.with_seqs("variant-windows", opt)
+    dev = ds.with_seqs("variant-windows", replace(opt, device=device))
+    dl = dev.to_dataloader(batch_size=2, num_workers=2, transform=_check_payload)
+    assert isinstance(dl, DeviceDataLoader)
+    assert len(dl) == len(dl.loader) == -(-len(ds) // 2)
+    assert len(dl.dataset) == len(ds)  # forwarded to the wrapped loader
+    n = 0
+    for i, batch in enumerate(dl):
+        r, s = _batch_indices(ds, i, 2)
+        _assert_windows_equal(batch, eager[r, s], device)
+        n += 1
+    assert n == len(dl) > 1
+
+    # device= on an eager dataset is equivalent.
+    dl = eager.to_dataloader(batch_size=2, num_workers=2, device=device)
+    for i, batch in enumerate(dl):
+        r, s = _batch_indices(ds, i, 2)
+        _assert_windows_equal(batch, eager[r, s], device)
+
+
+def test_dataloader_device_flank_tokens(ds, device):
+    eager = _flank_ds(ds)
+    dev = _flank_ds(ds, flank_device=device)
+    dl = dev.to_dataloader(batch_size=2, num_workers=2, transform=_check_payload)
+    n = 0
+    for i, batch in enumerate(dl):
+        r, s = _batch_indices(ds, i, 2)
+        _assert_flank_equal(batch, eager[r, s], device)
+        n += 1
+    assert n == len(dl) > 1
+
+    dl = eager.to_dataloader(batch_size=2, device=device, return_indices=True)
+    for i, (batch, r_idx, s_idx) in enumerate(dl):
+        r, s = _batch_indices(ds, i, 2)
+        np.testing.assert_array_equal(r_idx, r)
+        np.testing.assert_array_equal(s_idx, s)
+        _assert_flank_equal(batch, eager[r, s], device)
+
+
+def test_device_dataloader_nested_batches(ds, device):
+    opt = _opt("window", "window", 4, build="deferred")
+    pay = ds.with_seqs("variant-windows", opt)[:2, 0]
+    gref = get_gpu_reference(ds.reference, device)
+    batches = [pay, (pay, 1), [1, pay], {"a": pay, "b": "x"}]
+    out = list(DeviceDataLoader(batches, gref))
+    assert isinstance(out[0], _FlatVariantWindows)
+    assert isinstance(out[1], tuple) and isinstance(out[1][0], _FlatVariantWindows)
+    assert out[1][1] == 1
+    assert isinstance(out[2], list) and isinstance(out[2][1], _FlatVariantWindows)
+    assert isinstance(out[3]["a"], _FlatVariantWindows) and out[3]["b"] == "x"
+    dl = DeviceDataLoader(batches, gref)
+    assert len(dl) == 4
+    assert dl.count(pay) == 1  # __getattr__ forwards to the wrapped loader
+
+
+class _Wrap(td.Dataset):
+    def __init__(self, ds):
+        self.ds = ds
+
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, i):
+        return self.ds[0, 0]
+
+
+def test_device_in_worker_raises(ds, device):
+    dev = ds.with_seqs("variant-windows", _opt("window", "window", 4, device=device))
+    dl = td.DataLoader(_Wrap(dev), batch_size=None, num_workers=1)
+    with pytest.raises(RuntimeError, match='build="deferred"'):
+        next(iter(dl))
+    fdev = _flank_ds(ds, flank_device=device)
+    dl = td.DataLoader(_Wrap(fdev), batch_size=None, num_workers=1)
+    with pytest.raises(RuntimeError, match='build="deferred"'):
+        next(iter(dl))
+
+
+@pytest.mark.parametrize("mode", ["buffered", "double_buffered"])
+def test_buffered_modes_raise(ds, device, mode):
+    opt = _opt("window", "window", 4)
+    eager = ds.with_seqs("variant-windows", opt)
+    with pytest.raises(NotImplementedError):
+        eager.to_dataloader(mode=mode, device=device)
+    for d in (
+        ds.with_seqs("variant-windows", replace(opt, device=device)),
+        ds.with_seqs("variant-windows", replace(opt, build="deferred")),
+        _flank_ds(ds, flank_device=device),
+        _flank_ds(ds, flank_build="deferred"),
+    ):
+        with pytest.raises(NotImplementedError):
+            d.to_dataloader(mode=mode)
+
+
+def test_device_without_window_output_raises(ds, device):
+    with pytest.raises(ValueError, match="device"):
+        ds.with_seqs("haplotypes").to_dataloader(device=device)
+    with pytest.raises(ValueError, match="flat"):
+        _flank_ds(ds).with_output_format("ragged").to_dataloader(device=device)
+
+
+def test_gpu_reference_cached(reference, device):
+    a = get_gpu_reference(reference, device)
+    b = get_gpu_reference(reference, device)
+    assert a is b
+    assert a.device == torch.device(device)
+
+
+def test_public_exports():
+    from genvarloader._gpu._payload import WindowPayload
+    from genvarloader._gpu._reference import GpuReference
+
+    assert gvl.WindowPayload is WindowPayload
+    assert gvl.GpuReference is GpuReference
+    for name in ("GpuReference", "WindowPayload", "build_windows"):
+        assert name in gvl.__all__
+        assert callable(getattr(gvl, name))

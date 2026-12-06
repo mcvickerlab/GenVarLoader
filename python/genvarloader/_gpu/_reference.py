@@ -24,12 +24,16 @@ if TYPE_CHECKING:
 
     from .._dataset._reference import Reference
 
-__all__ = ["GpuReference"]
+__all__ = ["GpuReference", "get_gpu_reference"]
 
 CACHE_FILENAME = "twobit-v1.npz"
 """Name of the packed-reference cache file inside a ``.gvlfa`` directory."""
 
 _FETCH_BLOCK = 1024
+
+_GPU_REF_CACHE: dict[tuple[int, str], tuple[NDArray[np.uint8], GpuReference]] = {}
+"""Process cache for :func:`get_gpu_reference`. Values keep the reference array alive
+so its ``id`` cannot be reused by another array while the entry exists."""
 
 
 @dataclass(eq=False)
@@ -191,6 +195,31 @@ class GpuReference:
             BLOCK=_FETCH_BLOCK,
         )
         return out
+
+
+def get_gpu_reference(ref: Reference, device: str | torch.device) -> GpuReference:
+    """Return the process-wide cached :class:`GpuReference` for ``ref`` on ``device``.
+
+    Built once per ``(reference array, device)`` pair with
+    :meth:`GpuReference.from_reference` and reused afterwards, so indexing a
+    dataset with a device or creating several device data loaders does not
+    re-pack or re-upload the genome.
+
+    Args:
+        ref: The reference genome.
+        device: A torch device; normalized with ``torch.device`` for the cache key.
+
+    Returns:
+        The cached packed reference on ``device``.
+    """
+    import torch
+
+    key = (id(ref.reference), str(torch.device(device)))
+    hit = _GPU_REF_CACHE.get(key)
+    if hit is None:
+        hit = (ref.reference, GpuReference.from_reference(ref, device))
+        _GPU_REF_CACHE[key] = hit
+    return hit[1]
 
 
 def _nonempty(t: torch.Tensor) -> torch.Tensor:
