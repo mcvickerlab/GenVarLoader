@@ -304,7 +304,7 @@ for payload in td.DataLoader(tds, batch_size=None, sampler=sampler, num_workers=
 
 ### Translating DNA to protein on the device
 
-`gvl.translate_on_device(seqs, offsets, truncate_stop=False)` translates ragged DNA rows that are already on a device (any torch device, including CPU) into protein without a round trip through the host. `seqs` is a 1-D `uint8` tensor of ASCII nucleotides and `offsets` a 1-D `int64` tensor of `n_rows + 1` row boundaries; it returns `(aa, aa_offsets)` on the same device, with `aa` as ASCII amino-acid bytes and `aa_offsets` starting at 0.
+`gvl.translate_on_device(seqs, offsets, truncate_stop=False)` translates ragged DNA rows that are already on a CUDA device into protein without a round trip through the host. `seqs` is a 1-D `uint8` tensor of ASCII nucleotides and `offsets` a 1-D `int64` tensor of `n_rows + 1` row boundaries (non-decreasing and within `seqs`; this is not checked); it returns `(aa, aa_offsets)` on the same device, with `aa` as ASCII amino-acid bytes and `aa_offsets` starting at 0.
 
 The output is byte-identical to `seqpro.AA.translate(..., unknown="X")` on the same rows trimmed to a multiple of 3:
 
@@ -313,7 +313,7 @@ The output is byte-identical to `seqpro.AA.translate(..., unknown="X")` on the s
 - Translation is case-insensitive. A codon containing any byte outside `ACGTacgt` (`N`, IUPAC codes, `-`) becomes `X`.
 - `truncate_stop=True` cuts each row right after its first `*` (the stop is kept).
 
-It needs the `gpu` extra; without it the call raises `ImportError`.
+It needs the `gpu` extra; without it the call raises `ImportError`. CPU tensors raise `ValueError` unless the Triton interpreter is enabled (`TRITON_INTERPRET=1`, for testing).
 
 ```python
 aa, aa_offsets = gvl.translate_on_device(seqs, offsets, truncate_stop=True)

@@ -113,3 +113,11 @@ def test_codon_lut_standard_table():
     assert lut[16 * 0 + 4 * 3 + 2] == ord("M")  # ATG
     assert lut[16 * 3 + 4 * 2 + 0] == ord("*")  # TGA
     assert lut[16 * 3 + 4 * 0 + 2] == ord("*")  # TAG
+
+
+def test_cpu_device_requires_interpreter(monkeypatch):
+    monkeypatch.delenv("TRITON_INTERPRET", raising=False)
+    seqs = torch.frombuffer(bytearray(b"ATGAAA"), dtype=torch.uint8)
+    offs = torch.tensor([0, 6], dtype=torch.int64)
+    with pytest.raises(ValueError, match="TRITON_INTERPRET"):
+        translate_on_device(seqs, offs)

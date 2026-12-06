@@ -6,6 +6,7 @@ free of both; see :func:`genvarloader._gpu._deps._require_gpu_extra`.
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -67,13 +68,18 @@ def translate_on_device(
       ``ACGTacgt`` (e.g. ``N``, IUPAC codes, ``-``) becomes ``X``.
     - Stop codons (``TAA``, ``TAG``, ``TGA``) become ``*``.
 
-    Needs the ``gpu`` extra (torch and triton). Every computation stays on the
-    input device; the only host sync reads the output length to allocate it.
+    Needs the ``gpu`` extra (torch and triton) and a CUDA device (a CPU device
+    works only under the Triton interpreter, ``TRITON_INTERPRET=1``). Every
+    computation stays on the input device, with one host sync per call: reading
+    the output length, or with ``truncate_stop=True`` the boolean compaction of
+    the truncated rows.
 
     Args:
-        seqs: 1-D ``uint8`` tensor of ASCII nucleotides on any device.
-        offsets: 1-D ``int64`` tensor of ``n_rows + 1`` non-decreasing row
-            boundaries into ``seqs``, on the same device.
+        seqs: 1-D ``uint8`` tensor of ASCII nucleotides on a CUDA device.
+        offsets: 1-D ``int64`` tensor of ``n_rows + 1`` row boundaries into
+            ``seqs``, on the same device. Must be non-decreasing and within
+            ``[0, len(seqs)]``; this is not checked (doing so would need a host
+            sync), and violating it reads out of bounds.
         truncate_stop: If True, cut each row right after its first stop codon
             (the ``*`` is kept), matching ``seqpro``'s ``truncate_stop``.
 
@@ -87,6 +93,8 @@ def translate_on_device(
         TypeError: If ``seqs`` is not ``uint8`` or ``offsets`` is not ``int64``.
         ValueError: If the inputs are not 1-D, ``offsets`` is empty, or the two
             tensors are on different devices.
+        ValueError: If the device is not CUDA and the Triton interpreter
+            (``TRITON_INTERPRET=1``) is not enabled.
     """
     _require_gpu_extra()
     import torch
@@ -106,6 +114,11 @@ def translate_on_device(
         raise ValueError(
             f"seqs and offsets must be on the same device, got {seqs.device} and"
             f" {offsets.device}."
+        )
+    if seqs.device.type != "cuda" and os.environ.get("TRITON_INTERPRET") != "1":
+        raise ValueError(
+            f"translate_on_device on a {seqs.device.type} device requires the Triton"
+            " interpreter (TRITON_INTERPRET=1); move the tensors to a CUDA device."
         )
 
     device = seqs.device
