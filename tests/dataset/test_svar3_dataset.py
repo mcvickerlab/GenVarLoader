@@ -1,0 +1,386 @@
+"""Read-path parity: SVAR3-backed datasets vs SVAR1 (`Svar3Haps`).
+
+Every test writes the same BED through a `.svar` store and a `.svar3` store
+converted from the same normalized VCF, opens both, and asserts the SVAR3
+haplotypes are byte-identical to SVAR1's.
+
+Oracle (controller Ruling 6): genoray's batch SVAR1 writer mis-assigns region
+extensions when more than 16 regions on one contig share their first
+overlapping variant (unstable numba argsort). The parity BED below keeps at
+most 16 regions per contig, so batch SVAR1 is a valid oracle here and the
+whole `ds[:, :]` batch (including its random shift draws) can be compared.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import pytest
+
+import genvarloader as gvl
+
+# chr3 is in the reference (and the VCF header) but carries no variants.
+_REF = {
+    "chr1": "GCTAAAGACAATTACATAACATACACGTCAGCACGAAACTTGTTGGCCCAGTGTGAATCGCTTAAGGGTTAAGTAAGTGTGATGCATACGCCTTTACTTGCTGTGTCCACCCCATCGGACTGGCATTTTTATTACACTCAGAAACAGAACTCGGGTAATTTTGACAGGTCACGCAGAGGCGCGCCCTCCTGAAGTGCGTG",
+    "chr2": "GACACTCGCTATGAATCTCTGATTTACCCACTCTGCCAAACTCCAGCGCGGTCAGTTCCATCACCCTAAGTAACCGAATAATGCGTTCGCTCTATTGACT",
+    "chr3": "ACGTTGCAAGGCTTACCGATCGATTGCAACGTAGGCTAGCTAGGATCCATGCAAGCTTGCAGGCATGCAAGCTTGGCACTGGCCGTCGTTTTACAACGTCG",
+}
+
+# (contig, 1-based POS, kind, size, genotypes for S0 S1 S2)
+_VARS = [
+    ("chr1", 5, "snp", 0, ("1|0", "0|0", "0|1")),
+    ("chr1", 10, "del", 6, ("0|1", "1|0", "0|0")),
+    ("chr1", 12, "snp", 0, ("1|0", "0|0", "0|0")),
+    ("chr1", 20, "ins", 4, ("0|0", "0|1", "1|0")),
+    ("chr1", 30, "del", 3, ("1|1", "0|0", "0|0")),
+    ("chr1", 35, "del", 10, ("0|0", "1|0", "0|1")),
+    ("chr1", 50, "snp", 0, ("0|1", "0|1", "0|0")),
+    ("chr1", 52, "del", 2, ("1|0", "0|0", "0|0")),
+    ("chr1", 55, "del", 4, ("0|0", "0|0", "1|0")),
+    ("chr1", 60, "del", 8, ("0|1", "0|0", "0|0")),
+    ("chr1", 70, "del", 5, ("0|1", "1|1", "0|0")),
+    ("chr1", 78, "del", 5, ("0|1", "0|0", "0|0")),
+    ("chr1", 85, "del", 4, ("0|1", "0|0", "0|0")),
+    ("chr1", 90, "ins", 2, ("0|0", "0|0", "1|1")),
+    ("chr1", 100, "snp", 0, ("1|1", "1|1", "1|1")),
+    ("chr1", 101, "del", 3, ("1|0", "0|0", "0|0")),
+    ("chr1", 120, "snp", 0, ("1|0", "0|0", "0|0")),
+    ("chr1", 120, "del", 4, ("0|1", "0|0", "0|0")),
+    ("chr1", 150, "del", 20, ("0|0", "0|0", "0|1")),
+    ("chr2", 8, "ins", 3, ("1|0", "0|0", "0|0")),
+    ("chr2", 15, "del", 7, ("0|1", "0|1", "0|0")),
+    ("chr2", 40, "snp", 0, ("0|0", "1|0", "0|0")),
+    # Removes the last 7 bases of chr2 (0-based 93..99): a deletion at the
+    # contig end, so extension and the kernel's right fill hit the end.
+    ("chr2", 93, "del", 7, ("1|0", "0|1", "0|0")),
+]
+
+# Every region is >= 50 bp so `with_len(50)` is valid at jitter 3 with
+# max_jitter 3; at most 16 regions per contig (see module doc).
+_BED = pl.DataFrame(
+    {
+        "chrom": ["chr1"] * 10 + ["chr2"] * 4 + ["chr3"] * 2,
+        "chromStart": [0, 5, 8, 25, 45, 55, 95, 118, 140, 150, 0, 10, 18, 50, 0, 40],
+        "chromEnd": [
+            60,
+            55,
+            70,
+            80,
+            100,
+            110,
+            150,
+            170,
+            200,
+            200,
+            50,
+            60,
+            80,
+            100,
+            50,
+            100,
+        ],
+        "strand": [
+            "+",
+            "-",
+            "+",
+            "-",
+            "+",
+            "+",
+            "-",
+            "+",
+            "-",
+            "+",
+            "+",
+            "-",
+            "+",
+            "-",
+            "+",
+            "-",
+        ],
+    }
+)
+
+_MAX_JITTER = 3
+_SEED = 1234
+
+
+def _vcf_text() -> str:
+    lines = [
+        "##fileformat=VCFv4.2",
+        *(f"##contig=<ID={c},length={len(s)}>" for c, s in _REF.items()),
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\tS1\tS2",
+    ]
+    for c, pos, kind, size, gts in _VARS:
+        seq = _REF[c]
+        anchor = seq[pos - 1]
+        if kind == "snp":
+            ref, alt = anchor, "ACGT"[("ACGT".index(anchor) + 1) % 4]
+        elif kind == "ins":
+            ref, alt = anchor, anchor + "T" * size
+        else:
+            ref, alt = seq[pos - 1 : pos + size], anchor
+        lines.append(f"{c}\t{pos}\t.\t{ref}\t{alt}\t.\t.\t.\tGT\t" + "\t".join(gts))
+    return "\n".join(lines) + "\n"
+
+
+@pytest.fixture(scope="module")
+def src(tmp_path_factory) -> tuple[Path, Path]:
+    """Normalized, indexed BCF and its FASTA."""
+    d = tmp_path_factory.mktemp("svar3_ds_src")
+    ref = d / "ref.fa"
+    ref.write_text("".join(f">{c}\n{s}\n" for c, s in _REF.items()))
+    subprocess.run(["samtools", "faidx", str(ref)], check=True)
+    vcf = d / "in.vcf"
+    vcf.write_text(_vcf_text())
+    bcf = d / "in.bcf"
+    subprocess.run(
+        ["bcftools", "norm", "-f", str(ref), "-Ob", "-o", str(bcf), str(vcf)],
+        check=True,
+    )
+    subprocess.run(["bcftools", "index", str(bcf)], check=True)
+    return bcf, ref
+
+
+def _svar3_from(bcf: Path, ref: Path, out: Path, tile_size: int = 16) -> Path:
+    from genoray import SparseVar3
+
+    SparseVar3.from_vcf(out, bcf, reference=ref, tile_size=tile_size, overwrite=True)
+    return out
+
+
+@pytest.fixture(scope="module")
+def stores(src, tmp_path_factory) -> tuple[Path, Path]:
+    from genoray import VCF, SparseVar
+
+    bcf, ref = src
+    d = tmp_path_factory.mktemp("svar3_ds_stores")
+    svar1 = d / "store.svar"
+    SparseVar.from_vcf(svar1, VCF(bcf), max_mem="64m", overwrite=True)
+    return svar1, _svar3_from(bcf, ref, d / "store.svar3")
+
+
+@pytest.fixture(scope="module")
+def written(stores, tmp_path_factory) -> tuple[Path, Path]:
+    """The parity BED written via SVAR1 and via SVAR3, max_jitter 3."""
+    from genoray import SparseVar
+
+    svar1, svar3 = stores
+    d = tmp_path_factory.mktemp("svar3_ds_written")
+    p1, p3 = d / "svar1.gvl", d / "svar3.gvl"
+    gvl.write(p1, _BED, variants=SparseVar(svar1), max_jitter=_MAX_JITTER)
+    gvl.write(p3, _BED, variants=svar3, max_jitter=_MAX_JITTER)
+    return p1, p3
+
+
+def _open_pair(written, ref: Path, **kw):
+    p1, p3 = written
+    return (
+        gvl.Dataset.open(p1, reference=ref, rng=_SEED, **kw),
+        gvl.Dataset.open(p3, reference=ref, rng=_SEED, **kw),
+    )
+
+
+def _assert_same(a, b) -> None:
+    assert type(a) is type(b), (type(a), type(b))
+    if isinstance(a, np.ndarray):
+        assert a.shape == b.shape, (a.shape, b.shape)
+        assert np.array_equal(a.view("u1"), b.view("u1")), "dense bytes differ"
+        return
+    oa, ob = np.asarray(a.offsets), np.asarray(b.offsets)
+    assert np.array_equal(oa, ob), f"offsets differ:\nsvar1={oa}\nsvar3={ob}"
+    da, db = np.asarray(a.data).view("u1"), np.asarray(b.data).view("u1")
+    if not np.array_equal(da, db):
+        bad = np.nonzero(da != db)[0][0]
+        row = np.searchsorted(oa.ravel(), bad, side="right") - 1
+        raise AssertionError(f"bytes differ first at {bad} (row {row})")
+
+
+def _configure(ds, output_length, jitter, deterministic, rc_neg):
+    ds = ds.with_seqs("haplotypes").with_settings(
+        jitter=jitter, deterministic=deterministic, rc_neg=rc_neg
+    )
+    return ds.with_len(output_length)
+
+
+@pytest.mark.parametrize("rc_neg", [True, False])
+@pytest.mark.parametrize("deterministic", [True, False])
+@pytest.mark.parametrize("jitter", [0, 3])
+@pytest.mark.parametrize("output_length", ["ragged", "variable", 50, 7])
+def test_svar3_haplotypes_match_svar1(
+    written, src, output_length, jitter, deterministic, rc_neg
+):
+    _, ref = src
+    ds1, ds3 = _open_pair(written, ref)
+    ds1 = _configure(ds1, output_length, jitter, deterministic, rc_neg)
+    ds3 = _configure(ds3, output_length, jitter, deterministic, rc_neg)
+    # Two batches: the second draws from an advanced RNG on both sides.
+    for _ in range(2):
+        _assert_same(ds1[:, :], ds3[:, :])
+
+
+def test_svar3_haplotype_lengths_match_svar1(written, src):
+    _, ref = src
+    ds1, ds3 = _open_pair(written, ref)
+    hl1, hl3 = ds1.haplotype_lengths(), ds3.haplotype_lengths()
+    assert hl1 is not None and hl3 is not None
+    assert (hl1[..., 0] != hl1[..., 1]).any(), "fixture has no het indel"
+    np.testing.assert_array_equal(hl3, hl1)
+
+
+def test_svar3_sample_subset_reordered(written, src):
+    _, ref = src
+    ds1, ds3 = _open_pair(written, ref)
+    sub = ["S2", "S0"]
+    a = ds1.subset_to(samples=sub).with_seqs("haplotypes")[:, :]
+    b = ds3.subset_to(samples=sub).with_seqs("haplotypes")[:, :]
+    _assert_same(a, b)
+
+
+def _region_idx(chrom: str, start: int, end: int) -> int:
+    rows = _BED.with_row_index().filter(
+        (pl.col("chrom") == chrom)
+        & (pl.col("chromStart") == start)
+        & (pl.col("chromEnd") == end)
+    )
+    return int(rows["index"][0])
+
+
+@pytest.mark.parametrize("output_length", ["ragged", 50])
+def test_svar3_deletion_at_contig_end(written, src, output_length):
+    _, ref = src
+    ds1, ds3 = _open_pair(written, ref)
+    r = _region_idx("chr2", 50, 100)
+    ds1 = ds1.with_seqs("haplotypes").with_len(output_length)
+    ds3 = ds3.with_seqs("haplotypes").with_len(output_length)
+    a, b = ds1[r, :], ds3[r, :]
+    _assert_same(a, b)
+    if output_length == "ragged":
+        # S0 ploid 0 carries the 7 bp deletion running to the contig end.
+        lens = np.asarray(b.lengths)
+        assert lens[0, 0] == 43 and lens[0, 1] == 50, lens
+
+
+def test_svar3_region_without_sites(written, src):
+    _, ref = src
+    ds1, ds3 = _open_pair(written, ref)
+    for r in (_region_idx("chr3", 0, 50), _region_idx("chr3", 40, 100)):
+        a = ds1.with_seqs("haplotypes")[r, :]
+        b = ds3.with_seqs("haplotypes")[r, :]
+        _assert_same(a, b)
+        ref_seq = _REF["chr3"]
+        start = int(_BED["chromStart"][r])
+        end = int(_BED["chromEnd"][r])
+        want = ref_seq[start:end].encode()
+        if _BED["strand"][r] == "-":
+            want = want[::-1].translate(bytes.maketrans(b"ACGT", b"TGCA"))
+        assert bytes(np.asarray(b[0, 0])) == want
+
+
+def test_svar3_unsupported_modes_raise(written, src):
+    _, ref = src
+    _, p3 = written
+    ds = gvl.Dataset.open(p3, reference=ref)
+    with pytest.raises(NotImplementedError, match="SVAR3"):
+        ds.with_seqs("annotated")[0, 0]
+    with pytest.raises(NotImplementedError, match="SVAR3"):
+        ds.with_seqs("variants")[0, 0]
+    with pytest.raises(NotImplementedError, match="SVAR3"):
+        gvl.Dataset.open(p3, reference=ref, min_af=0.1).with_seqs("haplotypes")[0, 0]
+    with pytest.raises(NotImplementedError, match="SVAR3"):
+        gvl.Dataset.open(p3, reference=ref, var_fields=["alt", "ilen", "start", "AF"])
+
+
+def test_svar3_tracks_raise(stores, src, tmp_path):
+    import pyBigWig
+
+    _, svar3 = stores
+    _, ref = src
+    bws = {}
+    for i, s in enumerate(["S0", "S1", "S2"]):
+        p = tmp_path / f"{s}.bw"
+        with pyBigWig.open(str(p), "w") as bw:
+            bw.addHeader([(c, len(seq)) for c, seq in _REF.items()], maxZooms=0)
+            bw.addEntries(["chr1"], [0], ends=[200], values=[float(i + 1)])
+        bws[s] = str(p)
+    path = tmp_path / "trk.gvl"
+    gvl.write(path, _BED, variants=svar3, tracks=gvl.BigWigs("bw", bws))
+    ds = gvl.Dataset.open(path, reference=ref)
+    with pytest.raises(NotImplementedError, match="SVAR3"):
+        ds.with_seqs("haplotypes").with_tracks("bw")[0, 0]
+
+
+# ---- store link / fingerprint ----
+
+
+def _small_bed() -> pl.DataFrame:
+    return _BED.filter(pl.col("chrom") == "chr1").head(4)
+
+
+def test_svar3_store_reconverted_opens(written, src, tmp_path):
+    """A store re-converted from the same data with a different tile size opens."""
+    bcf, ref = src
+    _, p3 = written
+    ds_dir = tmp_path / "ds.gvl"
+    shutil.copytree(p3, ds_dir)
+    want = gvl.Dataset.open(ds_dir, reference=ref).with_seqs("haplotypes")[:, :]
+
+    again = _svar3_from(bcf, ref, tmp_path / "again.svar3", tile_size=8)
+    got = gvl.Dataset.open(ds_dir, reference=ref, svar3=again).with_seqs("haplotypes")[
+        :, :
+    ]
+    _assert_same(want, got)
+
+
+def test_svar3_store_moved_opens(src, tmp_path):
+    """Moving the store and the dataset together resolves the relative path."""
+    bcf, ref = src
+    a = tmp_path / "a"
+    a.mkdir()
+    store = _svar3_from(bcf, ref, a / "store.svar3")
+    gvl.write(a / "ds.gvl", _small_bed(), variants=store)
+    want = gvl.Dataset.open(a / "ds.gvl", reference=ref).with_seqs("haplotypes")[:, :]
+
+    b = tmp_path / "b"
+    shutil.move(a, b)
+    assert not store.exists()
+    got = gvl.Dataset.open(b / "ds.gvl", reference=ref).with_seqs("haplotypes")[:, :]
+    _assert_same(want, got)
+
+
+def test_svar3_store_appended_rejected(src, tmp_path):
+    """A store appended after gvl.write (a REAL `SparseVar3.append`) is rejected."""
+    from genoray import SparseVar3
+
+    bcf, ref = src
+    store = _svar3_from(bcf, ref, tmp_path / "store.svar3")
+    gvl.write(tmp_path / "ds.gvl", _small_bed(), variants=store)
+    gvl.Dataset.open(tmp_path / "ds.gvl", reference=ref)  # opens before the append
+
+    # One new sample, S3, as a separate callset.
+    extra_vcf = tmp_path / "extra.vcf"
+    lines = _vcf_text().splitlines()
+    head = [ln for ln in lines if ln.startswith("##")]
+    head.append("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS3")
+    body = [
+        "\t".join(ln.split("\t")[:9] + ["1|1"])
+        for ln in lines
+        if not ln.startswith("#")
+    ]
+    extra_vcf.write_text("\n".join(head + body) + "\n")
+    extra = tmp_path / "extra.bcf"
+    subprocess.run(
+        ["bcftools", "norm", "-f", str(ref), "-Ob", "-o", str(extra), str(extra_vcf)],
+        check=True,
+    )
+    subprocess.run(["bcftools", "index", str(extra)], check=True)
+    with pytest.warns(Warning):
+        SparseVar3(store).append(extra, reference=ref)
+    assert "S3" in SparseVar3(store).available_samples
+
+    with pytest.raises(ValueError, match="(?i)re-run `gvl.write`"):
+        gvl.Dataset.open(tmp_path / "ds.gvl", reference=ref)

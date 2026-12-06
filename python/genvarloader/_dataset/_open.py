@@ -57,6 +57,7 @@ class OpenRequest:
     var_filter: Literal["exonic"] | None = None
     svar: str | Path | None = None
     svar2: str | Path | None = None
+    svar3: str | Path | None = None
     var_fields: list[str] | None = None
 
     def resolve(self) -> RaggedDataset:
@@ -186,8 +187,26 @@ class OpenRequest:
             if metadata.ploidy is None:
                 raise ValueError("Malformed dataset: found genotypes but not ploidy.")
             svar2_meta = self.path / "genotypes" / "svar2_ranges" / "svar2_meta.json"
+            svar3_meta = self.path / "genotypes" / "svar3_meta.json"
             seqs: Haps | Ref | None
-            if svar2_meta.exists():
+            if svar3_meta.exists():
+                from ._svar3_haps import Svar3Haps
+
+                seqs = Svar3Haps.from_path(
+                    path=self.path,
+                    reference=reference,
+                    samples=metadata.samples,
+                    ploidy=metadata.ploidy,
+                    svar3_link=metadata.svar3_link,
+                    svar3_override=self.svar3,
+                    contigs=metadata.contigs,
+                    regions=regions,
+                    min_af=self.min_af,
+                    max_af=self.max_af,
+                    max_jitter=metadata.max_jitter,
+                    var_fields=self.var_fields,
+                )
+            elif svar2_meta.exists():
                 from ._svar2_haps import Svar2Haps
 
                 seqs = Svar2Haps.from_path(

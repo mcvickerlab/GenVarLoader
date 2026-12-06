@@ -36,7 +36,7 @@ use rayon::prelude::*;
 /// - `annot_ref_pos` – optional annotation: reference position per output position (i32;
 ///                     -1 = leading pad, i32::MAX = trailing pad)
 #[allow(clippy::too_many_arguments)]
-fn reconstruct_haplotype_core<'a>(
+pub(crate) fn reconstruct_haplotype_core<'a>(
     n_variants: usize,
     provide: impl Fn(usize) -> (i64, i64, std::borrow::Cow<'a, [u8]>, i32),
     shift: i64,

@@ -1,0 +1,490 @@
+"""SVAR3-backed haplotype reconstructor (dataset read dispatch, unspliced).
+
+``Svar3Haps`` is the SVAR3 sibling of :class:`Svar1Haps` and
+:class:`Svar2Haps`; it shares only the :class:`Haps` role. An SVAR3-backed
+dataset stores no per-region genotypes (``_write._write_from_svar3`` writes
+just ``genotypes/svar3_meta.json`` and the extended ``regions.npy``): every
+read queries the ``.svar3`` store for each ``(query, haplotype)`` cell and
+feeds the calls to the shared Rust reconstruct kernel.
+
+Output is byte-identical to SVAR1 over the same data. For that the kernel gets
+the calls SVAR1 would have *stored* for the region, not just the ones in the
+read window: see ``src/svar3/reconstruct.rs``. Each query therefore carries a
+``windows`` row ``(stored start, walk end, stored extended end)`` built at open
+from ``regions.npy`` and the input regions.
+
+Supported: ``with_seqs("haplotypes")`` / ``"reference"`` with any output length,
+jitter, ``deterministic`` and ``rc_neg``. Everything else (annotated haps,
+variants and variant windows, haplotype-realigned tracks, ``min_af``/``max_af``,
+``var_fields``, the exonic filter, splicing) raises ``NotImplementedError``.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, NoReturn, cast
+
+import numpy as np
+from genoray._types import POS_TYPE
+from numpy.typing import NDArray
+from seqpro.rag import Ragged
+
+from .._flat import _Flat
+from .._ragged import _COMP, RaggedAnnotatedHaps
+from .._threads import should_parallelize
+from .._utils import lengths_to_offsets
+from ..genvarloader import (
+    Svar3Store,
+    reconstruct_haplotypes_from_svar3,
+    svar3_hap_diffs,
+)
+from ._flat_variants import _FlatVariantWindows
+from ._haps import _H, Haps
+from ._protocol import TrackRealigner
+from ._rag_variants import RaggedVariants
+from ._reference import Reference
+from ._svar3_link import Svar3Link, _resolve_svar3, _verify_svar3_fingerprint
+
+if TYPE_CHECKING:
+    from ._splice import SplicePlan
+
+
+_DEFAULT_VAR_FIELDS = ["alt", "ilen", "start"]
+
+
+def _unsupported(what: str) -> NoReturn:
+    raise NotImplementedError(
+        f"{what} is not supported for SVAR3 (.svar3) datasets yet."
+    )
+
+
+@dataclass(kw_only=True, slots=True)
+class Svar3Haps(Haps[_H]):
+    """Read-time SVAR3 haplotype reconstructor. See the module docstring."""
+
+    store: "Svar3Store"
+    """Query handle on the ``.svar3`` store, opened for the mapped contigs."""
+    store_path: Path
+    """The resolved ``.svar3`` store directory."""
+    ds_contigs: list[str]
+    """The dataset's contig names (``regions[:, 0]`` indexes into this)."""
+    contig_map: dict[str, str]
+    """Dataset contig -> store contig. A dataset contig absent here has no store
+    contig, so every haplotype on it is the reference."""
+    sample_haps: NDArray[np.uint32]
+    """``(S, P)`` store haplotype index of each dataset sample's ploids."""
+    windows: NDArray[np.int32]
+    """``(R, 3)`` per-region ``(stored start, walk end, stored extended end)``,
+    i.e. ``(start - max_jitter, end + max_jitter, extended end)``."""
+    ploidy: int
+    """The store's ploidy (backs :attr:`stored_ploidy`)."""
+    _ds_to_store: list[str | None] = field(init=False)
+    """``ds_contigs`` mapped through :attr:`contig_map`, parallel to ``ds_contigs``."""
+
+    def __post_init__(self):
+        R, S = len(self.windows), len(self.sample_haps)
+        # SVAR3 cannot count variants without querying; mirror SVAR2's zero-stride
+        # placeholder (shape is what callers read).
+        self.n_variants = np.broadcast_to(np.zeros((), np.int32), (R, S, self.ploidy))
+        self.available_var_fields = list(_DEFAULT_VAR_FIELDS)
+        self._ds_to_store = [self.contig_map.get(c) for c in self.ds_contigs]
+
+    # ---- backend-agnostic query surface (see Haps) ----
+
+    @property
+    def stored_ploidy(self) -> int:
+        """Ploidy as laid out in the ``.svar3`` store."""
+        return self.ploidy
+
+    @property
+    def has_ref_alleles(self) -> bool:
+        """SVAR3 reads do not surface REF allele bytes."""
+        return False
+
+    @property
+    def has_dosages(self) -> bool:
+        """SVAR3 reads do not emit dosages."""
+        return False
+
+    def var_field_dtype(self, field: str) -> np.dtype:
+        """The dtype of a scalar variant field.
+
+        Raises:
+            KeyError: For ``alt``/``ref`` (no scalar dtype) or an unknown field.
+        """
+        if field == "start":
+            return np.dtype(POS_TYPE)
+        if field == "ilen":
+            return np.dtype(np.int32)
+        raise KeyError(f"no scalar dtype for variant field {field!r} on SVAR3")
+
+    def measure_variant_payload(
+        self, idx: NDArray[np.integer], regions: NDArray[np.integer]
+    ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
+        """Not supported: SVAR3 has no variants output yet."""
+        _unsupported("with_seqs('variants') / 'variant-windows'")
+
+    def ref_allele_bytes(
+        self, idx: NDArray[np.integer], regions: NDArray[np.integer]
+    ) -> NDArray[np.int64]:
+        """Not supported: SVAR3 has no variants output yet."""
+        _unsupported("REF allele output")
+
+    def prepare_var_fields(self, var_fields: list[str]) -> "Svar3Haps":
+        """Not supported: SVAR3 has no variants output yet."""
+        _unsupported("var_fields")
+
+    def check_track_realign_support(
+        self,
+        output_length: Literal["ragged", "variable"] | int,
+        splice_plan: "SplicePlan | None",
+        to_rc: NDArray[np.bool_] | None,
+        ragged_tracks: bool,
+    ) -> None:
+        """Always raises: SVAR3 has no haplotype-realigned tracks yet.
+
+        Raises:
+            NotImplementedError: Always.
+        """
+        _unsupported("Haplotypes with tracks")
+
+    def track_realigner(
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.int32],
+        shifts: NDArray[np.int32],
+        geno_idx: NDArray[np.integer],
+        track_lengths: NDArray[np.integer],
+        out_offsets: NDArray[np.integer],
+        keep: NDArray[np.bool_] | None,
+        keep_offsets: NDArray[np.integer] | None,
+        to_rc: NDArray[np.bool_] | None,
+        base_seed: int,
+    ) -> TrackRealigner:
+        """Always raises: SVAR3 has no haplotype-realigned tracks yet.
+
+        Raises:
+            NotImplementedError: Always.
+        """
+        _unsupported("Haplotypes with tracks")
+
+    # ---- construction ----
+
+    @classmethod
+    def from_path(  # type: ignore[override]  # separate svar3 signature
+        cls,
+        path: Path,
+        reference: Reference | None,
+        samples: list[str],
+        ploidy: int,
+        svar3_link: Svar3Link | None,
+        svar3_override: Path | str | None,
+        contigs: list[str],
+        regions: NDArray[np.int32],
+        kind: type = RaggedVariants,
+        min_af: float | None = None,
+        max_af: float | None = None,
+        max_jitter: int = 0,
+        var_fields: list[str] | None = None,
+    ) -> "Svar3Haps":
+        """Open the SVAR3 read path of the dataset at ``path``.
+
+        Args:
+            path: The dataset directory.
+            reference: The reference genome, if any.
+            samples: The dataset's samples, in dataset order.
+            ploidy: The dataset's ploidy.
+            svar3_link: The dataset's recorded link to its store.
+            svar3_override: A store path that overrides the link.
+            contigs: The dataset's contigs.
+            regions: ``(R, 3)`` sorted input regions ``(contig, start, end)``.
+            kind: The initial output kind.
+            min_af: Must be None (checked on read).
+            max_af: Must be None (checked on read).
+            max_jitter: The dataset's write-time max_jitter.
+            var_fields: Must be None or a subset of ``alt``/``ilen``/``start``.
+
+        Returns:
+            The reconstructor.
+
+        Raises:
+            NotImplementedError: ``var_fields`` asks for a store field.
+            ValueError: The store's content changed since ``gvl.write``, or the
+                metadata disagrees with ``svar3_meta.json``.
+        """
+        if var_fields is not None and set(var_fields) - set(_DEFAULT_VAR_FIELDS):
+            _unsupported(f"var_fields={var_fields}")
+
+        with open(path / "genotypes" / "svar3_meta.json") as f:
+            meta = json.load(f)
+        if int(meta["ploidy"]) != ploidy:
+            raise ValueError(
+                f"svar3_meta.json ploidy ({meta['ploidy']}) != dataset ploidy ({ploidy})."
+            )
+        store_samples: list[str] = meta["store_samples"]
+        s2i = {s: i for i, s in enumerate(store_samples)}
+        if missing := [s for s in samples if s not in s2i]:
+            raise ValueError(f"Samples {missing} not found in svar3_meta.json.")
+        s_idx = np.array([s2i[s] for s in samples], np.uint32)
+        sample_haps = s_idx[:, None] * np.uint32(ploidy) + np.arange(
+            ploidy, dtype=np.uint32
+        )
+
+        store_path = _resolve_svar3(path, svar3_link, svar3_override)
+        _verify_svar3_fingerprint(store_path, svar3_link)
+        contig_map: dict[str, str] = dict(meta["contig_map"])
+        store = Svar3Store(str(store_path), sorted(set(contig_map.values())))
+
+        stored = np.load(path / "regions.npy")
+        regions = np.asarray(regions, np.int32)
+        if stored.shape != regions.shape:
+            raise ValueError(
+                f"regions.npy shape {stored.shape} != input regions {regions.shape}."
+            )
+        windows = np.stack(
+            [stored[:, 1], regions[:, 2] + max_jitter, stored[:, 2]], axis=1
+        ).astype(np.int32)
+
+        return cls(
+            path=path,
+            reference=reference,
+            kind=cast("type[_H]", kind),
+            filter=None,
+            min_af=min_af,
+            max_af=max_af,
+            store=store,
+            store_path=store_path,
+            ds_contigs=list(contigs),
+            contig_map=contig_map,
+            sample_haps=np.ascontiguousarray(sample_haps, np.uint32),
+            windows=np.ascontiguousarray(windows, np.int32),
+            ploidy=ploidy,
+        )
+
+    # ---- reconstructor entry ----
+
+    def __call__(
+        self,
+        idx: NDArray[np.integer],
+        r_idx: NDArray[np.integer],
+        regions: NDArray[np.int32],
+        output_length: Literal["ragged", "variable"] | int,
+        jitter: int,
+        rng: np.random.Generator,
+        deterministic: bool,
+        splice_plan: "SplicePlan | None" = None,
+        flat: bool = False,
+        to_rc: "NDArray[np.bool_] | None" = None,
+    ) -> _H:
+        if issubclass(self.kind, (RaggedVariants, _FlatVariantWindows)):
+            _unsupported("with_seqs('variants') / 'variant-windows'")
+        if issubclass(self.kind, RaggedAnnotatedHaps):
+            _unsupported("with_seqs('annotated')")
+        haps, *_ = self.get_haps_and_shifts(
+            idx=idx,
+            regions=regions,
+            output_length=output_length,
+            rng=rng,
+            deterministic=deterministic,
+            splice_plan=splice_plan,
+        )
+        if to_rc is None or not bool(np.asarray(to_rc).any()):
+            return cast(_H, haps)
+        out = _Flat.from_offsets(
+            np.asarray(haps.data), haps.shape, np.asarray(haps.offsets, np.int64)
+        ).view("S1")
+        return cast(_H, out.reverse_masked(np.asarray(to_rc, np.bool_), comp=_COMP))
+
+    def _guard_unsupported(self, splice_plan: "SplicePlan | None") -> None:
+        if self.min_af is not None or self.max_af is not None:
+            _unsupported("min_af/max_af filtering")
+        if self.filter == "exonic":
+            _unsupported("var_filter='exonic'")
+        if splice_plan is not None:
+            _unsupported("Spliced haplotypes")
+
+    # ---- lengths ----
+
+    def _cells(
+        self, idx: NDArray[np.integer]
+    ) -> tuple[NDArray[np.intp], NDArray[np.uint32]]:
+        """Region index ``(b,)`` and store haplotypes ``(b, P)`` of each query."""
+        R, S = len(self.windows), len(self.sample_haps)
+        r_q, s_q = np.unravel_index(np.asarray(idx, np.intp), (R, S))
+        return r_q, self.sample_haps[s_q]
+
+    def _contig_groups(
+        self, regions: NDArray[np.int32]
+    ) -> list[tuple[int, NDArray[np.intp]]]:
+        """``(dataset contig index, query positions)`` per contig, in query order."""
+        cids = regions[:, 0]
+        return [
+            (int(ci), np.nonzero(cids == ci)[0].astype(np.intp))
+            for ci in np.unique(cids)
+        ]
+
+    def _haplotype_diffs(
+        self, idx: NDArray[np.integer], regions: NDArray[np.int32]
+    ) -> NDArray[np.int32]:
+        """``(b, P)`` haplotype length deltas over each query's read window."""
+        regions = np.asarray(regions, np.int32)
+        _, haps = self._cells(idx)
+        diffs = np.zeros((len(regions), self.ploidy), np.int32)
+        for ci, qsel in self._contig_groups(regions):
+            contig = self._ds_to_store[ci]
+            if contig is None:
+                continue  # no store contig: every haplotype is the reference
+            d = svar3_hap_diffs(
+                self.store,
+                contig,
+                np.ascontiguousarray(regions[qsel, 1:3], np.int32),
+                np.ascontiguousarray(haps[qsel], np.uint32),
+            )
+            diffs[qsel] = np.asarray(d, np.int32)
+        return diffs
+
+    def _haplotype_ilens(
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        deterministic: bool,
+        keep: NDArray[np.bool_] | None = None,
+        keep_offsets: NDArray[np.integer] | None = None,
+    ) -> NDArray[np.int32]:
+        """Per-haplotype length deltas. Backs ``Dataset.haplotype_lengths``.
+
+        Raises:
+            NotImplementedError: A ``keep`` mask is given (exonic filter).
+        """
+        if keep is not None or keep_offsets is not None:
+            _unsupported("var_filter='exonic'")
+        return self._haplotype_diffs(idx, np.asarray(regions, np.int32))
+
+    def haplotype_lengths_for_plan(
+        self, idx: NDArray[np.integer], regions: NDArray[np.int32]
+    ) -> NDArray[np.int32]:
+        """Per-query haplotype lengths (reference span plus deltas)."""
+        regions = np.asarray(regions, np.int32)
+        lengths = regions[:, 2] - regions[:, 1]
+        return (lengths[:, None] + self._haplotype_diffs(idx, regions)).astype(np.int32)
+
+    # ---- reconstruct ----
+
+    def get_haps_and_shifts(
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        output_length: Literal["ragged", "variable"] | int,
+        rng: np.random.Generator,
+        deterministic: bool,
+        splice_plan: "SplicePlan | None" = None,
+        to_rc: "NDArray[np.bool_] | None" = None,
+    ) -> tuple[
+        _H,
+        NDArray[np.intp],
+        NDArray[np.int32],
+        NDArray[np.int32],
+        NDArray[np.int32],
+        NDArray[np.bool_] | None,
+        NDArray[np.int64] | None,
+    ]:
+        """Reconstruct haplotypes and return the role's 7-tuple.
+
+        ``geno_offset_idx`` is a placeholder (there are no stored genotypes);
+        ``keep``/``keep_offsets`` are None. ``to_rc`` is applied by
+        :meth:`__call__`, not here.
+        """
+        self._guard_unsupported(splice_plan)
+        assert self.reference is not None, "haplotypes need a reference"
+        regions = np.asarray(regions, np.int32)
+        P = self.ploidy
+        b = len(idx)
+        lengths = (regions[:, 2] - regions[:, 1]).astype(np.int32)
+        r_q, haps = self._cells(idx)
+
+        # Same arithmetic and the same single RNG draw as Svar1Haps._prepare_request.
+        diffs = self._haplotype_diffs(idx, regions)
+        hap_lengths = (lengths[:, None] + diffs).astype(np.int32)
+        if deterministic or isinstance(output_length, str):
+            shifts = np.zeros((b, P), np.int32)
+        else:
+            max_shift = diffs.clip(min=0)
+            max_shift += (lengths - output_length).clip(min=0)[:, None]
+            shifts = rng.integers(0, max_shift + 1, dtype=np.int32)
+
+        if isinstance(output_length, int):
+            out_lengths = np.full((b, P), output_length, np.int64)
+            ffi_len = int(output_length)
+        else:
+            out_lengths = hap_lengths.astype(np.int64)
+            ffi_len = -1
+        out_offsets = lengths_to_offsets(out_lengths, np.int64)
+        total = int(out_offsets[-1])
+        pad = np.uint8(self.reference.pad_char)
+
+        groups = self._contig_groups(regions)
+        out: NDArray[np.uint8] | None = None
+        for ci, qsel in groups:
+            ref_, ref_offsets = self._ref_for_contig(ci)
+            g_regions = np.ascontiguousarray(regions[qsel, :3], np.int32)
+            g_regions[:, 0] = 0  # index into the single-contig ref slice
+            g_lens = out_lengths[qsel].ravel()
+            g_off = lengths_to_offsets(g_lens, np.int64)
+            g_data = np.asarray(
+                reconstruct_haplotypes_from_svar3(
+                    self.store,
+                    self._ds_to_store[ci],
+                    g_regions,
+                    np.ascontiguousarray(self.windows[r_q[qsel]], np.int32),
+                    np.ascontiguousarray(haps[qsel], np.uint32),
+                    np.ascontiguousarray(shifts[qsel], np.int32),
+                    g_off,
+                    ref_,
+                    ref_offsets,
+                    pad,
+                    ffi_len,
+                    should_parallelize(int(g_off[-1])),
+                ),
+                np.uint8,
+            )
+            if len(groups) == 1:
+                out = g_data
+                break
+            if out is None:
+                out = np.empty(total, np.uint8)
+            # Scatter the group's rows to their global (q * P + p) positions.
+            rows = (qsel[:, None] * P + np.arange(P)).ravel()
+            dst = out_offsets[rows]
+            within = np.arange(int(g_off[-1]), dtype=np.int64) - np.repeat(
+                g_off[:-1], g_lens
+            )
+            out[np.repeat(dst, g_lens) + within] = g_data
+        if out is None:
+            out = np.empty(total, np.uint8)
+
+        flat = cast(
+            "Ragged[np.bytes_]",
+            _Flat.from_offsets(out, (b, P, None), out_offsets).view("S1"),
+        )
+        geno_offset_idx = np.repeat(np.asarray(idx, np.intp)[:, None], P, axis=1)
+        return (
+            cast(_H, flat),
+            geno_offset_idx,
+            shifts,
+            diffs,
+            hap_lengths,
+            None,
+            None,
+        )
+
+    def _ref_for_contig(
+        self, contig_idx: int
+    ) -> tuple[NDArray[np.uint8], NDArray[np.int64]]:
+        """The single-contig reference slice and its ``[0, len]`` offsets."""
+        ref = self.reference
+        assert ref is not None
+        o_s, o_e = int(ref.offsets[contig_idx]), int(ref.offsets[contig_idx + 1])
+        ref_ = np.ascontiguousarray(ref.reference[o_s:o_e], np.uint8)
+        return ref_, np.array([0, o_e - o_s], np.int64)

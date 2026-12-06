@@ -128,6 +128,7 @@ class Dataset:
         *,
         svar: str | Path | None = None,
         svar2: str | Path | None = None,
+        svar3: str | Path | None = None,
     ) -> RaggedDataset[MaybeRSEQ, MaybeRTRK]: ...
     @staticmethod
     @overload
@@ -147,6 +148,7 @@ class Dataset:
         *,
         svar: str | Path | None = None,
         svar2: str | Path | None = None,
+        svar3: str | Path | None = None,
     ) -> RaggedDataset[RaggedSeqs, MaybeRTRK]: ...
     @staticmethod
     def open(
@@ -165,6 +167,7 @@ class Dataset:
         *,
         svar: str | Path | None = None,
         svar2: str | Path | None = None,
+        svar3: str | Path | None = None,
     ) -> RaggedDataset[MaybeRSEQ, MaybeRTRK]:
         """Open a dataset from a path.
 
@@ -201,6 +204,11 @@ class Dataset:
             svar2: Override the recorded ``.svar2`` location. Use when the original
                 ``.svar2`` store has moved and the dataset cannot find it via the
                 stored relative/absolute path or by sibling discovery.
+            svar3: Override the recorded ``.svar3`` location. Use when the original
+                ``.svar3`` store has moved or was re-converted and the dataset cannot
+                find it via the stored relative/absolute path or by sibling
+                discovery. The store must hold the same content (samples, ploidy,
+                contigs, site counts) as when the dataset was written.
         """
         from ._open import OpenRequest
 
@@ -219,6 +227,7 @@ class Dataset:
             var_filter=var_filter,
             svar=svar,
             svar2=svar2,
+            svar3=svar3,
         ).resolve()
 
     def with_settings(

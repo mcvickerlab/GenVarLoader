@@ -24,6 +24,8 @@ fn genvarloader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<svar2::store::Svar2Store>()?;
     m.add_class::<svar3::store::Svar3Store>()?;
     m.add_function(wrap_pyfunction!(svar3::extend::svar3_max_ends, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar3_hap_diffs, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::reconstruct_haplotypes_from_svar3, m)?)?;
     m.add_function(wrap_pyfunction!(ragged::ragged_to_padded, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::intervals_to_tracks, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::get_diffs_sparse, m)?)?;
