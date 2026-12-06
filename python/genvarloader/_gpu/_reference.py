@@ -7,6 +7,7 @@ cheap and works without the ``gpu`` extra installed.
 from __future__ import annotations
 
 import os
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,6 +18,7 @@ from loguru import logger
 from numpy.typing import NDArray
 
 from .._fasta_cache import _cache_dir_for, is_gvlfa
+from ._deps import _require_gpu_extra
 from ._pack import pack_2bit
 
 if TYPE_CHECKING:
@@ -31,9 +33,14 @@ CACHE_FILENAME = "twobit-v1.npz"
 
 _FETCH_BLOCK = 1024
 
-_GPU_REF_CACHE: dict[tuple[int, str], tuple[NDArray[np.uint8], GpuReference]] = {}
-"""Process cache for :func:`get_gpu_reference`. Values keep the reference array alive
-so its ``id`` cannot be reused by another array while the entry exists."""
+_GPU_REF_CACHE: dict[tuple[int, str], GpuReference] = {}
+"""Process cache for :func:`get_gpu_reference`, keyed on ``(id(ref.reference),
+normalized device)``. Holds no reference to the host array: a
+``weakref.finalize`` on the array removes the entry when it is collected, so its
+``id`` cannot be reused while the entry exists."""
+
+_GPU_REF_PINNED: dict[tuple[int, str], object] = {}
+"""Host arrays pinned for cache entries whose array is not weak-referenceable."""
 
 
 @dataclass(eq=False)
@@ -86,7 +93,9 @@ class GpuReference:
         Raises:
             ValueError: If ``device`` is a CPU device and ``TRITON_INTERPRET`` is not
                 ``"1"``.
+            ImportError: If the ``gpu`` extra (torch and triton) is not installed.
         """
+        _require_gpu_extra()
         import torch
 
         device = torch.device(device)
@@ -203,23 +212,50 @@ def get_gpu_reference(ref: Reference, device: str | torch.device) -> GpuReferenc
     Built once per ``(reference array, device)`` pair with
     :meth:`GpuReference.from_reference` and reused afterwards, so indexing a
     dataset with a device or creating several device data loaders does not
-    re-pack or re-upload the genome.
+    re-pack or re-upload the genome. An entry is dropped when ``ref.reference``
+    is garbage collected; the cache never keeps the host array alive.
 
     Args:
         ref: The reference genome.
-        device: A torch device; normalized with ``torch.device`` for the cache key.
+        device: A torch device. An index-less ``"cuda"`` is resolved to the current
+            CUDA device, so ``"cuda"`` and ``"cuda:0"`` share one entry.
 
     Returns:
         The cached packed reference on ``device``.
+
+    Raises:
+        ImportError: If the ``gpu`` extra (torch and triton) is not installed.
+    """
+    _require_gpu_extra()
+    dev = _normalize_device(device)
+    host = ref.reference
+    key = (id(host), str(dev))
+    hit = _GPU_REF_CACHE.get(key)
+    if hit is None:
+        hit = GpuReference.from_reference(ref, dev)
+        try:
+            # Drop the entry when the host array dies, before its id can be reused.
+            weakref.finalize(host, _GPU_REF_CACHE.pop, key, None)
+        except TypeError:
+            # Not weak-referenceable: pin the array instead so its id stays unique
+            # for the life of the entry (the pre-weakref behavior; leaks on purpose).
+            _GPU_REF_PINNED[key] = host
+        _GPU_REF_CACHE[key] = hit
+    return hit
+
+
+def _normalize_device(device: str | torch.device) -> torch.device:
+    """``torch.device(device)``, with an index-less CUDA device given its current index.
+
+    Only called in the main process (device builds raise inside DataLoader
+    workers), so resolving the current CUDA device here is safe.
     """
     import torch
 
-    key = (id(ref.reference), str(torch.device(device)))
-    hit = _GPU_REF_CACHE.get(key)
-    if hit is None:
-        hit = (ref.reference, GpuReference.from_reference(ref, device))
-        _GPU_REF_CACHE[key] = hit
-    return hit[1]
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    return dev
 
 
 def _nonempty(t: torch.Tensor) -> torch.Tensor:

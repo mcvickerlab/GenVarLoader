@@ -3,6 +3,8 @@
 The eager CPU path is the oracle: every device-built batch must equal it.
 """
 
+import gc
+from collections import namedtuple
 from dataclasses import replace
 
 import numpy as np
@@ -13,7 +15,12 @@ import torch.utils.data as td
 import genvarloader as gvl
 from genvarloader._dataset._flat_variants import _FlatVariants, _FlatVariantWindows
 from genvarloader._gpu._loader import DeviceDataLoader
-from genvarloader._gpu._reference import get_gpu_reference
+from genvarloader._dataset._reference import Reference
+from genvarloader._gpu._reference import (
+    _GPU_REF_CACHE,
+    _normalize_device,
+    get_gpu_reference,
+)
 
 from .test_build_windows import _assert_fields_equal, _assert_obj_equal, _opt
 
@@ -120,15 +127,18 @@ def test_device_dataloader_nested_batches(ds, device):
     opt = _opt("window", "window", 4, build="deferred")
     pay = ds.with_seqs("variant-windows", opt)[:2, 0]
     gref = get_gpu_reference(ds.reference, device)
-    batches = [pay, (pay, 1), [1, pay], {"a": pay, "b": "x"}]
+    Batch = namedtuple("Batch", ["x", "i"])
+    batches = [pay, (pay, 1), [1, pay], {"a": pay, "b": "x"}, Batch(pay, 2)]
     out = list(DeviceDataLoader(batches, gref))
     assert isinstance(out[0], _FlatVariantWindows)
     assert isinstance(out[1], tuple) and isinstance(out[1][0], _FlatVariantWindows)
     assert out[1][1] == 1
     assert isinstance(out[2], list) and isinstance(out[2][1], _FlatVariantWindows)
     assert isinstance(out[3]["a"], _FlatVariantWindows) and out[3]["b"] == "x"
+    assert type(out[4]) is Batch
+    assert isinstance(out[4].x, _FlatVariantWindows) and out[4].i == 2
     dl = DeviceDataLoader(batches, gref)
-    assert len(dl) == 4
+    assert len(dl) == 5
     assert dl.count(pay) == 1  # __getattr__ forwards to the wrapped loader
 
 
@@ -181,7 +191,37 @@ def test_gpu_reference_cached(reference, device):
     a = get_gpu_reference(reference, device)
     b = get_gpu_reference(reference, device)
     assert a is b
-    assert a.device == torch.device(device)
+    assert a.device == _normalize_device(device)
+
+
+def test_gpu_reference_cache_released(fasta, device):
+    """Dropping the Reference drops its cache entry; the cache pins no host array."""
+    r = Reference.from_path(fasta)
+    key = (id(r.reference), str(_normalize_device(device)))
+    get_gpu_reference(r, device)
+    assert key in _GPU_REF_CACHE
+    del r
+    gc.collect()
+    assert key not in _GPU_REF_CACHE
+
+
+def test_gpu_reference_cache_per_reference(fasta, device):
+    r1, r2 = Reference.from_path(fasta), Reference.from_path(fasta)
+    g1, g2 = get_gpu_reference(r1, device), get_gpu_reference(r2, device)
+    assert g1 is not g2
+    assert get_gpu_reference(r1, device) is g1
+    assert (id(r1.reference), str(g1.device)) in _GPU_REF_CACHE
+    assert (id(r2.reference), str(g2.device)) in _GPU_REF_CACHE
+
+
+def test_normalize_device(monkeypatch):
+    assert _normalize_device("cpu") == torch.device("cpu")
+    assert _normalize_device("cuda:2") == torch.device("cuda", 2)
+    # Index-less "cuda" resolves to the current device, so "cuda" and "cuda:N"
+    # share a cache entry (no CUDA needed: current_device is patched).
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    assert _normalize_device("cuda") == torch.device("cuda", 3)
+    assert _normalize_device(torch.device("cuda")) == torch.device("cuda", 3)
 
 
 def test_public_exports():
@@ -193,3 +233,30 @@ def test_public_exports():
     for name in ("GpuReference", "WindowPayload", "build_windows"):
         assert name in gvl.__all__
         assert callable(getattr(gvl, name))
+
+
+def test_rc_neg_device_parity(ds, device):
+    """Under rc_neg the device build equals the eager CPU output (windows + flank tokens)."""
+    d = ds.with_settings(rc_neg=True)
+    opt = _opt("allele", "allele", 4)
+    cpu = d.with_seqs("variant-windows", opt)[:, :]
+    out = d.with_seqs("variant-windows", replace(opt, device=device))[:, :]
+    _assert_windows_equal(out, cpu, device)
+    gref = get_gpu_reference(ds.reference, device)
+    pay = d.with_seqs("variant-windows", replace(opt, build="deferred"))[:, :]
+    _assert_windows_equal(pay.to_device(gref), cpu, device)
+    wopt = _opt("window", "window", 4)
+    wcpu = d.with_seqs("variant-windows", wopt)[:, :]
+    wout = d.with_seqs("variant-windows", replace(wopt, device=device))[:, :]
+    _assert_windows_equal(wout, wcpu, device)
+
+    fd = _flank_ds(ds, rc_neg=True)
+    fcpu = fd[:, :]
+    # The fixture has '-' strand regions, so rc_neg must actually change alleles.
+    plain = _flank_ds(ds, rc_neg=False)[:, :]
+    assert not np.array_equal(
+        fcpu.fields["alt"].byte_data, plain.fields["alt"].byte_data
+    )
+    _assert_flank_equal(fd.with_settings(flank_device=device)[:, :], fcpu, device)
+    fpay = fd.with_settings(flank_build="deferred")[:, :]
+    _assert_flank_equal(fpay.to_device(gref), fcpu, device)

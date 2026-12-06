@@ -38,7 +38,11 @@ def build_windows(
     Raises:
         ValueError: If ``payload`` was built against a different reference
             (contig lengths differ from ``gpu_ref``'s).
+        ImportError: If the ``gpu`` extra (torch and triton) is not installed.
     """
+    from ._deps import _require_gpu_extra
+
+    _require_gpu_extra()
     from ._build import build_windows as _build_windows
 
     return _build_windows(payload, gpu_ref)

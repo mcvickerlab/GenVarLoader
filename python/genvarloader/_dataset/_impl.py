@@ -286,7 +286,8 @@ class Dataset:
                 ``flank_source="haplotype"``, tracks, or ``.svar2`` datasets. For ``"variant-windows"`` set
                 :class:`VarWindowOpt(build=...) <genvarloader.VarWindowOpt>` instead.
             flank_device: Device (e.g. ``"cuda:0"``; a ``torch.device`` is stored as its ``str``) to build
-                ride-along ``flank_tokens`` on. Same restrictions as ``flank_build="deferred"``.
+                ride-along ``flank_tokens`` on. Same restrictions as ``flank_build="deferred"``. Raises
+                ``ImportError`` if the ``gpu`` extra (torch and triton) is not installed.
             dummy_variant: A :class:`DummyVariant` to insert into empty (region, sample, ploid) variant
                 groups so every group has at least one variant. Valid for the ``"variants"``
                 and ``"variant-windows"`` outputs (see
@@ -489,6 +490,9 @@ class Dataset:
                     )
                 build_kw["flank_build"] = flank_build
             if flank_device is not None:
+                from .._gpu._deps import _require_gpu_extra
+
+                _require_gpu_extra()
                 build_kw["flank_device"] = str(flank_device)
             to_evolve["_seqs"] = replace(haps, **build_kw)
 
@@ -2043,9 +2047,14 @@ class Dataset:
         Raises:
             NotImplementedError: If :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"` and a device or a
                 deferred window / flank-token build is set.
+            ImportError: If ``device`` is given and the :code:`gpu` extra (torch and triton) is not installed.
             ValueError: If a device is given but the dataset outputs neither variant windows nor variants with flank
                 tokens.
         """
+        if device is not None:
+            from .._gpu._deps import _require_gpu_extra
+
+            _require_gpu_extra()
         eff_device = device if device is not None else self._window_device()
         if mode is not None:
             if eff_device is not None or self._deferred_haps() is not None:

@@ -174,6 +174,8 @@ class _Stager:
         arrays, offsets = self._arrays, self._offsets
 
         def get(key: int) -> torch.Tensor:
+            # Every tensor is a view into the one staging buffer `buf`: keeping any
+            # single field tensor alive retains the whole batch's staging allocation.
             a, off = arrays[key], offsets[key]
             t = buf[off : off + a.nbytes].view(_torch_dtype(a.dtype))
             return t.reshape(a.shape)
@@ -181,8 +183,23 @@ class _Stager:
         return get
 
 
+_SIGNED_FALLBACK = {2: "int16", 4: "int32", 8: "int64"}
+
+
 def _torch_dtype(dt: np.dtype) -> torch.dtype:
-    return torch.from_numpy(np.empty(0, dt)).dtype
+    """The torch dtype matching numpy ``dt``.
+
+    torch < 2.3 has no ``uint16``/``uint32``/``uint64``: such buffers are staged as
+    the same-width signed dtype instead. The bytes are unchanged (a bit-level
+    view), but the device tensor's dtype is signed on those torch versions.
+    """
+    dt = np.dtype(dt)
+    try:
+        return torch.from_numpy(np.empty(0, dt)).dtype
+    except TypeError:
+        if dt.kind != "u" or dt.itemsize not in _SIGNED_FALLBACK:
+            raise
+        return getattr(torch, _SIGNED_FALLBACK[dt.itemsize])
 
 
 def _stage_obj(stage: _Stager, obj: Any) -> Any:

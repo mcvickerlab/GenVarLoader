@@ -305,7 +305,13 @@ class WindowPayload:
 
         Returns:
             The device-backed ``_FlatVariantWindows`` or ``_FlatVariants``.
+
+        Raises:
+            ImportError: If the ``gpu`` extra (torch and triton) is not installed.
         """
+        from ._deps import _require_gpu_extra
+
+        _require_gpu_extra()
         from ._build import build_windows
 
         return build_windows(self, gpu_ref)

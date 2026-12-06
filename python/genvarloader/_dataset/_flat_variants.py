@@ -341,7 +341,9 @@ class VarWindowOpt:
     finished on a device later; it needs neither torch nor triton and requires
     ``with_output_format("flat")``. ``device`` (a device string such as
     ``"cuda:0"``; a ``torch.device`` is stored as its ``str``) names the device to
-    build on. Neither is supported with ``flank_source="haplotype"``.
+    build on; setting it raises ``ImportError`` right away if the ``gpu`` extra
+    (torch and triton) is not installed. Neither is supported with
+    ``flank_source="haplotype"``.
     """
 
     flank_length: int
@@ -368,6 +370,10 @@ class VarWindowOpt:
                 "flank_source='haplotype' is not supported with build='deferred' or"
                 " device=...; use the eager CPU path (build='eager', device=None)."
             )
+        if self.device is not None:
+            from .._gpu._deps import _require_gpu_extra
+
+            _require_gpu_extra()
         # Normalize to the raw byte alphabet so downstream consumers (e.g.
         # ``build_token_lut``) only ever see ``bytes``.
         object.__setattr__(

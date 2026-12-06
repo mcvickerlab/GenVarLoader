@@ -361,3 +361,22 @@ def test_device_object_numpy_helpers_raise(ds, gpu_ref):
     with pytest.raises(TypeError):
         fout.fill_empty_groups(gvl.DummyVariant(), 4)
     assert fout.reshape((n * 2, 1)).squeeze().flank_tokens.shape == (n * 2, None, 8)
+
+
+def test_torch_dtype_old_torch_fallback(monkeypatch):
+    """torch<2.3 has no uint16/uint32/uint64: stage those as same-width signed ints."""
+    from genvarloader._gpu import _build
+
+    real = torch.from_numpy
+
+    def old_from_numpy(a):
+        if a.dtype.kind == "u" and a.dtype.itemsize > 1:
+            raise TypeError(f"can't convert np.ndarray of type numpy.{a.dtype}")
+        return real(a)
+
+    assert _build._torch_dtype(np.dtype(np.int32)) == torch.int32
+    monkeypatch.setattr(torch, "from_numpy", old_from_numpy)
+    assert _build._torch_dtype(np.dtype(np.uint8)) == torch.uint8
+    assert _build._torch_dtype(np.dtype(np.uint16)) == torch.int16
+    assert _build._torch_dtype(np.dtype(np.uint32)) == torch.int32
+    assert _build._torch_dtype(np.dtype(np.uint64)) == torch.int64

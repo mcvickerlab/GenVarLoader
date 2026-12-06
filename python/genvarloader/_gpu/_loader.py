@@ -22,9 +22,10 @@ class DeviceDataLoader:
     """Wrap a data loader so every ``WindowPayload`` in a batch is built on a device.
 
     Returned by :meth:`Dataset.to_dataloader(device=...) <genvarloader.Dataset.to_dataloader>`.
-    Payloads may be a whole batch or sit at the top level of a tuple, list or dict
-    batch (e.g. alongside indices from ``return_indices=True``). ``len()`` and
-    every other attribute are forwarded to the wrapped loader.
+    Payloads may be a whole batch or sit at the top level of a tuple (including a
+    namedtuple, whose type is kept), list or dict batch (e.g. alongside indices
+    from ``return_indices=True``). ``len()`` and every other attribute are
+    forwarded to the wrapped loader.
 
     Args:
         loader: The wrapped loader, typically a :class:`torch.utils.data.DataLoader`.
@@ -52,8 +53,11 @@ class DeviceDataLoader:
     def _to_device(self, batch: Any) -> Any:
         if isinstance(batch, WindowPayload):
             return batch.to_device(self.gpu_ref)
-        if isinstance(batch, tuple) and not hasattr(batch, "_fields"):
-            return tuple(self._convert(b) for b in batch)
+        if isinstance(batch, tuple):
+            converted = [self._convert(b) for b in batch]
+            if hasattr(batch, "_fields"):  # namedtuple: keep its type
+                return type(batch)(*converted)
+            return tuple(converted)
         if isinstance(batch, list):
             return [self._convert(b) for b in batch]
         if isinstance(batch, dict):

@@ -19,6 +19,22 @@ L = 4
 
 
 @pytest.fixture
+def fake_gpu_extra(monkeypatch):
+    """Pretend the ``gpu`` extra is installed: these tests only set a device and never
+    build on it, and must also run in the py31x envs (torch without triton)."""
+    import importlib.util
+
+    real = importlib.util.find_spec
+
+    def find_spec(name, *args, **kwargs):
+        if name in ("torch", "triton"):
+            return object()
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+
+
+@pytest.fixture
 def ds(phased_svar_gvl, reference):
     return gvl.Dataset.open(phased_svar_gvl, reference=reference).with_output_format(
         "flat"
@@ -215,7 +231,7 @@ def test_payload_index_forms(ds, idx):
         assert_flat_equal(fpay.fields[k], fcpu.fields[k])
 
 
-def test_payload_device_routes_through_deferred(ds):
+def test_payload_device_routes_through_deferred(ds, fake_gpu_extra):
     # A device build is a deferred CPU payload finished on the device in
     # Dataset.__getitem__ (tests/gpu/test_device_delivery.py covers that step);
     # its deferred copy (what DataLoader workers run) returns the payload.
@@ -261,14 +277,14 @@ def test_bad_build_raises():
         _opt(build="x")
 
 
-def test_hap_flanks_deferred_raises():
+def test_hap_flanks_deferred_raises(fake_gpu_extra):
     with pytest.raises(NotImplementedError, match="haplotype"):
         _opt(flank_source="haplotype", build="deferred")
     with pytest.raises(NotImplementedError, match="haplotype"):
         _opt(flank_source="haplotype", device="cuda")
 
 
-def test_device_normalized_to_str():
+def test_device_normalized_to_str(fake_gpu_extra):
     class _Dev:
         def __str__(self):
             return "cuda:1"
@@ -328,8 +344,23 @@ def test_tracks_deferred_raises():
 
 def test_payload_rc_neg_matches_cpu(ds):
     """rc_neg reverse-complements the payload's allele fields exactly like the CPU output."""
+    assert (ds.regions["strand"] == "-").any(), "fixture needs '-' strand regions"
     fd = _flank_ds(ds).with_settings(rc_neg=True)
     cpu = fd[:, :]
+    # Non-vacuous: rc_neg must actually change at least one allele.
+    plain = _flank_ds(ds).with_settings(rc_neg=False)[:, :]
+    assert not np.array_equal(
+        cpu.fields["alt"].byte_data, plain.fields["alt"].byte_data
+    )
     pay = fd.with_settings(flank_build="deferred")[:, :]
+    assert list(pay.fields) == list(cpu.fields)
     for k in cpu.fields:
         assert_flat_equal(pay.fields[k], cpu.fields[k])
+
+    wd = ds.with_settings(rc_neg=True)
+    opt = _opt("allele", "allele")
+    wcpu = wd.with_seqs("variant-windows", opt)[:, :]
+    wpay = wd.with_seqs("variant-windows", replace(opt, build="deferred"))[:, :]
+    assert wpay.fields.keys() == wcpu.fields.keys()
+    for k in wcpu.fields:
+        assert_flat_equal(wpay.fields[k], wcpu.fields[k])
