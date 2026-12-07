@@ -13,6 +13,7 @@ shared their first overlapping variant (d-laub/genoray#233).
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import shutil
 import signal
@@ -224,6 +225,69 @@ def test_svar3_haplotypes_match_svar1(
     # Two batches: the second draws from an advanced RNG on both sides.
     for _ in range(2):
         _assert_same(ds1[:, :], ds3[:, :])
+
+
+def _no_bound(ds):
+    """``ds`` with no stored fetch bound, so every read computes it per batch."""
+    return dataclasses.replace(ds, _seqs=dataclasses.replace(ds._seqs, windows=None))
+
+
+def _stored_and_per_batch(path: Path, ref: Path, **kw):
+    """The SVAR3 dataset at ``path`` twice, with independent same-seed RNGs: as
+    written, and with no stored fetch bound."""
+    open_ = lambda: gvl.Dataset.open(path, reference=ref, rng=_SEED, **kw)  # noqa: E731
+    return open_(), _no_bound(open_())
+
+
+# (output_length, jitter, deterministic). A fixed length shorter than the region
+# with random shifts needs calls past the walk end: a fetch bound of just the
+# walk end fails these.
+_BOUND_CASES = [
+    ("ragged", 0, True),
+    ("variable", 3, True),
+    (50, 3, False),
+    (7, 3, False),
+]
+
+
+@pytest.mark.parametrize("output_length, jitter, deterministic", _BOUND_CASES)
+def test_per_batch_fetch_bound_matches_stored(
+    written, src, output_length, jitter, deterministic
+):
+    _, ref = src
+    stored, no_bound = _stored_and_per_batch(written[1], ref)
+    stored = _configure(stored, output_length, jitter, deterministic, True)
+    no_bound = _configure(no_bound, output_length, jitter, deterministic, True)
+    for r in range(stored.n_regions):
+        for s in range(stored.n_samples):
+            _assert_same(stored[r, s], no_bound[r, s])  # single cell
+    _assert_same(stored[:, :], no_bound[:, :])  # whole batch
+
+
+def _assert_same_payload(a, b) -> None:
+    for f in dataclasses.fields(a):
+        x, y = getattr(a, f.name), getattr(b, f.name)
+        if isinstance(x, np.ndarray):
+            assert np.array_equal(x, y), f.name
+        else:
+            assert x == y, f.name
+
+
+@pytest.mark.parametrize("output_length, jitter, deterministic", _BOUND_CASES)
+def test_per_batch_fetch_bound_matches_stored_deferred(
+    written, src, output_length, jitter, deterministic
+):
+    _, ref = src
+    stored, no_bound = _stored_and_per_batch(written[1], ref)
+    stored, no_bound = (
+        d.with_seqs(gvl.HapOpt(deferred=True))
+        .with_settings(jitter=jitter, deterministic=deterministic, rc_neg=True)
+        .with_len(output_length)
+        for d in (stored, no_bound)
+    )
+    for r, s in [(0, 0), (4, 2), (13, 1)]:
+        _assert_same_payload(stored[r, s], no_bound[r, s])
+    _assert_same_payload(stored[:, :], no_bound[:, :])
 
 
 def test_svar3_haplotype_lengths_match_svar1(written, src):
@@ -485,6 +549,18 @@ def test_svar3_spliced_match_svar1(spliced_written, src, rc_neg):
     assert (lens != ref_lens[..., None]).any() and (lens[..., 0] != lens[..., 1]).any()
 
 
+def test_per_batch_fetch_bound_matches_stored_spliced(spliced_written, src):
+    _, ref = src
+    stored, no_bound = _stored_and_per_batch(
+        spliced_written[1], ref, splice_info=("transcript_id", "exon_number")
+    )
+    stored = stored.with_seqs("haplotypes").with_settings(rc_neg=True)
+    no_bound = no_bound.with_seqs("haplotypes").with_settings(rc_neg=True)
+    for t, s in [(0, 0), (1, 2), (3, 1)]:
+        _assert_same(stored[t, s], no_bound[t, s])
+    _assert_same(stored[:, :], no_bound[:, :])
+
+
 @pytest.mark.parametrize("rc_neg", [True, False])
 def test_svar3_spliced_is_exon_concatenation(spliced_written, src, rc_neg):
     """Each spliced hap is its exons' unspliced haps, in exon order (RC per exon)."""
@@ -626,17 +702,21 @@ def test_svar3_concat_not_supported(written, tmp_path):
 # DataLoader workers inherit that pool without its threads, so a worker read
 # that hands work to it blocks forever.
 _FORK_SCRIPT = """
+import dataclasses
 import sys
 import numpy as np
 import genvarloader as gvl
 
-path, ref, length = sys.argv[1], sys.argv[2], sys.argv[3]
+path, ref, length, bound = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 length = int(length) if length.isdigit() else length
 ds = (
     gvl.Dataset.open(path, reference=ref, deterministic=True)
     .with_seqs("haplotypes")
     .with_len(length)
 )
+if bound == "per-batch":
+    # No stored fetch bound: every read computes it (another store query).
+    ds = dataclasses.replace(ds, _seqs=dataclasses.replace(ds._seqs, windows=None))
 # A parallel read in the parent starts rayon's global pools (GVL's, and
 # seqpro-core's for a variable-length read) before the workers fork.
 want = ds.with_settings(parallel=True)[:, :]
@@ -656,8 +736,11 @@ print("OK", len(got))
 """
 
 
+@pytest.mark.parametrize("bound", ["stored", "per-batch"])
 @pytest.mark.parametrize("length", [50, "variable"])
-def test_svar3_dataloader_workers_after_parallel_parent_read(written, src, length):
+def test_svar3_dataloader_workers_after_parallel_parent_read(
+    written, src, length, bound
+):
     """Forked DataLoader workers read after the parent ran a parallel read.
 
     ``"variable"`` pads each item through seqpro-core's ``to_padded`` kernel,
@@ -669,7 +752,7 @@ def test_svar3_dataloader_workers_after_parallel_parent_read(written, src, lengt
     # Own session, so a hang can be cleaned up as a group: hung workers would
     # otherwise outlive the killed script.
     proc = subprocess.Popen(
-        [sys.executable, "-c", _FORK_SCRIPT, str(p3), str(ref), str(length)],
+        [sys.executable, "-c", _FORK_SCRIPT, str(p3), str(ref), str(length), bound],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

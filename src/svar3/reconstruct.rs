@@ -10,12 +10,19 @@
 //! applies stored calls past the read window whenever the output needs more
 //! bases than the window holds (a fixed `output_length` over a shortened hap).
 //!
-//! So each cell queries `[window_start, window_ext_end)` (the dataset's stored
-//! `regions.npy` row: input start - max_jitter, and the write-time extended
-//! end) with [`Overlap::Variant`], then truncates the calls where SVAR1's walk
-//! over `[window_start, window_end)` (input end + max_jitter) stops, as
-//! [`walk_keep_len`]. Calls the walk would see before the region that do not
-//! overlap it are left out of the query; the kernel skips those anyway.
+//! Each query carries a `windows` row `(fetch_start, walk_end, fetch_end)`:
+//! `fetch_start` = input start - max_jitter, `walk_end` = input end +
+//! max_jitter, and `fetch_end` >= the end of every call SVAR1's walk keeps for
+//! the query's haplotypes ([`crate::svar3::extend::svar3_fetch_ends`]; a
+//! written dataset stores it in `regions.npy`, otherwise it is computed per
+//! batch). Each cell queries `[fetch_start, fetch_end)` with
+//! [`Overlap::Variant`], then truncates the calls where SVAR1's walk over
+//! `[fetch_start, walk_end)` stops, as [`walk_keep_len`]. Calls the walk would
+//! see before the region that do not overlap it are left out of the query; the
+//! kernel skips those anyway.
+//!
+//! `fetch_end` is a store query bound only; it never changes output.
+//! Per-haplotype truncation is `walk_keep_len`.
 
 use std::borrow::Cow;
 
@@ -144,7 +151,7 @@ impl CellCalls {
     }
 }
 
-/// Query every `(query, hap)` cell's calls over its stored window and truncate
+/// Query every `(query, hap)` cell's calls over its fetch window and truncate
 /// each to SVAR1's walk (see the module doc). `reader = None` gives no calls.
 pub(crate) fn query_cells(
     reader: Option<&ContigReader3>,
@@ -199,8 +206,8 @@ pub(crate) fn query_cells(
 ///   (every haplotype is then the reference).
 /// - `regions`: `(n, 3)` `(contig index into ref_offsets, read start, read end)`;
 ///   the read start may be negative (leading pad).
-/// - `windows`: `(n, 3)` `(stored start, walk end, stored extended end)`; see
-///   the module doc.
+/// - `windows`: `(n, 3)` `(fetch_start, walk_end, fetch_end)`; see the
+///   module doc.
 /// - `haps`, `shifts`: `(n, P)` store hap indices and per-hap shifts.
 /// - `keep`/`keep_offsets`: optional per-cell mask over that cell's kept calls
 ///   (`keep_offsets` is `n * P + 1`).

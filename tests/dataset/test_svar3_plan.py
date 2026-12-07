@@ -34,7 +34,7 @@ def _groups(written, ref, jitter: int):
     ds = gvl.Dataset.open(p3, reference=ref).with_seqs("haplotypes")
     h = ds._seqs
     reference = ds._seqs.reference
-    R, S = len(h.windows), len(h.sample_haps)
+    R, S = len(h.input_regions), len(h.sample_haps)
     idx = np.arange(R * S)
     regions = np.asarray(ds._full_regions[np.repeat(np.arange(R), S)][:, :3], np.int32)
     regions[:, 1:3] -= jitter  # a jittered read (negative starts at chromStart 0)
@@ -49,7 +49,7 @@ def _groups(written, ref, jitter: int):
                 ci,
                 h._ds_to_store[ci],
                 g,
-                np.ascontiguousarray(h.windows[r_q[qsel]], np.int32),
+                h._windows_for(r_q[qsel], haps[qsel]),
                 np.ascontiguousarray(haps[qsel], np.uint32),
                 ref_,
                 ref_off,

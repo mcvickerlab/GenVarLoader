@@ -10,8 +10,9 @@ feeds the calls to the shared Rust reconstruct kernel.
 Output is byte-identical to SVAR1 over the same data. For that the kernel gets
 the calls SVAR1 would have *stored* for the region, not just the ones in the
 read window: see ``src/svar3/reconstruct.rs``. Each query therefore carries a
-``windows`` row ``(stored start, walk end, stored extended end)`` built at open
-from ``regions.npy`` and the input regions.
+``windows`` row ``(fetch_start, walk_end, fetch_end)`` (:meth:`Svar3Haps._windows_for`):
+built at open from ``regions.npy`` and the input regions for a written dataset,
+or per batch when no ``fetch_end`` is stored.
 
 Supported: ``with_seqs("haplotypes")`` / ``"reference"`` with any output length,
 jitter, ``deterministic`` and ``rc_neg``, and spliced haplotypes
@@ -45,6 +46,7 @@ from ..genvarloader import (
     plan_svar3_haplotype_segments,
     reconstruct_haplotypes_from_svar3,
     reconstruct_haplotypes_spliced_from_svar3,
+    svar3_fetch_ends,
     svar3_hap_diffs,
 )
 from ._flat_variants import _FlatVariantWindows
@@ -83,9 +85,17 @@ class Svar3Haps(Haps[_H]):
     contig, so every haplotype on it is the reference."""
     sample_haps: NDArray[np.uint32]
     """``(S, P)`` store haplotype index of each dataset sample's ploids."""
-    windows: NDArray[np.int32]
-    """``(R, 3)`` per-region ``(stored start, walk end, stored extended end)``,
-    i.e. ``(start - max_jitter, end + max_jitter, extended end)``."""
+    input_regions: NDArray[np.int32]
+    """``(R, 3)`` sorted input regions ``(contig, start, end)``, without jitter."""
+    max_jitter: int
+    """The dataset's max_jitter."""
+    windows: NDArray[np.int32] | None
+    """``(R, 3)`` per-region ``(fetch_start, walk_end, fetch_end)``, i.e.
+    ``(start - max_jitter, end + max_jitter, svar3_fetch_ends(...))``, or None
+    to compute them per batch (:meth:`_windows_for`).
+
+    ``fetch_end`` is a store query bound only; it never changes output.
+    Per-haplotype truncation is ``walk_keep_len``."""
     ploidy: int
     """The store's ploidy (backs :attr:`stored_ploidy`)."""
     hap_opt: HapOpt = field(default_factory=HapOpt)
@@ -96,7 +106,7 @@ class Svar3Haps(Haps[_H]):
     """``ds_contigs`` mapped through :attr:`contig_map`, parallel to ``ds_contigs``."""
 
     def __post_init__(self):
-        R, S = len(self.windows), len(self.sample_haps)
+        R, S = len(self.input_regions), len(self.sample_haps)
         # SVAR3 cannot count variants without querying; mirror SVAR2's zero-stride
         # placeholder (shape is what callers read).
         self.n_variants = np.broadcast_to(np.zeros((), np.int32), (R, S, self.ploidy))
@@ -283,6 +293,8 @@ class Svar3Haps(Haps[_H]):
             ds_contigs=list(contigs),
             contig_map=contig_map,
             sample_haps=np.ascontiguousarray(sample_haps, np.uint32),
+            input_regions=np.ascontiguousarray(regions, np.int32),
+            max_jitter=max_jitter,
             windows=np.ascontiguousarray(windows, np.int32),
             ploidy=ploidy,
         )
@@ -343,9 +355,61 @@ class Svar3Haps(Haps[_H]):
         self, idx: NDArray[np.integer]
     ) -> tuple[NDArray[np.intp], NDArray[np.uint32]]:
         """Region index ``(b,)`` and store haplotypes ``(b, P)`` of each query."""
-        R, S = len(self.windows), len(self.sample_haps)
+        R, S = len(self.input_regions), len(self.sample_haps)
         r_q, s_q = np.unravel_index(np.asarray(idx, np.intp), (R, S))
         return r_q, self.sample_haps[s_q]
+
+    def _windows_for(
+        self, r_q: NDArray[np.intp], cells_haps: NDArray[np.uint32]
+    ) -> NDArray[np.int32]:
+        """``(b, 3)`` ``(fetch_start, walk_end, fetch_end)`` rows of regions ``r_q``.
+
+        The stored rows when :attr:`windows` is set. Otherwise ``fetch_end`` is
+        computed with ``svar3_fetch_ends`` from the same jittered start/end
+        ``_write_from_svar3`` uses, over just the batch's haplotypes
+        (``cells_haps``, ``(b, P)``) on each contig. The write-time walk is per
+        haplotype, so this bound covers every haplotype of the batch. A region
+        on a contig the store lacks gets ``fetch_end = walk_end`` (nothing is
+        queried for it).
+
+        Args:
+            r_q: ``(b,)`` region index of each query.
+            cells_haps: ``(b, P)`` store haplotypes of each query.
+
+        Returns:
+            The ``(b, 3)`` int32 rows, C-contiguous.
+        """
+        r_q = np.asarray(r_q, np.intp)
+        if self.windows is not None:
+            return np.ascontiguousarray(self.windows[r_q], np.int32)
+        reg = self.input_regions[r_q]
+        mj = self.max_jitter
+        out = np.empty((len(r_q), 3), np.int32)
+        out[:, 0] = reg[:, 1] - mj
+        out[:, 1] = reg[:, 2] + mj
+        out[:, 2] = out[:, 1]
+        for ci, qsel in self._contig_groups(reg):
+            contig = self._ds_to_store[ci]
+            if contig is None:
+                continue
+            u_r, inv = np.unique(r_q[qsel], return_inverse=True)
+            haps = np.unique(cells_haps[qsel])
+            starts = np.ascontiguousarray(self.input_regions[u_r, 1] - mj, np.int32)
+            ends = np.ascontiguousarray(self.input_regions[u_r, 2] + mj, np.int32)
+            span = int((ends - starts).clip(min=0).sum())
+            fetch_ends = np.asarray(
+                svar3_fetch_ends(
+                    self.store,
+                    contig,
+                    starts,
+                    ends,
+                    np.ascontiguousarray(haps, np.uint32),
+                    should_parallelize(span * len(haps)),
+                ),
+                np.int32,
+            )
+            out[qsel, 2] = fetch_ends[inv.ravel()]
+        return out
 
     def _contig_groups(
         self, regions: NDArray[np.int32]
@@ -487,7 +551,7 @@ class Svar3Haps(Haps[_H]):
                     self.store,
                     self._ds_to_store[ci],
                     g_regions,
-                    np.ascontiguousarray(self.windows[r_q[qsel]], np.int32),
+                    self._windows_for(r_q[qsel], haps[qsel]),
                     np.ascontiguousarray(haps[qsel], np.uint32),
                     np.ascontiguousarray(shifts[qsel], np.int32),
                     g_off,
@@ -584,7 +648,7 @@ class Svar3Haps(Haps[_H]):
                     self.store,
                     self._ds_to_store[ci],
                     g_regions,
-                    np.ascontiguousarray(self.windows[r_q[qsel]], np.int32),
+                    self._windows_for(r_q[qsel], haps[qsel]),
                     np.ascontiguousarray(haps[qsel], np.uint32),
                     np.ascontiguousarray(shifts[qsel], np.int32),
                     ref_,
@@ -742,7 +806,7 @@ class Svar3Haps(Haps[_H]):
                 self.store,
                 self._ds_to_store[ci],
                 g_regions,
-                np.ascontiguousarray(self.windows[r_q[qsel]], np.int32),
+                self._windows_for(r_q[qsel], haps[qsel]),
                 np.ascontiguousarray(haps[qsel], np.uint32),
                 np.zeros((len(qsel), P), np.int32),
                 qsel.astype(np.int64),

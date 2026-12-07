@@ -1208,7 +1208,7 @@ def _write_from_svar3(
             "Use a .svar/VCF/PGEN source if you need un-extended haplotypes."
         )
 
-    from ..genvarloader import svar3_max_ends
+    from ..genvarloader import svar3_fetch_ends
 
     store_path = svar3.path
     store = svar3.store
@@ -1254,7 +1254,8 @@ def _write_from_svar3(
             f,
         )
 
-    max_ends = bed["chromEnd"].to_numpy().astype(np.int32, copy=True)
+    # The extended chromEnd is the store's fetch bound (``fetch_end``).
+    fetch_ends = bed["chromEnd"].to_numpy().astype(np.int32, copy=True)
     contig_offset = 0
     pbar = tqdm(total=bed.height, unit=" region")
     for (c,), df in bed.partition_by(
@@ -1266,7 +1267,7 @@ def _write_from_svar3(
             pbar.set_description(
                 f"Extending {df.height} regions on contig {c} from the svar3 store"
             )
-            max_ends[contig_offset : contig_offset + df.height] = svar3_max_ends(
+            fetch_ends[contig_offset : contig_offset + df.height] = svar3_fetch_ends(
                 store,
                 sc,
                 df["chromStart"].to_numpy().astype(np.int32),
@@ -1277,7 +1278,7 @@ def _write_from_svar3(
         pbar.update(df.height)
     pbar.close()
 
-    return bed.with_columns(chromEnd=pl.Series(max_ends)), make_svar3_link(
+    return bed.with_columns(chromEnd=pl.Series(fetch_ends)), make_svar3_link(
         path, store_path, store
     )
 
