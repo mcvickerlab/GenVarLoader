@@ -256,9 +256,9 @@ def test_hap_opt_errors(written, stores, src, device, tmp_path):
     assert not ann._seqs.hap_deferred
     # Buffered loader modes.
     for mode in ("buffered", "double_buffered"):
-        with pytest.raises(NotImplementedError):
+        with pytest.raises(ValueError, match="mode="):
             ds.to_dataloader(mode=mode, device=device)  # type: ignore[arg-type]
-        with pytest.raises(NotImplementedError):
+        with pytest.raises(ValueError, match="mode="):
             ds.with_seqs(gvl.HapOpt(device=device)).to_dataloader(mode=mode)  # type: ignore[arg-type]
     # Tracks.
     import pyBigWig
@@ -274,10 +274,10 @@ def test_hap_opt_errors(written, stores, src, device, tmp_path):
     path = tmp_path / "trk.gvl"
     gvl.write(path, _fx._BED, variants=svar3, tracks=gvl.BigWigs("bw", bws))
     tds = gvl.Dataset.open(path, reference=ref).with_seqs("haplotypes")
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError, match="Tracks"):
         tds.with_tracks("bw").with_seqs(gvl.HapOpt(device=device))
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError, match="Tracks"):
         tds.with_seqs(gvl.HapOpt(deferred=True)).with_tracks("bw")
     # to_dataloader(device=) with tracks: same error as ds[...] with a device HapOpt.
-    with pytest.raises(NotImplementedError, match="track"):
+    with pytest.raises(ValueError, match="Tracks"):
         tds.with_tracks("bw").to_dataloader(batch_size=2, device=device)

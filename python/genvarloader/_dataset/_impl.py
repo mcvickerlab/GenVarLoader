@@ -823,8 +823,8 @@ class Dataset:
                 ``translate`` is given for a dataset that is not SVAR3-backed, combined with a
                 deferred/device flank-token build, or ``translate=True`` without a splice map or
                 ragged output length.
-            NotImplementedError: If a deferred/device :class:`HapOpt <genvarloader.HapOpt>` is
-                combined with active tracks.
+                Also if a deferred/device :class:`HapOpt <genvarloader.HapOpt>` is combined with
+                active tracks.
         """
         from ._svar3_haps import Svar3Haps
 
@@ -2020,7 +2020,7 @@ class Dataset:
         recon = self._recon
         seqs = self._seqs
         # Keyed on the seqs, not the recon: with tracks the recon is a wrapper, and
-        # rebuilding it below raises the same NotImplementedError as ds[...].
+        # rebuilding it below raises the same error as ds[...].
         if isinstance(seqs, Svar3Haps) and self._seqs_kind == "haplotypes":
             new_opt = HapOpt(deferred=True, translate=seqs.hap_opt.translate)
             new_seqs = replace(seqs, hap_opt=new_opt)
@@ -2183,10 +2183,12 @@ class Dataset:
 
         Raises:
             NotImplementedError: If :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"` and a device or a
-                deferred window / flank-token / haplotype build is set.
+                deferred window / flank-token build is set.
             ImportError: If ``device`` is given and the :code:`gpu` extra (torch and triton) is not installed.
             ValueError: If a device is given but the dataset outputs neither variant windows, variants with flank
-                tokens, nor SVAR3 haplotypes.
+                tokens, nor SVAR3 haplotypes; or :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"`
+                on SVAR3 haplotype output with a device or a deferred/device
+                :class:`HapOpt <genvarloader.HapOpt>`; or SVAR3 haplotypes with tracks are built on a device.
         """
         if device is not None:
             from .._gpu._deps import _require_gpu_extra
@@ -2195,12 +2197,22 @@ class Dataset:
         eff_device = device if device is not None else self._window_device()
         if mode is not None:
             if eff_device is not None or self._deferred_haps() is not None:
+                from ._svar3_haps import Svar3Haps
+
+                if (
+                    isinstance(self._seqs, Svar3Haps)
+                    and self._seqs_kind == "haplotypes"
+                ):
+                    raise ValueError(
+                        f"mode={mode!r} does not support deferred or device haplotype"
+                        " builds (with_seqs(HapOpt(deferred=True / device=...)) or"
+                        " to_dataloader(device=...)). Use mode=None."
+                    )
                 raise NotImplementedError(
                     f"mode={mode!r} does not support deferred or device window /"
-                    " flank-token / haplotype builds (VarWindowOpt(build='deferred' /"
+                    " flank-token builds (VarWindowOpt(build='deferred' /"
                     " device=...), with_settings(flank_build='deferred' /"
-                    " flank_device=...), with_seqs(HapOpt(deferred=True /"
-                    " device=...)), or to_dataloader(device=...)). Use mode=None."
+                    " flank_device=...), or to_dataloader(device=...)). Use mode=None."
                 )
             # Buffered modes operate directly on the Dataset, not on a TorchDataset wrapper,
             # because they need access to _output_bytes_per_instance and raw indexing.
@@ -2278,7 +2290,8 @@ class Dataset:
 
         Returns:
             The active sequences and/or tracks; with a deferred or device build,
-            a payload or device output instead (see :meth:`with_settings`).
+            a payload or device output instead (see :meth:`with_seqs` with a
+            :class:`HapOpt <genvarloader.HapOpt>`, and :class:`VarWindowOpt <genvarloader.VarWindowOpt>`).
 
         Raises:
             ValueError: If ``dummy_variant`` is set for an output other than

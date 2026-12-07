@@ -298,7 +298,7 @@ for payload in td.DataLoader(tds, batch_size=None, sampler=sampler, num_workers=
 
 - SVAR3 datasets only. `gvl.HapOpt(...)` selects haplotype output, so it cannot be attached to any other output kind; passing one with `device`, `deferred` or `translate` to `with_seqs` on an SVAR1/SVAR2 dataset raises `ValueError` (convert the variants with `genoray.SparseVar3.from_svar1` / `from_svar2` / `from_vcf`). `with_seqs("haplotypes")` (same as `gvl.HapOpt()`) or any other output kind turns it off again.
 - `gvl.HapOpt(device=..., deferred=True)` is invalid (`ValueError`): `deferred` builds a CPU payload to finish later, `device` builds now.
-- Tracks combined with a deferred or device haplotype build raise `NotImplementedError`, as does `to_dataloader(mode="buffered" | "double_buffered")`.
+- Tracks combined with a deferred or device haplotype build raise `ValueError`, as does `to_dataloader(mode="buffered" | "double_buffered")`.
 - A haplotype build and a deferred/device flank-token build (`flank_build` / `flank_device`) cannot both be set (`ValueError`).
 - `HapOpt(device=...)` cannot be used while indexing inside a DataLoader worker (`RuntimeError`); use `HapOpt(deferred=True)` or `to_dataloader(device=)`. See the [FAQ](faq.md).
 - A token alphabet set with `with_settings(token_alphabet=...)` applies to flank tokens only; haplotypes stay bytes, matching the CPU output.
