@@ -319,12 +319,17 @@ class Dataset:
                 :meth:`HapPayload.to_device <genvarloader.HapPayload.to_device>` with
                 ``hap_build="deferred"``, or from ``to_dataloader(device=...)``) holds protein:
                 ``data`` is the uint8 ASCII amino acids of each (transcript, sample, ploid)
-                haplotype and ``offsets`` the int64 per-transcript amino-acid offsets; ``shape`` is
+                haplotype and ``offsets`` the int64 amino-acid offsets, one per (transcript, sample,
+                ploid) haplotype (``prod(shape) + 1`` entries, row-major over ``shape``); ``shape`` is
                 unchanged. Each haplotype is read in frame from its first base with the standard
                 genetic code: the trailing partial codon is dropped, stops are ``*`` (translation
                 does not stop at them) and any codon with a byte outside ``ACGTacgt`` is ``X``
                 (byte-identical to ``seqpro.AA.translate(..., unknown="X")`` on the haplotype
-                trimmed to a multiple of 3). Requires an SVAR3 dataset with a splice map
+                trimmed to a multiple of 3). The result is the real protein only when the splice
+                regions are CDS segments (as :func:`get_splice_bed <genvarloader.get_splice_bed>`
+                writes) and ``rc_neg=True`` (the default), so minus-strand transcripts are
+                reverse-complemented; UTR-containing exons or ``rc_neg=False`` give a
+                byte-correct but meaningless translation. Requires an SVAR3 dataset with a splice map
                 (``splice_info``), :code:`with_seqs("haplotypes")` and output length
                 :code:`"ragged"`, else raises ``ValueError``; eager ``ds[...]`` without
                 ``hap_device`` or ``hap_build="deferred"`` raises ``ValueError`` too (use one of
@@ -368,7 +373,8 @@ class Dataset:
                 ``hap_build`` is not ``"eager"``/``"deferred"``; a deferred/device haplotype
                 build is combined with a deferred/device flank-token build; or ``hap_translate``
                 is set on a dataset that is not SVAR3, not spliced, not ragged, or does not
-                output haplotypes.
+                output haplotypes. With ``hap_translate=True`` but neither ``hap_device`` nor
+                ``hap_build="deferred"``, eager indexing (``ds[...]``) later raises ``ValueError``.
             NotImplementedError: If ``hap_build="deferred"`` or ``hap_device`` is set on a dataset
                 that is not SVAR3-backed or does not output haplotypes.
         """
@@ -2307,6 +2313,23 @@ class Dataset:
             ...,
         ]
     ):
+        """Eagerly read the data for ``dataset[regions, samples]``.
+
+        Args:
+            idx: Region index, or ``(region, sample)`` indices (ints, slices,
+                arrays or names).
+
+        Returns:
+            The active sequences and/or tracks; with a deferred or device build,
+            a payload or device output instead (see :meth:`with_settings`).
+
+        Raises:
+            ValueError: If ``hap_translate=True`` is set but neither ``hap_device``
+                nor ``hap_build="deferred"`` is (the CPU path does not translate),
+                or ``dummy_variant`` is set for an output other than ``"variants"``
+                / ``"variant-windows"``.
+            RuntimeError: If a device build is indexed inside a DataLoader worker.
+        """
         # Thin facade: package state into a QueryView and hand off to the
         # query module's free functions, which carry the actual logic.
         if (

@@ -57,7 +57,7 @@ class HapPayload:
         contig_lengths: Length of every reference contig, to check the
             ``GpuReference`` matches.
         translate: Whether the device build translates each output sequence
-            (per transcript when spliced) to protein, as
+            (each whole spliced transcript haplotype when spliced) to protein, as
             ``ds.with_settings(hap_translate=True)`` sets. A translated payload
             is ragged and has no token LUT.
     """
@@ -427,16 +427,17 @@ class DeviceHaps:
     :attr:`HapPayload.translate` set), :attr:`data` holds protein instead of DNA:
     each spliced transcript haplotype translated with the standard genetic code
     (``*`` for stops, ``X`` for codons with a non-``ACGT`` byte, the trailing
-    partial codon dropped), and :attr:`offsets` are the per-transcript amino-acid
-    offsets. :attr:`shape` is unchanged.
+    partial codon dropped), and :attr:`offsets` are its amino-acid offsets, one
+    per (transcript, sample, ploid) haplotype (``prod(shape) + 1`` entries,
+    row-major over :attr:`shape`). :attr:`shape` is unchanged.
 
     Attributes:
         data: uint8 bytes, or tokens in the token LUT's dtype, or uint8 ASCII
             amino acids when translated. Flat when ragged, ``(*shape, L)`` when
             the payload has a fixed length.
         offsets: int64 offsets, one more than the number of sequences, row-major
-            over :attr:`shape`; per transcript for spliced data (amino-acid
-            offsets when translated). ``None`` when fixed length.
+            over :attr:`shape`; when spliced each sequence is a whole spliced
+            transcript haplotype (amino-acid offsets when translated). ``None`` when fixed length.
         shape: Outer shape of the output.
     """
 

@@ -171,9 +171,15 @@ ds = gvl.Dataset.open(
 ).with_seqs("haplotypes")
 ```
 
-This works with `.svar` and `.svar2` variant sources. Negative-strand transcripts
+This works with `.svar`, `.svar2` and `.svar3` variant sources. Negative-strand transcripts
 are reverse-complemented automatically when the BED includes `strand="-"`. See
 the [splicing guide](splicing.html) for BED construction and output shapes.
+
+For protein, translate the spliced haplotypes. On an `.svar3` dataset,
+`with_settings(hap_translate=True)` does this on the GPU (see "Spliced haplotypes as
+protein" in the [dataset guide](dataset.md)). Either way the result is the real protein
+only when the BED holds CDS segments (as `gvl.get_splice_bed` writes; UTRs shift the
+reading frame) and `rc_neg=True` (the default) reverse-complements minus-strand transcripts.
 
 Use `.with_seqs("variants")` on the same dataset to receive one complete
 `RaggedVariants` cell per `(transcript, sample, phase)`. GVL performs the exon

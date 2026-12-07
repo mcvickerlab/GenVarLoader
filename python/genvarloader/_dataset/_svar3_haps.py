@@ -651,13 +651,13 @@ class Svar3Haps(Haps[_H]):
         splice_plan: "SplicePlan",
         to_rc: "NDArray[np.bool_] | None",
     ) -> HapPayload:
-        """Plan spliced haplotypes as a per-transcript :class:`HapPayload`.
+        """Plan spliced haplotypes as a :class:`HapPayload`, one sequence per (transcript, sample, ploid).
 
         Mirrors :meth:`_reconstruct_spliced`: rows are planned unspliced (shifts
         are zero, as ``_getitem_spliced`` asserts ``jitter == 0`` and
         ``deterministic``), then gathered into the plan's permuted order, so row
         ``j`` is ``k = permutation[j]``. ``to_rc`` (per element, permuted order)
-        becomes the ``rc`` flags and ``group_offsets`` the per-transcript offsets.
+        becomes the ``rc`` flags and ``group_offsets`` the offsets of each (transcript, sample, ploid) spliced haplotype.
         """
         self._guard_unsupported()
         regions = np.asarray(regions, np.int32)

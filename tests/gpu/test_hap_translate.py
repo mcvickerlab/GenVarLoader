@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import polars as pl
 import pytest
 
 import genvarloader as gvl
@@ -210,3 +211,35 @@ def test_translate_dataloader(spliced_written, src, device):
         [sys.executable, "-c", code], cwd=root, capture_output=True, text=True
     )
     assert res.returncode == 0, res.stderr[-4000:]
+
+
+_EDGE_BED = pl.DataFrame(
+    {
+        "chrom": ["chr1", "chr1", "chr2", "chr1", "chr3"],
+        "chromStart": [10, 3, 90, 60, 0],
+        "chromEnd": [12, 7, 110, 61, 4],
+        "strand": ["+", "-", "+", "+", "+"],
+        "transcript_id": ["Tshort", "Tfour", "Tpastend", "Tone", "Tone"],
+        "exon_number": [1, 1, 1, 1, 2],
+    }
+)
+
+
+def test_translate_edge_cells(stores, src, device, tmp_path):
+    """Spliced cells of 2 and 4 bases, and one padded with N past the contig end."""
+    _, ref = src
+    _, svar3 = stores
+    path = tmp_path / "edge.gvl"
+    gvl.write(path, _EDGE_BED, variants=svar3)
+    cpu = _open(path, ref, splice_info=_SPLICE)
+    dev = cpu.with_settings(hap_device=device, hap_translate=True)
+    want = cpu[:, :]
+    lens = np.asarray(want.lengths)
+    dna = np.asarray(want.data).view(np.uint8)
+    assert (lens < 3).any(), lens
+    assert (dna == ord("N")).any(), "expected N padding past the contig end"
+    got = dev[:, :]
+    _assert_protein(got, want)
+    aa = got.data.cpu().numpy()
+    assert (aa == ord("X")).any(), "a codon with N must translate to X"
+    assert (np.diff(got.offsets.cpu().numpy()) == 0).any(), "short cell -> empty row"
