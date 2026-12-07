@@ -4,11 +4,11 @@ Every test writes the same BED through a `.svar` store and a `.svar3` store
 converted from the same normalized VCF, opens both, and asserts the SVAR3
 haplotypes are byte-identical to SVAR1's.
 
-Oracle (controller Ruling 6): genoray's batch SVAR1 writer mis-assigns region
-extensions when more than 16 regions on one contig share their first
-overlapping variant (unstable numba argsort). The parity BED below keeps at
-most 16 regions per contig, so batch SVAR1 is a valid oracle here and the
-whole `ds[:, :]` batch (including its random shift draws) can be compared.
+Batch SVAR1 is the oracle: the whole `ds[:, :]` batch (including its random
+shift draws) is compared. This needs genoray >= 6.2.0: earlier batch SVAR1
+range lookups mis-assigned regions when more than 16 regions on one contig
+shared their first overlapping variant (d-laub/genoray#233).
+`test_svar3_many_regions_share_first_variant` covers that case.
 """
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ _VARS = [
 ]
 
 # Every region is >= 50 bp so `with_len(50)` is valid at jitter 3 with
-# max_jitter 3; at most 16 regions per contig (see module doc).
+# max_jitter 3.
 _BED = pl.DataFrame(
     {
         "chrom": ["chr1"] * 10 + ["chr2"] * 4 + ["chr3"] * 2,
@@ -244,6 +244,38 @@ def test_svar3_sample_subset_reordered(written, src):
     _assert_same(a, b)
 
 
+# 24 chr1 regions that all share their first overlapping variant (the chr1:5
+# SNP), alternating strand: more than the 16 that tripped the unstable batch
+# SVAR1 argsort in genoray < 6.2.0 (d-laub/genoray#233).
+_SHARED_FIRST_BED = pl.DataFrame(
+    {
+        "chrom": ["chr1"] * 24,
+        "chromStart": [i % 4 for i in range(24)],
+        "chromEnd": [50 + 5 * i for i in range(24)],
+        "strand": ["+", "-"] * 12,
+    }
+)
+
+
+@pytest.mark.parametrize("output_length", ["ragged", 50])
+@pytest.mark.parametrize("jitter", [0, _MAX_JITTER])
+def test_svar3_many_regions_share_first_variant(
+    stores, src, tmp_path, output_length, jitter
+):
+    from genoray import SparseVar
+
+    svar1, svar3 = stores
+    _, ref = src
+    p1, p3 = tmp_path / "svar1.gvl", tmp_path / "svar3.gvl"
+    gvl.write(p1, _SHARED_FIRST_BED, variants=SparseVar(svar1), max_jitter=_MAX_JITTER)
+    gvl.write(p3, _SHARED_FIRST_BED, variants=svar3, max_jitter=_MAX_JITTER)
+    ds1, ds3 = _open_pair((p1, p3), ref)
+    ds1 = _configure(ds1, output_length, jitter, False, True)
+    ds3 = _configure(ds3, output_length, jitter, False, True)
+    for _ in range(2):
+        _assert_same(ds1[:, :], ds3[:, :])
+
+
 def _region_idx(chrom: str, start: int, end: int) -> int:
     rows = _BED.with_row_index().filter(
         (pl.col("chrom") == chrom)
@@ -415,8 +447,6 @@ _SPLICE_BED = pl.DataFrame(
         "exon_number": [1, 2, 2, 1, 2, 1, 1, 2, 3],
     }
 )
-# Batch SVAR1 is the oracle (see module doc): <= 16 regions per contig.
-assert max(_SPLICE_BED["chrom"].value_counts()["count"]) <= 16
 
 
 @pytest.fixture(scope="module", params=[0, _MAX_JITTER], ids=lambda j: f"mj{j}")
@@ -514,8 +544,9 @@ def test_svar3_runtime_needs_no_python_sparsevar3(
 ):
     """``gvl.write`` and ``Dataset.open`` read ``.svar3`` without ``genoray.SparseVar3``.
 
-    Released genoray has no ``SparseVar3``; gvl reads the store through its own
-    compiled ``Svar3Store``. Building the store (the fixture) is the only step
+    gvl reads the store through its own compiled ``Svar3Store``, so a genoray
+    without ``SparseVar3`` (before 6.2.0) can still write and read ``.svar3``
+    datasets. Building the store (the fixture) is the only step
     that needs the Python class.
     """
     import genoray

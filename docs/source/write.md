@@ -107,6 +107,8 @@ gvl.write(
 
 Both formats store a back-reference in the dataset's `metadata.json` instead of duplicating per-variant arrays, so the source store must remain accessible when the dataset is later opened with [`gvl.Dataset.open()`](api.md#genvarloader.Dataset.open) (override its location with `svar=`/`svar2=` if it has moved).
 
+**Rewrite older `.svar` datasets with many regions per contig.** genoray before 6.2.0 could swap the extended ends of regions when more than 16 regions on one contig shared their first overlapping variant (an unstable sort in its batch range lookup, [d-laub/genoray#233](https://github.com/d-laub/genoray/issues/233)). gvl now requires genoray 6.2.0 or later. If you wrote a `.svar`-backed dataset with an older genoray and your BED has such regions, re-run `gvl.write`.
+
 `.svar2` additionally produces a write-time cache under `<path>/genotypes/svar2_ranges/` and reads back through an all-Rust, read-bound path with no interval-search-tree build and no dense-union rebuild per read — see [the FAQ](faq.md) for the read-path and on-disk-size tradeoffs, and [the format reference](format.md) for the on-disk layout, including the size formula. This cache is small at cohort scale: ~504 MB for the All of Us chr22 grid, since it stores 28 bytes only for the `(region, sample, ploid)` windows that hold a variant. `max_mem` bounds the genoray chunk stream `gvl.write` reads while producing the cache, but **not** the per-contig entry accumulator: the per-chunk `(region int32, cell int32, 24-byte entry)` blocks and the merged `(cell, entry)` output it is sorted into live at the same time, peaking at roughly 60 bytes per entry on the largest contig — about 1.1 GB at All of Us chr22 and ~3.4 GB at chr19. The permanent range cache on disk is governed by disk space, not `max_mem` (see the format reference). `.svar2` currently has a Phase-1 scope: a handful of output combinations (`annotated` haplotypes, `min_af`/`max_af`, spliced variant-window/track outputs, etc.) aren't wired yet and raise `NotImplementedError` — see the `genvarloader` skill or the format reference for the full list. Haplotype and `variants` output support splicing and `var_filter="exonic"`.
 
 ## Variants from a `.svar3` store
@@ -122,7 +124,7 @@ SparseVar3.from_vcf("cohort.svar3", "normed.bcf", reference="ref.fa", ploidy=2)
 gvl.write(path="cohort.gvl", bed="tiling_windows.bed", variants="cohort.svar3")
 ```
 
-Building a `.svar3` store needs a `genoray` that has `SparseVar3`, which is not on PyPI yet: install `genoray` from git until it is released. Writing and reading `.svar3`-backed datasets works with the released `genoray`, since gvl reads the store through its own compiled reader.
+`SparseVar3` ships in genoray 6.2.0 and later, which gvl already requires, so building a `.svar3` store needs no extra install. gvl reads the store through its own compiled reader.
 
 `gvl.write` writes no genotype cache for a `.svar3` source. It only computes the extended end of each region (so deletions cannot leave a haplotype shorter than the region) and writes `genotypes/svar3_meta.json`. The haplotypes are then queried from the store on every read. The dataset stores a back-reference to the store in `metadata.json`, so the store must stay reachable when you call [`gvl.Dataset.open()`](api.md#genvarloader.Dataset.open). Override its location with `svar3=`. The store is found in this order: the `svar3=` argument, the recorded relative path, the recorded absolute path, then a single sibling `*.svar3`.
 
