@@ -369,7 +369,7 @@ Same `gpu` extra. For `with_seqs("haplotypes")` on an SVAR3-backed dataset, the 
 - `DeviceHaps`: `.data` uint8 torch tensor, `.shape` = outer shape of the CPU output (e.g. `(b, ploidy)`), `.offsets` int64 (one per sequence, per transcript when spliced) for ragged output, or `None` with `.data` shaped `(*shape, L)` for fixed / `"variable"` (right-padded with `N`, like CPU).
 - `with_settings(hap_build="eager")` turns it off and clears `hap_device`.
 - Raises: other backends or output kinds → `NotImplementedError` (naming SVAR3 / haplotypes); tracks → `NotImplementedError`; `to_dataloader(mode="buffered"|"double_buffered")` → `NotImplementedError`; combined with `flank_build="deferred"`/`flank_device` → `ValueError`; `hap_device` inside a DataLoader worker → `RuntimeError`. A `token_alphabet` does not tokenize haplotypes (bytes, as on CPU).
-- When it pays off: not benchmarked yet; compare with the CPU path at your batch size.
+- When it pays off: larger batches of long windows. At L=524,288, vs CPU DataLoader + `.to("cuda")`: ~1.1x at 2 cells/batch, 1.6-1.9x at 8, 2.3-2.5x at 16 (W=4/8); below the 3x design target. Numbers: `experiments/bench_gpu_haplotypes/README.md`.
 
 ```python
 ds = gvl.Dataset.open("cohort.gvl", reference="hg38.fa").with_seqs("haplotypes").with_len(2048)
