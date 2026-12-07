@@ -393,10 +393,15 @@ def _assemble(
     rng: int | np.random.Generator | None,
     recipe: WrittenRecipe | Svar3Recipe,
 ) -> RaggedDataset:
-    """Assemble the opened dataset (ragged output, no post settings)."""
+    """Assemble the opened dataset (ragged output, no post settings).
+
+    Raises:
+        ValueError: If ``jitter`` is negative or above ``metadata.max_jitter``,
+            or ``metadata.max_jitter`` is negative.
+    """
     from ._impl import RaggedDataset
 
-    return RaggedDataset(
+    dataset = RaggedDataset(
         path=path,
         output_length="ragged",
         max_jitter=metadata.max_jitter,
@@ -417,6 +422,8 @@ def _assemble(
         _rng=np.random.default_rng(rng),
         _recipe=recipe,
     )
+    dataset._check_valid_state()
+    return dataset
 
 
 def _post_settings(

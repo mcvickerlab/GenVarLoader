@@ -80,7 +80,26 @@ def _build(which: str, svar3: str, ref: str, path: str | None):
         return (
             gvl.Dataset.open(path, reference=ref).with_seqs("haplotypes").with_len(50)
         )
+    if which == "unspliced_written":
+        return _unspliced(gvl.Dataset.open(path, reference=ref, splice_info=_SPLICE))
+    if which == "unspliced_from_svar3":
+        return _unspliced(
+            gvl.Dataset.from_svar3(
+                svar3, _parity._SPLICE_BED, reference=ref, splice_info=_SPLICE
+            )
+        )
     raise ValueError(which)
+
+
+_SPLICE = ("transcript_id", "exon_number")
+
+
+def _unspliced(ds):
+    """A dataset opened with ``splice_info`` whose splice is then turned off."""
+    assert ds.is_spliced
+    ds = ds.with_settings(splice_info=False).with_seqs("haplotypes").with_len(10)
+    assert not ds.is_spliced
+    return ds
 
 
 def _loader_main(
@@ -223,3 +242,53 @@ def test_written_recipe_splice_info(stores, src, tmp_path):
     again = pickle.loads(pickle.dumps(ds._recipe)).open(ds._seqs.reference)
     assert again.is_spliced
     _assert_same(again.with_seqs("haplotypes")[:, :], ds.with_seqs("haplotypes")[:, :])
+
+
+@pytest.fixture(scope="module")
+def spliced_path(stores, tmp_path_factory) -> Path:
+    """The splice BED written via SVAR3."""
+    _, svar3 = stores
+    path = tmp_path_factory.mktemp("svar3_loaders_spliced") / "spliced.gvl"
+    gvl.write(path, _parity._SPLICE_BED, variants=svar3, max_jitter=_MAX_JITTER)
+    return path
+
+
+@pytest.mark.parametrize("which", ["unspliced_written", "unspliced_from_svar3"])
+def test_unspliced_view_schema_roundtrip(spliced_path, stores, src, which):
+    """Regression: a recipe carrying ``splice_info`` replays ``splice_info=False``.
+
+    The recipe re-splices on open; the producer schema must turn it back off
+    so the producer sees the parent's unspliced rows, not the spliced ones.
+    """
+    from genvarloader._double_buffered_loader import _build_producer_schema
+    from genvarloader._producer import _apply_schema
+
+    _, ref = src
+    _, svar3 = stores
+    ds = _build(which, str(svar3), str(ref), str(spliced_path))
+    assert ds._recipe.splice_info == _SPLICE
+    schema = _build_producer_schema(ds)
+    again = _apply_schema(
+        pickle.loads(pickle.dumps(ds._recipe)).open(ds._seqs.reference), schema
+    )
+    assert again.is_spliced is False
+    assert again.shape == ds.shape
+    _assert_same(again[:, :], ds[:, :])
+
+
+@pytest.mark.parametrize("which", ["unspliced_written", "unspliced_from_svar3"])
+def test_unspliced_view_double_buffered(spliced_path, stores, src, which):
+    """Regression: ``mode="double_buffered"`` on an unspliced view of a
+    ``splice_info`` dataset yields exactly ``ds[:, :]``."""
+    _, ref = src
+    _, svar3 = stores
+    _run("double_buffered", which, svar3, ref, spliced_path)
+
+
+def test_spliced_double_buffered_still_rejected(spliced_path, src):
+    from genvarloader._double_buffered_loader import _build_producer_schema
+
+    _, ref = src
+    ds = gvl.Dataset.open(spliced_path, reference=ref, splice_info=_SPLICE)
+    with pytest.raises(ValueError, match="splice_info"):
+        _build_producer_schema(ds)

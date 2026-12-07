@@ -1,3 +1,4 @@
+import os
 import sys
 import warnings
 from collections.abc import Iterable, Sequence
@@ -10,7 +11,8 @@ from numpy.typing import NDArray
 
 from ._types import DTYPE, Idx
 
-_PKG_DIR = str(Path(__file__).resolve().parent)
+# Trailing separator: a sibling directory named ``genvarloader*`` is not in-package.
+_PKG_DIR = str(Path(__file__).resolve().parent) + os.sep
 
 
 def warn_deprecated(message: str) -> None:

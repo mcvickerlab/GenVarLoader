@@ -236,3 +236,64 @@ def test_from_svar3_loaders(stores, src):
     assert sum(1 for _ in ds.to_dataloader(batch_size=5, mode="buffered")) > 0
     # mode="double_buffered" and multi-worker loaders start processes: they are
     # checked byte-for-byte, under a timeout, in test_from_svar3_loaders.py.
+
+
+def test_from_svar3_samples_by_name_parity(written, stores, src):
+    """An unsorted ``samples=`` order reads each (region, sample name) like a written dataset."""
+    _, ref = src
+    _, svar3 = stores
+    _, w3 = _open_pair(written, ref)
+    w3 = w3.with_seqs("haplotypes")
+    order = list(reversed(w3.samples))
+    f3 = _from(svar3, ref=ref, samples=order).with_seqs("haplotypes")
+    assert f3.samples == order
+    for r in range(_BED.height):
+        for s in order:
+            _assert_same(f3[r, s], w3[r, s])
+
+
+@pytest.mark.parametrize(
+    "kw, match",
+    [
+        ({"jitter": 5}, "Jitter"),
+        ({"jitter": _MAX_JITTER + 1, "max_jitter": _MAX_JITTER}, "Jitter"),
+        ({"jitter": -1, "max_jitter": _MAX_JITTER}, "Jitter"),
+        ({"max_jitter": -1}, "max_jitter"),
+    ],
+)
+def test_from_svar3_invalid_jitter_raises(stores, src, kw, match):
+    _, ref = src
+    _, svar3 = stores
+    with pytest.raises(ValueError, match=match):
+        _from(svar3, ref=ref, **kw)
+
+
+def test_open_invalid_jitter_raises(written, src, tmp_path):
+    import json
+    import shutil
+
+    _, ref = src
+    _, p3 = written
+    with pytest.raises(ValueError, match="Jitter"):
+        gvl.Dataset.open(p3, reference=ref, jitter=_MAX_JITTER + 1)
+    bad = tmp_path / "neg.gvl"
+    shutil.copytree(p3, bad)
+    meta = json.loads((bad / "metadata.json").read_text())
+    meta["max_jitter"] = -1
+    (bad / "metadata.json").write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="max_jitter"):
+        gvl.Dataset.open(bad, reference=ref)
+
+
+def test_from_svar3_duplicate_samples_fast():
+    """The duplicate-sample check is linear, not quadratic, in the sample count."""
+    import time
+
+    from genvarloader._dataset._from_svar3 import Svar3OpenRequest
+
+    samples = [f"S{i}" for i in range(200_000)] + ["S123"]
+    req = Svar3OpenRequest(svar3="unused", regions=_BED, samples=samples)
+    t0 = time.perf_counter()
+    with pytest.raises(ValueError, match="S123"):
+        req._samples(samples[:-1])
+    assert time.perf_counter() - t0 < 2.0

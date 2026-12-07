@@ -12,6 +12,7 @@ cohort.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -53,9 +54,18 @@ class Svar3OpenRequest:
     rc_neg: bool = True
 
     def resolve(self) -> RaggedDataset:
-        """Resolve the request into a :class:`Dataset`."""
+        """Resolve the request into a :class:`Dataset`.
+
+        Raises:
+            ValueError: If ``max_jitter`` is negative, or ``jitter`` is negative
+                or above ``max_jitter``.
+        """
         from ..genvarloader import Svar3Store
 
+        if self.max_jitter < 0:
+            raise ValueError(
+                f"max_jitter ({self.max_jitter}) must be a non-negative integer."
+            )
         path = self._store_path()
         store = Svar3Store(str(path))
         input_bed = self._read_regions()
@@ -137,7 +147,7 @@ class Svar3OpenRequest:
             return store_samples
         samples = list(self.samples)
         if len(set(samples)) != len(samples):
-            dupes = sorted({s for s in samples if samples.count(s) > 1})
+            dupes = sorted(s for s, n in Counter(samples).items() if n > 1)
             raise ValueError(f"samples has duplicate names: {dupes}.")
         have = set(store_samples)
         if missing := [s for s in samples if s not in have]:

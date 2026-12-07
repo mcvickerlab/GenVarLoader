@@ -13,9 +13,10 @@
 //! Each query carries a `windows` row `(fetch_start, walk_end, fetch_end)`:
 //! `fetch_start` = input start - max_jitter, `walk_end` = input end +
 //! max_jitter, and `fetch_end` >= the end of every call SVAR1's walk keeps for
-//! the query's haplotypes ([`crate::svar3::extend::svar3_fetch_ends`]; a
-//! written dataset stores it in `regions.npy`, otherwise it is computed per
-//! batch). Each cell queries `[fetch_start, fetch_end)` with
+//! the query's haplotypes: a written dataset stores it in `regions.npy`
+//! ([`crate::svar3::extend::svar3_fetch_ends`], the write path), otherwise it
+//! is computed per batch for just the rows read
+//! ([`crate::svar3::extend::svar3_fetch_ends_rows`], the read path). Each cell queries `[fetch_start, fetch_end)` with
 //! [`Overlap::Variant`], then truncates the calls where SVAR1's walk over
 //! `[fetch_start, walk_end)` stops, as [`walk_keep_len`]. Calls the walk would
 //! see before the region that do not overlap it are left out of the query; the

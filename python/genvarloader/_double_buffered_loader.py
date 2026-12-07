@@ -56,10 +56,13 @@ def _build_producer_schema(ds: "Dataset") -> dict:
     Returns:
         A plain dict of JSON/pickle-safe primitives describing how to
         rebuild ``ds`` from ``ds._recipe.open(reference)`` (a written or an
-        ``Dataset.from_svar3`` dataset alike).
+        ``Dataset.from_svar3`` dataset alike). If the recipe carries
+        ``splice_info`` (so it rebuilds a spliced dataset) the schema has
+        ``"splice_info": False``, which the producer replays to match the
+        (necessarily unspliced) ``ds``.
 
     Raises:
-        ValueError: If ``ds`` uses a splice or a non-default track
+        ValueError: If ``ds`` is currently spliced, or uses a non-default track
             ``insertion_fill`` strategy, neither of which ``mode='double_buffered'``
             supports.
     """
@@ -92,6 +95,11 @@ def _build_producer_schema(ds: "Dataset") -> dict:
         "jitter": ds.jitter,
         "output_format": ds.output_format,
     }
+    # A recipe opened with ``splice_info`` rebuilds a spliced dataset; when the
+    # parent has since turned splicing off, the producer must turn it off too.
+    recipe = ds._recipe
+    if recipe is not None and recipe.splice_info is not None:
+        schema["splice_info"] = False
     if ds.output_length != "ragged":
         schema["output_length"] = ds.output_length
     # The loader indexes the producer's dataset with the parent's (subset)

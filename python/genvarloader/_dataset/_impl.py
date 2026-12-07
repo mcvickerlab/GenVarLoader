@@ -333,7 +333,8 @@ class Dataset:
 
         Raises:
             ValueError: ``samples`` has a name the store lacks or a duplicate,
-                or the store has duplicate sample names.
+                or the store has duplicate sample names; ``max_jitter`` is
+                negative; or ``jitter`` is negative or above ``max_jitter``.
         """
         from ._from_svar3 import Svar3OpenRequest
 
@@ -691,6 +692,10 @@ class Dataset:
             if self.sequence_type == "variants" and self.output_format == "flat":
                 raise ValueError("Spliced variants require output_format='ragged'.")
 
+        if self.max_jitter < 0:
+            raise ValueError(
+                f"max_jitter ({self.max_jitter}) must be a non-negative integer."
+            )
         if self.jitter < 0:
             raise ValueError(f"Jitter ({self.jitter}) must be a non-negative integer.")
         elif self.jitter > self.max_jitter:
@@ -801,6 +806,7 @@ class Dataset:
                 _rng=self._rng,
                 output_format=self.output_format,
                 realign_tracks=self.realign_tracks,
+                parallel=self.parallel,
                 _recipe=self._recipe,
             )
         else:
@@ -825,6 +831,7 @@ class Dataset:
                 _rng=self._rng,
                 output_format=self.output_format,
                 realign_tracks=self.realign_tracks,
+                parallel=self.parallel,
                 _recipe=self._recipe,
             )
 

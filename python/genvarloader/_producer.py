@@ -21,6 +21,10 @@ def _apply_schema(ds, schema: dict):
     ``ds`` is what a recipe's ``open`` returns (any recipe kind): the schema
     carries only settings, never how the dataset was opened.
     """
+    if schema.get("splice_info") is False and ds.is_spliced:
+        # The recipe re-spliced on open but the parent is unspliced: undo it
+        # first, so every later setting applies to the unspliced rows.
+        ds = ds.with_settings(splice_info=False)
     if schema.get("with_seqs", "UNSET") != "UNSET":
         if schema.get("window_opt") is not None:
             from ._dataset._flat_variants import VarWindowOpt

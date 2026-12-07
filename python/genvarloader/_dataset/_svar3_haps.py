@@ -411,8 +411,8 @@ class Svar3Haps(Haps[_H]):
     ) -> _H:
         if self.reference is None:
             raise ValueError(
-                "SVAR3 (.svar3) datasets need reference= at Dataset.open (only"
-                " haplotype output is supported)."
+                "SVAR3 (.svar3) datasets need reference= at Dataset.open or"
+                " Dataset.from_svar3 (only haplotype output is supported)."
             )
         if issubclass(self.kind, (RaggedVariants, _FlatVariantWindows)):
             _unsupported("with_seqs('variants') / 'variant-windows'")

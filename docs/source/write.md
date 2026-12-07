@@ -133,7 +133,7 @@ A `.svar3`-backed dataset supports:
 - `with_seqs("haplotypes")`, plain and spliced, with every `output_length` mode, jitter, `rc_neg`, and sample subsets, given a `reference`.
 - Output byte-identical to a `.svar`-backed dataset of the same data.
 
-A `.svar3` dataset needs `reference=` at open time. Without one, opening still succeeds and logs a no-reference warning, but indexing raises `ValueError` ("SVAR3 (.svar3) datasets need reference= at Dataset.open"). If the dataset also holds tracks, the default haplotype view with tracks raises, so call `with_seqs("reference")` or `with_seqs(None)` before `with_tracks(...)`.
+A `.svar3` dataset needs `reference=` at open time. Without one, opening still succeeds and logs a no-reference warning, but indexing raises `ValueError` ("SVAR3 (.svar3) datasets need reference= at Dataset.open or Dataset.from_svar3"). If the dataset also holds tracks, the default haplotype view with tracks raises, so call `with_seqs("reference")` or `with_seqs(None)` before `with_tracks(...)`.
 
 These raise `NotImplementedError` in this version:
 

@@ -42,6 +42,8 @@ def _reduce_hash_table(table: HashTable):
     )
 
 
+# TODO: drop this registration once hirola (or genoray) HashTable pickles
+# natively upstream.
 copyreg.pickle(HashTable, _reduce_hash_table)
 
 
