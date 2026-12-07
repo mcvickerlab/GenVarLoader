@@ -278,16 +278,6 @@ def _build_reconstructor(
     Invariant: after resolving view state, at least one of (active_seqs,
     active_tracks) must be non-None.
     """
-    if (
-        isinstance(seqs, Haps)
-        and seqs.hap_deferred
-        and seqs_kind not in ("haplotypes", None)
-    ):
-        raise NotImplementedError(
-            "with_settings(hap_build='deferred' / hap_device=...) only supports"
-            f" with_seqs('haplotypes'), not {seqs_kind!r}. Reset it with"
-            " with_settings(hap_build='eager') before changing the output kind."
-        )
     # Resolve active seqs from storage + view kind.
     active_seqs: Haps | Ref | None
     if seqs_kind is None or seqs is None:
@@ -342,7 +332,7 @@ def _build_reconstructor(
                     "Tracks cannot be combined with deferred/device window builds"
                     " (VarWindowOpt(build='deferred' / device=...),"
                     " with_settings(flank_build='deferred' / flank_device=...) or"
-                    " with_settings(hap_build='deferred' / hap_device=...))."
+                    " with_seqs(HapOpt(deferred=True / device=...)))."
                     " Disable tracks with with_tracks(False) or use the eager CPU path."
                 )
             is_intervals = issubclass(t.kind, RaggedIntervals)

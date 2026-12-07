@@ -87,7 +87,7 @@ def test_device_parity_matrix(
     _, p3 = written
     cpu = _configure(_open(p3, ref), output_length, jitter, deterministic, rc_neg)
     dev = _configure(_open(p3, ref), output_length, jitter, deterministic, rc_neg)
-    dev = dev.with_settings(hap_device=device)
+    dev = dev.with_seqs(gvl.HapOpt(device=device))
     # Two passes: the second draws from an advanced RNG on both sides.
     for _ in range(2):
         for r, s in _INDICES:
@@ -101,7 +101,7 @@ def test_device_parity_spliced(spliced_written, src, device, rc_neg, output_leng
     _, p3 = spliced_written
     cpu = _open(p3, ref, splice_info=_SPLICE).with_settings(rc_neg=rc_neg)
     cpu = cpu.with_len(output_length)
-    dev = cpu.with_settings(hap_device=device)
+    dev = cpu.with_seqs(gvl.HapOpt(device=device))
     _assert_dev_equal(dev[:, :], cpu[:, :])
     for t, s in [(0, 0), (1, 2), (3, 1), ([2, 0], [2, 0]), (slice(None), 1)]:
         _assert_dev_equal(dev[t, s], cpu[t, s])
@@ -118,7 +118,7 @@ def test_device_parity_edges(written, src, device, output_length):
     _, p3 = written
     cpu = _configure(_open(p3, ref), output_length, 3, False, True)
     dev = _configure(_open(p3, ref), output_length, 3, False, True)
-    dev = dev.with_settings(hap_device=device)
+    dev = dev.with_seqs(gvl.HapOpt(device=device))
     first = _fx._region_idx("chr1", 0, 60)  # contig start, jittered below 0
     last = _fx._region_idx("chr2", 50, 100)  # deletion running to the contig end
     nostore = _fx._region_idx("chr3", 40, 100)  # chr3 has no store contig
@@ -137,7 +137,7 @@ def test_device_parity_empty_index(written, src, device):
     _, p3 = written
     for output_length in ("ragged", "variable", 50):
         cpu = _open(p3, ref).with_len(output_length)
-        dev = cpu.with_settings(hap_device=device)
+        dev = cpu.with_seqs(gvl.HapOpt(device=device))
         empty = np.array([], np.intp)
         _assert_dev_equal(dev[empty, empty], cpu[empty, empty])
 
@@ -147,12 +147,12 @@ def test_deferred_payload_roundtrip(written, src, device):
     _, p3 = written
     for output_length in ("ragged", "variable", 50):
         base = _open(p3, ref).with_settings(rc_neg=True).with_len(output_length)
-        pay = base.with_settings(hap_build="deferred")[[13, 1, 10], :]
+        pay = base.with_seqs(gvl.HapOpt(deferred=True))[[13, 1, 10], :]
         assert isinstance(pay, gvl.HapPayload)
         pay2 = pickle.loads(pickle.dumps(pay))
         gref = get_gpu_reference(base.reference, device)
         got = gvl.build_haplotypes(pay2, gref)
-        want = base.with_settings(hap_device=device)[[13, 1, 10], :]
+        want = base.with_seqs(gvl.HapOpt(device=device))[[13, 1, 10], :]
         assert got.shape == want.shape
         assert np.array_equal(got.data.cpu().numpy(), want.data.cpu().numpy())
         _assert_dev_equal(got, base[[13, 1, 10], :])
@@ -175,7 +175,7 @@ def _loader_main(p3: str, ref: str, device: str, output_length) -> None:
     cpu.with_settings(parallel=True)[:, :]
     loaders = (
         cpu.to_dataloader(batch_size=4, num_workers=2, device=device),
-        cpu.with_settings(hap_device=device).to_dataloader(
+        cpu.with_seqs(gvl.HapOpt(device=device)).to_dataloader(
             batch_size=4, num_workers=2, transform=_check_payload
         ),
         cpu.to_dataloader(batch_size=4, device=device),
@@ -226,42 +226,40 @@ class _Wrap(td.Dataset):
         return self.ds[0, 0]
 
 
-def test_hap_device_in_worker_raises(written, src, device):
+def test_hapopt_device_in_worker_raises(written, src, device):
     _, ref = src
     _, p3 = written
-    dev = _open(p3, ref).with_settings(hap_device=device)
+    dev = _open(p3, ref).with_seqs(gvl.HapOpt(device=device))
     # Fork is safe here: the worker raises before any SVAR3 read.
     dl = td.DataLoader(_Wrap(dev), batch_size=None, num_workers=1)
-    with pytest.raises(RuntimeError, match='hap_build="deferred"'):
+    with pytest.raises(RuntimeError, match=r"HapOpt\(deferred=True\)"):
         next(iter(dl))
 
 
-def test_hap_settings_errors(written, stores, src, device, tmp_path):
+def test_hap_opt_errors(written, stores, src, device, tmp_path):
     _, ref = src
     p1, p3 = written
     # SVAR1 (and any non-SVAR3 backend).
-    for kw in ({"hap_build": "deferred"}, {"hap_device": device}):
-        with pytest.raises(NotImplementedError, match="SVAR3"):
-            _open(p1, ref).with_settings(**kw)
+    for opt in (gvl.HapOpt(deferred=True), gvl.HapOpt(device=device)):
+        with pytest.raises(ValueError, match="SVAR3"):
+            _open(p1, ref).with_seqs(opt)
     ds = _open(p3, ref)
-    with pytest.raises(ValueError, match="hap_build"):
-        ds.with_settings(hap_build="later")  # type: ignore[arg-type]
-    # Haplotype and flank-token device builds are exclusive.
+    # Haplotype and flank-token device builds are exclusive, in either order.
     with pytest.raises(ValueError, match="flank"):
-        ds.with_settings(hap_device=device, flank_device=device)
+        ds.with_seqs(gvl.HapOpt(device=device)).with_settings(flank_device=device)
     with pytest.raises(ValueError, match="flank"):
-        ds.with_settings(flank_build="deferred").with_settings(hap_build="deferred")
-    # Only haplotype output.
-    with pytest.raises(NotImplementedError, match="haplotypes"):
-        ds.with_seqs("reference").with_settings(hap_device=device)
-    with pytest.raises(NotImplementedError, match="haplotypes"):
-        ds.with_settings(hap_build="deferred").with_seqs("annotated")
+        ds.with_settings(flank_build="deferred").with_seqs(gvl.HapOpt(deferred=True))
+    # Any other output kind resets the haplotype build to the CPU default.
+    plain = ds.with_seqs(gvl.HapOpt(deferred=True)).with_seqs("haplotypes")
+    assert not isinstance(plain[0, 0], gvl.HapPayload)
+    ann = ds.with_seqs(gvl.HapOpt(deferred=True)).with_seqs("annotated")
+    assert not ann._seqs.hap_deferred
     # Buffered loader modes.
     for mode in ("buffered", "double_buffered"):
         with pytest.raises(NotImplementedError):
             ds.to_dataloader(mode=mode, device=device)  # type: ignore[arg-type]
         with pytest.raises(NotImplementedError):
-            ds.with_settings(hap_device=device).to_dataloader(mode=mode)  # type: ignore[arg-type]
+            ds.with_seqs(gvl.HapOpt(device=device)).to_dataloader(mode=mode)  # type: ignore[arg-type]
     # Tracks.
     import pyBigWig
 
@@ -277,7 +275,9 @@ def test_hap_settings_errors(written, stores, src, device, tmp_path):
     gvl.write(path, _fx._BED, variants=svar3, tracks=gvl.BigWigs("bw", bws))
     tds = gvl.Dataset.open(path, reference=ref).with_seqs("haplotypes")
     with pytest.raises(NotImplementedError):
-        tds.with_tracks("bw").with_settings(hap_device=device)
-    # to_dataloader(device=) with tracks: same error as ds[...] with hap_device.
+        tds.with_tracks("bw").with_seqs(gvl.HapOpt(device=device))
+    with pytest.raises(NotImplementedError):
+        tds.with_seqs(gvl.HapOpt(deferred=True)).with_tracks("bw")
+    # to_dataloader(device=) with tracks: same error as ds[...] with a device HapOpt.
     with pytest.raises(NotImplementedError, match="track"):
         tds.with_tracks("bw").to_dataloader(batch_size=2, device=device)

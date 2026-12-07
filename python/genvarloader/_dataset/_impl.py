@@ -35,6 +35,7 @@ from ._reconstruct import (
     _build_reconstructor,
 )
 from ._flat_variants import VarWindowOpt
+from ._options import HapOpt
 from ._reference import Reference
 from ._splice import SpliceMap
 
@@ -68,6 +69,34 @@ def _check_hap_flanks(seqs: object, kind: str | None) -> None:
             "flank_source='haplotype' is incompatible with unphased_union: the union"
             " row mixes haplotypes, so there is no single haplotype context. Use"
             " flank_source='reference' or with_settings(unphased_union=False)."
+        )
+
+
+def _hap_opt(seqs: object) -> HapOpt:
+    """The active haplotype build option: ``Svar3Haps.hap_opt``, else the default ``HapOpt()``."""
+    from ._svar3_haps import Svar3Haps
+
+    return seqs.hap_opt if isinstance(seqs, Svar3Haps) else HapOpt()
+
+
+def _backend_name(seqs: object) -> str:
+    """A user-facing name for the dataset's genotype backend (for error messages)."""
+    from ._svar2_haps import Svar2Haps
+
+    if isinstance(seqs, Svar2Haps):
+        return "SVAR2 (.svar2)"
+    if isinstance(seqs, Haps):
+        return "SVAR1 (.svar) genotypes"
+    return "no genotypes"
+
+
+def _check_hap_flank_exclusive(seqs: object) -> None:
+    """Reject a deferred/device haplotype build together with a deferred/device flank-token build."""
+    if isinstance(seqs, Haps) and seqs.hap_deferred and seqs.flank_deferred:
+        raise ValueError(
+            "A deferred/device haplotype build (HapOpt(deferred=True / device=...))"
+            " cannot be combined with a deferred/device flank-token build"
+            " (with_settings(flank_build=... / flank_device=...)); set only one."
         )
 
 
@@ -247,9 +276,6 @@ class Dataset:
         flank_source: Literal["reference", "haplotype"] | None = None,
         flank_build: Literal["eager", "deferred"] | None = None,
         flank_device: str | None = None,
-        hap_build: Literal["eager", "deferred"] | None = None,
-        hap_device: str | None = None,
-        hap_translate: bool | None = None,
         dummy_variant: "DummyVariant | Literal[False] | None" = None,
         unphased_union: bool | None = None,
         realign_tracks: bool | None = None,
@@ -300,40 +326,6 @@ class Dataset:
             flank_device: Device (e.g. ``"cuda:0"``; a ``torch.device`` is stored as its ``str``) to build
                 ride-along ``flank_tokens`` on. Same restrictions as ``flank_build="deferred"``. Raises
                 ``ImportError`` if the ``gpu`` extra (torch and triton) is not installed.
-            hap_build: Where haplotypes are built for :code:`with_seqs("haplotypes")` on an SVAR3
-                (``.svar3``) dataset. ``"eager"`` (default) builds them on the CPU and also clears any
-                ``hap_device``. ``"deferred"`` makes ``ds[...]`` return a picklable, CPU-only
-                :class:`HapPayload <genvarloader.HapPayload>` (a plan of copy segments) to be gathered
-                on a device later with :func:`build_haplotypes <genvarloader.build_haplotypes>`.
-                Works with every output length, jitter, ``deterministic``, ``rc_neg`` and spliced
-                datasets. Raises ``NotImplementedError`` on other backends, with tracks, or with any
-                other output kind, and ``ValueError`` when combined with a deferred/device flank-token
-                build.
-            hap_device: Device (e.g. ``"cuda:0"``; a ``torch.device`` is stored as its ``str``) to
-                build haplotypes on: ``ds[...]`` returns :class:`DeviceHaps <genvarloader.DeviceHaps>`
-                whose bytes equal the CPU output. Same restrictions as ``hap_build="deferred"``. Raises
-                ``ImportError`` if the ``gpu`` extra (torch and triton) is not installed.
-            hap_translate: Translate spliced haplotypes to protein on the device. When :code:`True`, the
-                device output (:class:`DeviceHaps <genvarloader.DeviceHaps>` from ``ds[...]`` with
-                ``hap_device``, from :func:`build_haplotypes <genvarloader.build_haplotypes>` /
-                :meth:`HapPayload.to_device <genvarloader.HapPayload.to_device>` with
-                ``hap_build="deferred"``, or from ``to_dataloader(device=...)``) holds protein:
-                ``data`` is the uint8 ASCII amino acids of each (transcript, sample, ploid)
-                haplotype and ``offsets`` the int64 amino-acid offsets, one per (transcript, sample,
-                ploid) haplotype (``prod(shape) + 1`` entries, row-major over ``shape``); ``shape`` is
-                unchanged. Each haplotype is read in frame from its first base with the standard
-                genetic code: the trailing partial codon is dropped, stops are ``*`` (translation
-                does not stop at them) and any codon with a byte outside ``ACGTacgt`` is ``X``
-                (byte-identical to ``seqpro.AA.translate(..., unknown="X")`` on the haplotype
-                trimmed to a multiple of 3). The result is the real protein only when the splice
-                regions are CDS segments (as :func:`get_splice_bed <genvarloader.get_splice_bed>`
-                writes) and ``rc_neg=True`` (the default), so minus-strand transcripts are
-                reverse-complemented; UTR-containing exons or ``rc_neg=False`` give a
-                byte-correct but meaningless translation. Requires an SVAR3 dataset with a splice map
-                (``splice_info``), :code:`with_seqs("haplotypes")` and output length
-                :code:`"ragged"`, else raises ``ValueError``; eager ``ds[...]`` without
-                ``hap_device`` or ``hap_build="deferred"`` raises ``ValueError`` too (use one of
-                them, or ``to_dataloader(device=...)``). :code:`False` turns it off.
             dummy_variant: A :class:`DummyVariant` to insert into empty (region, sample, ploid) variant
                 groups so every group has at least one variant. Valid for the ``"variants"``
                 and ``"variant-windows"`` outputs (see
@@ -370,13 +362,10 @@ class Dataset:
 
         Raises:
             ValueError: If ``parallel`` is not :code:`True`, :code:`False`, or :code:`"auto"`;
-                ``hap_build`` is not ``"eager"``/``"deferred"``; a deferred/device haplotype
-                build is combined with a deferred/device flank-token build; or ``hap_translate``
-                is set on a dataset that is not SVAR3, not spliced, not ragged, or does not
-                output haplotypes. With ``hap_translate=True`` but neither ``hap_device`` nor
-                ``hap_build="deferred"``, eager indexing (``ds[...]``) later raises ``ValueError``.
-            NotImplementedError: If ``hap_build="deferred"`` or ``hap_device`` is set on a dataset
-                that is not SVAR3-backed or does not output haplotypes.
+                a deferred/device flank-token build is combined with a deferred/device
+                haplotype build (:class:`HapOpt <genvarloader.HapOpt>`); or a translating
+                :class:`HapOpt <genvarloader.HapOpt>` is active and the new settings drop the
+                splice map.
         """
         to_evolve = {}
 
@@ -554,64 +543,7 @@ class Dataset:
                 build_kw["flank_device"] = str(flank_device)
             to_evolve["_seqs"] = replace(haps, **build_kw)
 
-        if hap_build is not None or hap_device is not None:
-            from ._svar3_haps import Svar3Haps
-
-            if not isinstance(self._seqs, Svar3Haps):
-                raise NotImplementedError(
-                    "with_settings(hap_build='deferred' / hap_device=...) is only"
-                    " supported for SVAR3 (.svar3) datasets."
-                )
-            if self._seqs_kind != "haplotypes":
-                raise NotImplementedError(
-                    "with_settings(hap_build='deferred' / hap_device=...) only supports"
-                    f" with_seqs('haplotypes'), not {self._seqs_kind!r}."
-                )
-            haps = to_evolve.get("_seqs", self._seqs)
-            hap_kw: dict[str, Any] = {}
-            if hap_build is not None:
-                if hap_build not in ("eager", "deferred"):
-                    raise ValueError(
-                        f"hap_build must be 'eager' or 'deferred', got {hap_build!r}"
-                    )
-                if hap_build == "eager" and hap_device is not None:
-                    raise ValueError(
-                        "hap_build='eager' builds on the CPU; it cannot be combined"
-                        " with hap_device."
-                    )
-                hap_kw["hap_build"] = hap_build
-                if hap_build == "eager":
-                    hap_kw["hap_device"] = None
-            if hap_device is not None:
-                from .._gpu._deps import _require_gpu_extra
-
-                _require_gpu_extra()
-                hap_kw["hap_device"] = str(hap_device)
-            to_evolve["_seqs"] = replace(haps, **hap_kw)
-
-        if hap_translate is not None:
-            from ._svar3_haps import Svar3Haps
-
-            if isinstance(self._seqs, Svar3Haps):
-                haps = to_evolve.get("_seqs", self._seqs)
-                to_evolve["_seqs"] = replace(haps, hap_translate=bool(hap_translate))
-            elif hap_translate:
-                raise ValueError(
-                    "hap_translate=True needs an SVAR3 (.svar3) dataset; this one is"
-                    " not SVAR3-backed."
-                )
-
-        new_haps = to_evolve.get("_seqs", self._seqs)
-        if (
-            isinstance(new_haps, Haps)
-            and new_haps.hap_deferred
-            and new_haps.flank_deferred
-        ):
-            raise ValueError(
-                "A deferred/device haplotype build (hap_build / hap_device) cannot be"
-                " combined with a deferred/device flank-token build (flank_build /"
-                " flank_device); set only one."
-            )
+        _check_hap_flank_exclusive(to_evolve.get("_seqs", self._seqs))
 
         if unphased_union is not None:
             if not isinstance(self._seqs, Haps):
@@ -642,34 +574,27 @@ class Dataset:
 
         return self
 
-    def _check_hap_translate(self) -> None:
-        """Raise if ``hap_translate`` is set but the dataset cannot translate.
+    def _check_translate(self) -> None:
+        """Raise if a translating ``HapOpt`` is active but the dataset cannot translate.
 
         Raises:
-            ValueError: Naming what is missing: haplotypes output, a splice map or
-                ragged output length.
+            ValueError: Naming what is missing: a splice map or ragged output length.
         """
-        seqs = self._seqs
-        if not (isinstance(seqs, Haps) and seqs.hap_translate):
+        if not _hap_opt(self._seqs).translate:
             return
-        if self._seqs_kind != "haplotypes":
-            raise ValueError(
-                "hap_translate=True needs with_seqs('haplotypes'), not"
-                f" {self._seqs_kind!r}; clear it with with_settings(hap_translate=False)."
-            )
         if not self.is_spliced:
             raise ValueError(
-                "hap_translate=True needs a splice map: open the dataset with"
+                "HapOpt(translate=True) needs a splice map: open the dataset with"
                 " splice_info=... or call with_settings(splice_info=...)."
             )
         if self.output_length != "ragged":
             raise ValueError(
-                "hap_translate=True needs output length 'ragged', not"
+                "HapOpt(translate=True) needs output length 'ragged', not"
                 f" {self.output_length!r}; call with_len('ragged')."
             )
 
     def _check_valid_state(self):
-        self._check_hap_translate()
+        self._check_translate()
         if self.is_spliced:
             if self.jitter > 0:
                 raise RuntimeError(
@@ -769,11 +694,11 @@ class Dataset:
                         f" The maximum output length is the minimum region length ({min_r_len}) + 2 * (max_jitter={self.max_jitter})."
                     )
 
-            if isinstance(self._seqs, Haps) and self._seqs.hap_translate:
+            if _hap_opt(self._seqs).translate:
                 raise ValueError(
-                    "hap_translate=True needs output length 'ragged', not"
+                    "HapOpt(translate=True) needs output length 'ragged', not"
                     f" {output_length!r}; clear it with"
-                    " with_settings(hap_translate=False) first."
+                    " with_seqs(HapOpt(translate=False, ...)) first."
                 )
             return ArrayDataset(
                 path=self.path,
@@ -830,6 +755,7 @@ class Dataset:
         kind: Literal[
             "reference", "haplotypes", "annotated", "variants", "variant-windows"
         ]
+        | HapOpt
         | None,
         window_opt: "VarWindowOpt | None" = None,
     ):
@@ -839,6 +765,10 @@ class Dataset:
 
         - :code:`"reference"`: reference sequences.
         - :code:`"haplotypes"`: personalized haplotype sequences.
+        - a :class:`HapOpt <genvarloader.HapOpt>`: personalized haplotype sequences built as
+          the option says (on the CPU, as a deferred :class:`HapPayload <genvarloader.HapPayload>`,
+          or on a device, optionally translated to protein). :code:`"haplotypes"` is the same as
+          :code:`HapOpt()`.
         - :code:`"annotated"`: annotated haplotype sequences, which includes personalized haplotypes along with annotations.
         - :code:`"variants"`: no sequences, just variants as :class:`RaggedVariants`
 
@@ -880,12 +810,35 @@ class Dataset:
         field is a Ragged array instead of NumPy arrays.
 
         Args:
-            kind: The type of sequences to return. Can be one of :code:`"reference"`, :code:`"haplotypes"`, :code:`"annotated"`, :code:`"variants"`, or :code:`None`
-                to return no sequences.
+            kind: The type of sequences to return. Can be one of :code:`"reference"`, :code:`"haplotypes"`, :code:`"annotated"`, :code:`"variants"`,
+                :code:`"variant-windows"`, a :class:`HapOpt <genvarloader.HapOpt>` (haplotypes), or :code:`None` to return no sequences.
+                Any kind other than a :class:`HapOpt <genvarloader.HapOpt>` resets the haplotype build to :code:`HapOpt()`.
             window_opt: Required when :code:`kind="variant-windows"`. A :class:`VarWindowOpt`
                 configuring the flank length, token alphabet, and unknown token used to
                 extract fixed-length windows around each variant.
+
+        Raises:
+            ValueError: If the dataset cannot produce the requested kind, or a
+                :class:`HapOpt <genvarloader.HapOpt>` with ``device``, ``deferred`` or
+                ``translate`` is given for a dataset that is not SVAR3-backed, combined with a
+                deferred/device flank-token build, or ``translate=True`` without a splice map or
+                ragged output length.
+            NotImplementedError: If a deferred/device :class:`HapOpt <genvarloader.HapOpt>` is
+                combined with active tracks.
         """
+        from ._svar3_haps import Svar3Haps
+
+        hap_opt = HapOpt()
+        if isinstance(kind, HapOpt):
+            hap_opt, kind = kind, "haplotypes"
+            if hap_opt != HapOpt() and not isinstance(self._seqs, Svar3Haps):
+                raise ValueError(
+                    f"{hap_opt!r} (device, deferred or translate) needs an SVAR3 dataset;"
+                    f" this one is backed by {_backend_name(self._seqs)}. Convert the"
+                    " variants with genoray.SparseVar3.from_svar1 / from_svar2 / from_vcf"
+                    " and open the store with gvl.Dataset.from_svar3."
+                )
+
         # Validate the requested kind against storage state.
         if kind is None:
             tracks_active = self._tracks is not None and bool(
@@ -928,6 +881,8 @@ class Dataset:
             assert_never(kind)
 
         new_seqs = self._seqs
+        if isinstance(new_seqs, Svar3Haps) and new_seqs.hap_opt != hap_opt:
+            new_seqs = replace(new_seqs, hap_opt=hap_opt)
         if kind == "variant-windows":
             from ._flat_flanks import build_token_lut
 
@@ -938,7 +893,7 @@ class Dataset:
                 window_opt.token_alphabet, window_opt.unknown_token
             )
             new_seqs = replace(
-                self._seqs,
+                new_seqs,
                 token_lut=lut,
                 token_dtype=lut_dtype,
                 window_opt=window_opt,
@@ -957,11 +912,12 @@ class Dataset:
                 " with_settings(unphased_union=False)."
             )
         _check_hap_flanks(new_seqs, kind)
+        _check_hap_flank_exclusive(new_seqs)
         new_recon = _build_reconstructor(
             new_seqs, self._tracks, kind, self.realign_tracks
         )
         out = replace(self, _seqs=new_seqs, _seqs_kind=kind, _recon=new_recon)
-        out._check_hap_translate()
+        out._check_translate()
         return out
 
     def with_tracks(
@@ -2037,12 +1993,12 @@ class Dataset:
         return None
 
     def _window_device(self) -> str | None:
-        """Device set on the active deferred build (``VarWindowOpt.device``, ``flank_device`` or ``hap_device``)."""
+        """Device set on the active deferred build (``VarWindowOpt.device``, ``flank_device`` or ``HapOpt.device``)."""
         haps = self._deferred_haps()
         if haps is None:
             return None
         if haps.kind is RaggedSeqs:
-            return haps.hap_device
+            return _hap_opt(haps).device
         if issubclass(haps.kind, _FlatVariantWindows):
             assert haps.window_opt is not None
             return haps.window_opt.device
@@ -2051,7 +2007,7 @@ class Dataset:
     def _as_deferred(self) -> Self:
         """Copy with the active device build set to ``"deferred"`` and the device cleared.
 
-        Picks ``hap_build`` for SVAR3 haplotype output, else the window /
+        Picks ``HapOpt(deferred=True)`` for SVAR3 haplotype output, else the window /
         flank-token build.
 
         Raises:
@@ -2066,7 +2022,8 @@ class Dataset:
         # Keyed on the seqs, not the recon: with tracks the recon is a wrapper, and
         # rebuilding it below raises the same NotImplementedError as ds[...].
         if isinstance(seqs, Svar3Haps) and self._seqs_kind == "haplotypes":
-            new_seqs = replace(seqs, hap_build="deferred", hap_device=None)
+            new_opt = HapOpt(deferred=True, translate=seqs.hap_opt.translate)
+            new_seqs = replace(seqs, hap_opt=new_opt)
             new_recon = _build_reconstructor(
                 new_seqs, self._tracks, self._seqs_kind, self.realign_tracks
             )
@@ -2211,7 +2168,7 @@ class Dataset:
             device: Device (e.g. :code:`"cuda"` or :code:`"cuda:0"`) to build variant-window tokens, flank tokens or
                 SVAR3 haplotypes on. Defaults to the device set with :code:`VarWindowOpt(device=...)` (variant-windows
                 output), :code:`with_settings(flank_device=...)` (variants output) or
-                :code:`with_settings(hap_device=...)` (haplotypes output of an SVAR3 dataset), if any. With a device, the
+                :code:`with_seqs(HapOpt(device=...))` (haplotypes output of an SVAR3 dataset), if any. With a device, the
                 workers (or the main process when :code:`num_workers=0`) only build CPU :class:`WindowPayload` /
                 :class:`HapPayload` objects, exactly as with :code:`build="deferred"` (so a :code:`transform` receives
                 payloads), and each batch's payloads are built on the device in the main process, yielding
@@ -2242,8 +2199,8 @@ class Dataset:
                     f"mode={mode!r} does not support deferred or device window /"
                     " flank-token / haplotype builds (VarWindowOpt(build='deferred' /"
                     " device=...), with_settings(flank_build='deferred' /"
-                    " flank_device=...), with_settings(hap_build='deferred' /"
-                    " hap_device=...), or to_dataloader(device=...)). Use mode=None."
+                    " flank_device=...), with_seqs(HapOpt(deferred=True /"
+                    " device=...)), or to_dataloader(device=...)). Use mode=None."
                 )
             # Buffered modes operate directly on the Dataset, not on a TorchDataset wrapper,
             # because they need access to _output_bytes_per_instance and raw indexing.
@@ -2324,10 +2281,8 @@ class Dataset:
             a payload or device output instead (see :meth:`with_settings`).
 
         Raises:
-            ValueError: If ``hap_translate=True`` is set but neither ``hap_device``
-                nor ``hap_build="deferred"`` is (the CPU path does not translate),
-                or ``dummy_variant`` is set for an output other than ``"variants"``
-                / ``"variant-windows"``.
+            ValueError: If ``dummy_variant`` is set for an output other than
+                ``"variants"`` / ``"variant-windows"``.
             RuntimeError: If a device build is indexed inside a DataLoader worker.
         """
         # Thin facade: package state into a QueryView and hand off to the
@@ -2344,18 +2299,6 @@ class Dataset:
                 f"{self._seqs_kind!r})."
             )
 
-        if (
-            isinstance(self._seqs, Haps)
-            and self._seqs.hap_translate
-            and not self._seqs.hap_deferred
-        ):
-            raise ValueError(
-                "hap_translate=True needs a device or deferred path: eager ds[...]"
-                " cannot translate on the CPU. Set with_settings(hap_device=...) or"
-                " with_settings(hap_build='deferred'), or use"
-                " to_dataloader(device=...)."
-            )
-
         from ._query import QueryView, getitem
 
         device = self._window_device()
@@ -2365,7 +2308,7 @@ class Dataset:
                 " allowed inside a DataLoader worker: workers must not use CUDA."
                 ' Set build="deferred" (VarWindowOpt(build="deferred"),'
                 ' with_settings(flank_build="deferred") or'
-                ' with_settings(hap_build="deferred")) for the worker and build on'
+                " with_seqs(HapOpt(deferred=True))) for the worker and build on"
                 " the device in the main process, or use"
                 " Dataset.to_dataloader(device=...), which does this for you."
             )
@@ -2473,7 +2416,7 @@ class ArrayDataset(Dataset, Generic[MaybeSEQ, MaybeTRK]):
     def with_seqs(self, kind: None) -> ArrayDataset[None, MaybeTRK]: ...
     @overload
     def with_seqs(
-        self, kind: Literal["reference", "haplotypes"]
+        self, kind: Literal["reference", "haplotypes"] | HapOpt
     ) -> ArrayDataset[NDArray[np.bytes_], MaybeTRK]: ...
     @overload
     def with_seqs(
@@ -2488,6 +2431,7 @@ class ArrayDataset(Dataset, Generic[MaybeSEQ, MaybeTRK]):
         kind: Literal[
             "reference", "haplotypes", "annotated", "variants", "variant-windows"
         ]
+        | HapOpt
         | None,
         window_opt: "VarWindowOpt | None" = None,
     ) -> ArrayDataset:
@@ -2628,7 +2572,7 @@ class RaggedDataset(Dataset, Generic[MaybeRSEQ, MaybeRTRK]):
     def with_seqs(self, kind: None) -> RaggedDataset[None, MaybeRTRK]: ...
     @overload
     def with_seqs(
-        self, kind: Literal["reference", "haplotypes"]
+        self, kind: Literal["reference", "haplotypes"] | HapOpt
     ) -> RaggedDataset[RaggedSeqs, MaybeRTRK]: ...
     @overload
     def with_seqs(
@@ -2643,6 +2587,7 @@ class RaggedDataset(Dataset, Generic[MaybeRSEQ, MaybeRTRK]):
         kind: Literal[
             "reference", "haplotypes", "annotated", "variants", "variant-windows"
         ]
+        | HapOpt
         | None,
         window_opt: "VarWindowOpt | None" = None,
     ) -> RaggedDataset:

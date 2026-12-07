@@ -15,8 +15,8 @@ from ``regions.npy`` and the input regions.
 
 Supported: ``with_seqs("haplotypes")`` / ``"reference"`` with any output length,
 jitter, ``deterministic`` and ``rc_neg``, and spliced haplotypes
-(``splice_info``). With ``with_settings(hap_build="deferred")`` (or a
-``hap_device``) haplotypes come back as a :class:`HapPayload` planned by the
+(``splice_info``). With ``with_seqs(HapOpt(deferred=True))`` (or a
+``HapOpt(device=...)``) haplotypes come back as a :class:`HapPayload` planned by the
 same Rust core (``plan_svar3_haplotype_segments``) instead of bytes. Everything else (annotated haps, variants and variant
 windows, haplotype-realigned tracks, ``min_af``/``max_af``, ``var_fields``, the
 exonic filter) raises ``NotImplementedError``.
@@ -49,6 +49,7 @@ from ..genvarloader import (
 )
 from ._flat_variants import _FlatVariantWindows
 from ._haps import _H, Haps
+from ._options import HapOpt
 from ._protocol import TrackRealigner
 from ._rag_variants import RaggedVariants
 from ._reference import Reference
@@ -87,6 +88,10 @@ class Svar3Haps(Haps[_H]):
     i.e. ``(start - max_jitter, end + max_jitter, extended end)``."""
     ploidy: int
     """The store's ploidy (backs :attr:`stored_ploidy`)."""
+    hap_opt: HapOpt = field(default_factory=HapOpt)
+    """How haplotypes are built (CPU, deferred ``HapPayload`` or on a device) and
+    whether they are translated. Set via ``with_seqs(HapOpt(...))``; the single
+    source of truth for the eager / deferred / device / translate paths."""
     _ds_to_store: list[str | None] = field(init=False)
     """``ds_contigs`` mapped through :attr:`contig_map`, parallel to ``ds_contigs``."""
 
@@ -97,6 +102,11 @@ class Svar3Haps(Haps[_H]):
         self.n_variants = np.broadcast_to(np.zeros((), np.int32), (R, S, self.ploidy))
         self.available_var_fields = list(_DEFAULT_VAR_FIELDS)
         self._ds_to_store = [self.contig_map.get(c) for c in self.ds_contigs]
+
+    @property
+    def hap_deferred(self) -> bool:
+        """Whether :attr:`hap_opt` builds haplotypes as a ``HapPayload`` (deferred or on a device)."""
+        return self.hap_opt.on_device
 
     # ---- backend-agnostic query surface (see Haps) ----
 
@@ -610,7 +620,7 @@ class Svar3Haps(Haps[_H]):
             contig_lengths=np.diff(ref.offsets),
             pad_char=int(ref.pad_char),
             group_offsets=group_offsets,
-            translate=self.hap_translate,
+            translate=self.hap_opt.translate,
         )
 
     def _payload(

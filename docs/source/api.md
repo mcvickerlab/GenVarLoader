@@ -83,6 +83,9 @@ Utilities for upgrading on-disk datasets written by older GVL versions.
 .. autoclass:: VarWindowOpt
     :members:
 
+.. autoclass:: HapOpt
+    :members:
+
 .. autoclass:: RaggedDataset
     :exclude-members: __new__, __init__
 
@@ -197,7 +200,7 @@ Returned in place of the ragged containers when a Dataset uses [`with_output_for
 Needs the `gpu` extra (`pip install genvarloader[gpu]`). See
 the "GPU variant windows" and "GPU haplotypes" sections of `dataset.md`.
 `HapPayload`, `DeviceHaps` and `build_haplotypes` serve SVAR3 haplotypes
-(`with_settings(hap_build="deferred")` / `hap_device=`).
+(`with_seqs(HapOpt(deferred=True))` / `HapOpt(device=...)`).
 
 ```{eval-rst}
 .. currentmodule:: genvarloader

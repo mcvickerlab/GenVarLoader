@@ -176,7 +176,7 @@ are reverse-complemented automatically when the BED includes `strand="-"`. See
 the [splicing guide](splicing.html) for BED construction and output shapes.
 
 For protein, translate the spliced haplotypes. On an `.svar3` dataset,
-`with_settings(hap_translate=True)` does this on the GPU (see "Spliced haplotypes as
+`with_seqs(gvl.HapOpt(device=..., translate=True))` does this on the GPU (see "Spliced haplotypes as
 protein" in the [dataset guide](dataset.md)). Either way the result is the real protein
 only when the BED holds CDS segments (as `gvl.get_splice_bed` writes; UTRs shift the
 reading frame) and `rc_neg=True` (the default) reverse-complements minus-strand transcripts.
@@ -198,9 +198,9 @@ These methods modify the type of output returned by a `gvl.Dataset`. In order to
 
 ## Why does `device=` raise a `RuntimeError` inside a DataLoader worker?
 
-Setting `VarWindowOpt(device=...)`, `with_settings(flank_device=...)` or `with_settings(hap_device=...)` makes `ds[...]` build tokens (or SVAR3 haplotypes) on the GPU. Indexing from inside a `torch.utils.data.DataLoader` worker would initialize CUDA in a forked or spawned worker process, which is unsafe, so gvl raises `RuntimeError` there. Keep the workers on the CPU and move only the final step to the GPU, in one of two ways:
+Setting `VarWindowOpt(device=...)`, `with_settings(flank_device=...)` or `with_seqs(gvl.HapOpt(device=...))` makes `ds[...]` build tokens (or SVAR3 haplotypes) on the GPU. Indexing from inside a `torch.utils.data.DataLoader` worker would initialize CUDA in a forked or spawned worker process, which is unsafe, so gvl raises `RuntimeError` there. Keep the workers on the CPU and move only the final step to the GPU, in one of two ways:
 
 - `ds.to_dataloader(device="cuda:0")` (or set the device on the options and call `to_dataloader()`): workers build CPU `WindowPayload` / `HapPayload` objects and the main-process iterator builds the device tensors.
-- Set `build="deferred"` (or `flank_build="deferred"` / `hap_build="deferred"`), iterate your own `DataLoader` over the payloads, and call `payload.to_device(gpu_ref)` in the main process.
+- Set `build="deferred"` (or `flank_build="deferred"` / `gvl.HapOpt(deferred=True)`), iterate your own `DataLoader` over the payloads, and call `payload.to_device(gpu_ref)` in the main process.
 
 See the "GPU variant windows" and "GPU haplotypes" sections of `dataset.md`.

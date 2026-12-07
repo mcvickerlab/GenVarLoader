@@ -58,7 +58,7 @@ class HapPayload:
             ``GpuReference`` matches.
         translate: Whether the device build translates each output sequence
             (each whole spliced transcript haplotype when spliced) to protein, as
-            ``ds.with_settings(hap_translate=True)`` sets. A translated payload
+            ``ds.with_seqs(HapOpt(..., translate=True))`` sets. A translated payload
             is ragged and has no token LUT.
     """
 
@@ -276,7 +276,7 @@ class HapPayload:
         if self.translate:
             raise ValueError(
                 f"{op} needs DNA output, but this payload is translated to protein"
-                " (hap_translate=True), which requires output length 'ragged'."
+                " (HapOpt(translate=True)), which requires output length 'ragged'."
             )
 
     def to_fixed(self, length: int) -> HapPayload:
@@ -423,7 +423,7 @@ class HapPayload:
 class DeviceHaps:
     """Haplotype bytes (or tokens, or protein) on a torch device, from :func:`build_haplotypes`.
 
-    With ``ds.with_settings(hap_translate=True)`` (a payload with
+    With ``ds.with_seqs(HapOpt(..., translate=True))`` (a payload with
     :attr:`HapPayload.translate` set), :attr:`data` holds protein instead of DNA:
     each spliced transcript haplotype translated with the standard genetic code
     (``*`` for stops, ``X`` for codons with a non-``ACGT`` byte, the trailing

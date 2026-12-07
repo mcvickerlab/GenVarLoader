@@ -1,9 +1,9 @@
-"""``with_settings(hap_translate=True)``: spliced SVAR3 haplotypes as protein on device.
+"""``HapOpt(translate=True)``: spliced SVAR3 haplotypes as protein on device.
 
 The oracle is the eager CPU spliced haplotype from plain ``ds[...]``, trimmed to a
 multiple of 3 and translated with ``seqpro.AA.translate(..., unknown="X")``. The
 device protein must equal it for every (transcript, sample, ploid) cell, through
-``hap_device``, the deferred ``HapPayload`` path and ``to_dataloader(device=)``.
+``HapOpt(device=...)``, the deferred ``HapPayload`` path and ``to_dataloader(device=)``.
 Fixtures come from ``tests/dataset/test_svar3_dataset.py``.
 """
 
@@ -76,7 +76,7 @@ def test_translate_parity_spliced(spliced_written, src, device, rc_neg):
     _, ref = src
     _, p3 = spliced_written
     cpu = _open(p3, ref, splice_info=_SPLICE).with_settings(rc_neg=rc_neg, jitter=0)
-    dev = cpu.with_settings(hap_device=device, hap_translate=True)
+    dev = cpu.with_seqs(gvl.HapOpt(device=device, translate=True))
     full_cpu = cpu[:, :]
     full = dev[:, :]
     assert full.shape == (4, 3, 2)
@@ -98,7 +98,7 @@ def test_translate_deferred_payload(spliced_written, src, device):
     _, ref = src
     _, p3 = spliced_written
     cpu = _open(p3, ref, splice_info=_SPLICE).with_settings(rc_neg=True)
-    deferred = cpu.with_settings(hap_build="deferred", hap_translate=True)
+    deferred = cpu.with_seqs(gvl.HapOpt(deferred=True, translate=True))
     pay = deferred[[3, 0, 2], :]
     assert isinstance(pay, gvl.HapPayload)
     assert pay.translate is True
@@ -109,7 +109,7 @@ def test_translate_deferred_payload(spliced_written, src, device):
     _assert_protein(pay2.to_device(gref), want)
     _assert_protein(gvl.build_haplotypes(pay2, gref), want)
     # The untranslated payload still builds DNA.
-    plain = cpu.with_settings(hap_build="deferred")[[3, 0, 2], :]
+    plain = cpu.with_seqs(gvl.HapOpt(deferred=True))[[3, 0, 2], :]
     assert plain.translate is False
     dna = plain.to_device(gref)
     assert np.array_equal(dna.data.cpu().numpy(), np.asarray(want.data).view(np.uint8))
@@ -120,42 +120,32 @@ def test_translate_errors(written, spliced_written, src, device):
     _, p3 = written
     p1s, p3s = spliced_written
     spl = _open(p3s, ref, splice_info=_SPLICE)
+    tr = gvl.HapOpt(device=device, translate=True)
     # Not SVAR3.
     with pytest.raises(ValueError, match="SVAR3"):
-        _open(p1s, ref, splice_info=_SPLICE).with_settings(hap_translate=True)
-    # Turning it off is a no-op anywhere.
-    _open(p1s, ref, splice_info=_SPLICE).with_settings(hap_translate=False)
-    # Not haplotypes output.
-    with pytest.raises(ValueError, match="haplotypes"):
-        spl.with_seqs("reference").with_settings(hap_translate=True)
-    with pytest.raises(ValueError, match="haplotypes"):
-        spl.with_seqs("annotated").with_settings(hap_translate=True)
-    with pytest.raises(ValueError, match="haplotypes"):
-        spl.with_settings(hap_translate=True).with_seqs("annotated")
+        _open(p1s, ref, splice_info=_SPLICE).with_seqs(tr)
+    # The default HapOpt works anywhere.
+    _open(p1s, ref, splice_info=_SPLICE).with_seqs(gvl.HapOpt())
+    # No device or deferred path: unrepresentable.
+    with pytest.raises(ValueError, match="translate"):
+        gvl.HapOpt(translate=True)
     # No splice map.
     with pytest.raises(ValueError, match="splice"):
-        _open(p3, ref).with_settings(hap_device=device, hap_translate=True)
+        _open(p3, ref).with_seqs(tr)
     with pytest.raises(ValueError, match="splice"):
-        spl.with_settings(hap_translate=True).with_settings(splice_info=False)
+        spl.with_seqs(tr).with_settings(splice_info=False)
     # Not ragged.
     for length in ("variable", 50):
         with pytest.raises(ValueError, match="ragged"):
-            spl.with_len(length).with_settings(hap_translate=True)
+            spl.with_len(length).with_seqs(tr)
         with pytest.raises(ValueError, match="ragged"):
-            spl.with_settings(hap_translate=True).with_len(length)
-    # No device or deferred path: eager ds[...] cannot translate.
-    eager = spl.with_settings(hap_translate=True)
-    with pytest.raises(ValueError, match="device"):
-        eager[0, 0]
-    with pytest.raises(ValueError, match="device"):
-        spl.with_settings(hap_device=device, hap_translate=True).with_settings(
-            hap_build="eager"
-        )[0, 0]
-    # Turning it back off restores the plain DNA paths.
-    off = eager.with_settings(hap_translate=False)
+            spl.with_seqs(tr).with_len(length)
+    # Any other kind (or the default HapOpt) restores the plain DNA paths.
+    off = spl.with_seqs(tr).with_seqs("haplotypes")
     assert off[0, 0].shape == spl[0, 0].shape
+    spl.with_seqs(tr).with_seqs("annotated")
     # A translated payload must stay ragged.
-    pay = spl.with_settings(hap_build="deferred", hap_translate=True)[:, :]
+    pay = spl.with_seqs(gvl.HapOpt(deferred=True, translate=True))[:, :]
     with pytest.raises(ValueError, match="ragged"):
         pay.pad_to_max()
     with pytest.raises(ValueError, match="ragged"):
@@ -176,15 +166,13 @@ def _loader_main(p3: str, ref: str, device: str) -> None:
     hang in the SVAR3 Rust reads once this process has run one in parallel.
     """
     cpu = _open(p3, ref, splice_info=_SPLICE).with_settings(rc_neg=True)
-    tr = cpu.with_settings(hap_translate=True)
+    deferred = cpu.with_seqs(gvl.HapOpt(deferred=True, translate=True))
     loaders = (
-        tr.to_dataloader(batch_size=4, num_workers=2, device=device),
-        tr.with_settings(hap_device=device).to_dataloader(
+        deferred.to_dataloader(batch_size=4, num_workers=2, device=device),
+        cpu.with_seqs(gvl.HapOpt(device=device, translate=True)).to_dataloader(
             batch_size=4, num_workers=2, transform=_check_translate_payload
         ),
-        tr.with_settings(hap_build="deferred").to_dataloader(
-            batch_size=4, device=device
-        ),
+        deferred.to_dataloader(batch_size=4, device=device),
     )
     runs = []
     for dl in loaders:
@@ -232,7 +220,7 @@ def test_translate_edge_cells(stores, src, device, tmp_path):
     path = tmp_path / "edge.gvl"
     gvl.write(path, _EDGE_BED, variants=svar3)
     cpu = _open(path, ref, splice_info=_SPLICE)
-    dev = cpu.with_settings(hap_device=device, hap_translate=True)
+    dev = cpu.with_seqs(gvl.HapOpt(device=device, translate=True))
     want = cpu[:, :]
     lens = np.asarray(want.lengths)
     dna = np.asarray(want.data).view(np.uint8)

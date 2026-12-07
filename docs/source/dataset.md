@@ -265,7 +265,7 @@ The GPU path helps most with large batches of long windows. At 524,288 bp fixed-
 import genvarloader as gvl
 
 ds = gvl.Dataset.open("cohort.gvl", reference="hg38.fa").with_seqs("haplotypes")
-dev = ds.with_len(2048).with_settings(hap_device="cuda:0")
+dev = ds.with_len(2048).with_seqs(gvl.HapOpt(device="cuda:0"))
 haps = dev[region_idxs, sample_idxs]  # DeviceHaps, data: (b, ploidy, 2048) uint8
 ```
 
@@ -281,12 +281,12 @@ A user `transform` runs in the workers and receives the CPU `HapPayload`.
 
 ### With your own DataLoader
 
-`with_settings(hap_build="deferred")` makes `ds[...]` return a `HapPayload`, which needs neither torch nor triton and pickles cheaply. Finish it in the main process with `payload.to_device(gpu_ref)` (equivalently `gvl.build_haplotypes(payload, gpu_ref)`). As with window payloads, one `ds[r_idxs, s_idxs]` call returns one payload for the whole batch, so a plain torch `DataLoader` needs `batch_size=None` and a `BatchSampler` as `sampler`.
+`with_seqs(gvl.HapOpt(deferred=True))` makes `ds[...]` return a `HapPayload`, which needs neither torch nor triton and pickles cheaply. Finish it in the main process with `payload.to_device(gpu_ref)` (equivalently `gvl.build_haplotypes(payload, gpu_ref)`). As with window payloads, one `ds[r_idxs, s_idxs]` call returns one payload for the whole batch, so a plain torch `DataLoader` needs `batch_size=None` and a `BatchSampler` as `sampler`.
 
 ```python
 import torch.utils.data as td
 
-ds = ds.with_len(2048).with_settings(hap_build="deferred")
+ds = ds.with_len(2048).with_seqs(gvl.HapOpt(deferred=True))
 gpu_ref = gvl.GpuReference.from_reference(ds.reference, "cuda:0")
 tds = ds.to_torch_dataset(return_indices=False, transform=None)
 sampler = td.BatchSampler(td.RandomSampler(tds), batch_size=32, drop_last=False)
@@ -296,10 +296,11 @@ for payload in td.DataLoader(tds, batch_size=None, sampler=sampler, num_workers=
 
 ### Restrictions
 
-- SVAR3 datasets and `with_seqs("haplotypes")` only. Setting `hap_build="deferred"` or `hap_device` on another backend, or with another output kind, raises `NotImplementedError`. `with_settings(hap_build="eager")` turns it off again and clears `hap_device`.
+- SVAR3 datasets only. `gvl.HapOpt(...)` selects haplotype output, so it cannot be attached to any other output kind; passing one with `device`, `deferred` or `translate` to `with_seqs` on an SVAR1/SVAR2 dataset raises `ValueError` (convert the variants with `genoray.SparseVar3.from_svar1` / `from_svar2` / `from_vcf`). `with_seqs("haplotypes")` (same as `gvl.HapOpt()`) or any other output kind turns it off again.
+- `gvl.HapOpt(device=..., deferred=True)` is invalid (`ValueError`): `deferred` builds a CPU payload to finish later, `device` builds now.
 - Tracks combined with a deferred or device haplotype build raise `NotImplementedError`, as does `to_dataloader(mode="buffered" | "double_buffered")`.
 - A haplotype build and a deferred/device flank-token build (`flank_build` / `flank_device`) cannot both be set (`ValueError`).
-- `hap_device` cannot be used while indexing inside a DataLoader worker (`RuntimeError`); use `hap_build="deferred"` or `to_dataloader(device=)`. See the [FAQ](faq.md).
+- `HapOpt(device=...)` cannot be used while indexing inside a DataLoader worker (`RuntimeError`); use `HapOpt(deferred=True)` or `to_dataloader(device=)`. See the [FAQ](faq.md).
 - A token alphabet set with `with_settings(token_alphabet=...)` applies to flank tokens only; haplotypes stay bytes, matching the CPU output.
 
 ### Translating DNA to protein on the device
@@ -319,9 +320,9 @@ It needs the `gpu` extra; without it the call raises `ImportError`. CPU tensors 
 aa, aa_offsets = gvl.translate_on_device(seqs, offsets, truncate_stop=True)
 ```
 
-### Spliced haplotypes as protein: `hap_translate=True`
+### Spliced haplotypes as protein: `HapOpt(translate=True)`
 
-`with_settings(hap_translate=True)` runs that translation as the last step of the device build, so a spliced SVAR3 dataset yields each transcript haplotype as protein without the DNA ever leaving the GPU. The result is still a `DeviceHaps`: `data` holds the uint8 ASCII amino acids, `offsets` the int64 amino-acid offsets, one per (transcript, sample, ploid) haplotype (`prod(shape) + 1` entries, row-major over `shape`), and `shape` is unchanged, e.g. `(transcripts, samples, ploidy)`. Translation uses the rules above with `truncate_stop=False`: each spliced haplotype is read in frame from its first base, its trailing partial codon is dropped, and stops show as `*` without ending the protein. The protein equals `seqpro.AA.translate(..., unknown="X")` on the CPU spliced haplotype trimmed to a multiple of 3.
+`with_seqs(gvl.HapOpt(device=..., translate=True))` (or `HapOpt(deferred=True, translate=True)`) runs that translation as the last step of the device build, so a spliced SVAR3 dataset yields each transcript haplotype as protein without the DNA ever leaving the GPU. The result is still a `DeviceHaps`: `data` holds the uint8 ASCII amino acids, `offsets` the int64 amino-acid offsets, one per (transcript, sample, ploid) haplotype (`prod(shape) + 1` entries, row-major over `shape`), and `shape` is unchanged, e.g. `(transcripts, samples, ploidy)`. Translation uses the rules above with `truncate_stop=False`: each spliced haplotype is read in frame from its first base, its trailing partial codon is dropped, and stops show as `*` without ending the protein. The protein equals `seqpro.AA.translate(..., unknown="X")` on the CPU spliced haplotype trimmed to a multiple of 3.
 
 Because translation starts at the first base of each spliced haplotype, the output is the real protein only when the splice regions are CDS segments (as `gvl.get_splice_bed` writes; exon BEDs that include UTRs shift the frame) and `rc_neg=True` (the default), so minus-strand transcripts are reverse-complemented before translation. Otherwise the bytes still match seqpro but are not a meaningful protein.
 
@@ -329,9 +330,10 @@ Because translation starts at the first base of each spliced haplotype, the outp
 ds = gvl.Dataset.open(
     "cohort.gvl", reference="hg38.fa", splice_info=("transcript_id", "exon_number")
 ).with_seqs("haplotypes")
-prot = ds.with_settings(hap_device="cuda:0", hap_translate=True)[:, :]  # DeviceHaps of protein
-for prot in ds.with_settings(hap_translate=True).to_dataloader(batch_size=32, device="cuda:0"):
+prot = ds.with_seqs(gvl.HapOpt(device="cuda:0", translate=True))[:, :]  # DeviceHaps of protein
+tr = ds.with_seqs(gvl.HapOpt(deferred=True, translate=True))
+for prot in tr.to_dataloader(batch_size=32, device="cuda:0"):
     aa, aa_offsets = prot.data, prot.offsets
 ```
 
-It works on all three device paths: `hap_device`, `hap_build="deferred"` (the `HapPayload` carries the flag, so `payload.to_device(gpu_ref)` and `gvl.build_haplotypes` return protein), and `to_dataloader(device=)`. It needs an SVAR3 dataset with a splice map, `with_seqs("haplotypes")` and output length `"ragged"`; otherwise `with_settings`, `with_seqs` or `with_len` raises `ValueError` naming what is missing. Eager `ds[...]` with neither `hap_device` nor `hap_build="deferred"` also raises `ValueError`, because the CPU path does not translate. `with_settings(hap_translate=False)` turns it off.
+It works on all three device paths: `HapOpt(device=...)`, `HapOpt(deferred=True)` (the `HapPayload` carries the flag, so `payload.to_device(gpu_ref)` and `gvl.build_haplotypes` return protein), and `to_dataloader(device=)` over a deferred dataset. Because the CPU path does not translate, `gvl.HapOpt(translate=True)` without `device` or `deferred` raises `ValueError` on construction. It also needs an SVAR3 dataset with a splice map and output length `"ragged"`; otherwise `with_seqs`, `with_settings(splice_info=False)` or `with_len` raises `ValueError` naming what is missing. `with_seqs("haplotypes")` turns it off.

@@ -22,6 +22,11 @@ from genvarloader._gpu._hap_exec import (
 )
 from genvarloader._gpu._hap_payload import DeviceHaps, HapPayload
 from genvarloader._ragged import _COMP
+from tests.dataset import test_svar3_dataset as _fx
+
+src = _fx.src
+stores = _fx.stores
+written = _fx.written
 
 _ALT_ALPHABET = np.frombuffer(b"ACGTACGTNacgtRYK", np.uint8)
 _LONG_ROW = 20_000
@@ -304,3 +309,13 @@ def _pad_rows_to(plan: dict, length: int) -> dict:
         "row_len": np.array(keep_rows, np.int64),
         "alt_pool": plan["alt_pool"],
     }
+
+
+def test_hapopt_deferred_returns_payload(written, src):
+    """``with_seqs(HapOpt(deferred=True))`` survives later length/settings changes."""
+    _, ref = src
+    _, p3 = written
+    ds = gvl.Dataset.open(p3, reference=ref).with_seqs(gvl.HapOpt(deferred=True))
+    assert isinstance(ds[0, 0], HapPayload)
+    ds = ds.with_len(50).with_settings(jitter=1)
+    assert isinstance(ds[[0, 1], :], HapPayload)

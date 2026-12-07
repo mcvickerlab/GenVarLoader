@@ -311,12 +311,6 @@ class Haps(Reconstructor[_H], ABC):
     """Where ride-along ``flank_tokens`` are built: ``"eager"`` (CPU) or ``"deferred"`` (``ds[...]`` returns a ``WindowPayload``)."""
     flank_device: str | None = None
     """Device to build ride-along ``flank_tokens`` on (implies a deferred CPU payload)."""
-    hap_build: Literal["eager", "deferred"] = "eager"
-    """Where haplotypes are built (SVAR3 only): ``"eager"`` (CPU) or ``"deferred"`` (``ds[...]`` returns a ``HapPayload``)."""
-    hap_device: str | None = None
-    """Device to build haplotypes on (SVAR3 only; implies a deferred CPU ``HapPayload``)."""
-    hap_translate: bool = False
-    """Translate spliced haplotypes to protein when built on a device (SVAR3 only; sets ``HapPayload.translate``)."""
     token_lut: NDArray | None = None
     """256-entry byte->token lookup table (see ``build_token_lut``). Set together with ``token_dtype``."""
     token_dtype: np.dtype | None = None
@@ -344,8 +338,11 @@ class Haps(Reconstructor[_H], ABC):
 
     @property
     def hap_deferred(self) -> bool:
-        """Whether haplotypes are deferred (``hap_build="deferred"`` or a ``hap_device``)."""
-        return self.hap_build == "deferred" or self.hap_device is not None
+        """Whether haplotypes are built off the CPU eager path (a ``HapPayload``).
+
+        Only SVAR3 supports it (``Svar3Haps.hap_opt``); other backends never do.
+        """
+        return False
 
     @property
     def deferred_requested(self) -> bool:
