@@ -1,4 +1,7 @@
+import sys
+import warnings
 from collections.abc import Iterable, Sequence
+from pathlib import Path
 from typing import Any, TypeGuard, TypeVar, cast, overload
 
 import numpy as np
@@ -6,6 +9,30 @@ import polars as pl
 from numpy.typing import NDArray
 
 from ._types import DTYPE, Idx
+
+_PKG_DIR = str(Path(__file__).resolve().parent)
+
+
+def warn_deprecated(message: str) -> None:
+    """Emit a ``DeprecationWarning`` attributed to the first caller outside gvl.
+
+    A fixed ``stacklevel`` breaks when a public method is reached through a
+    subclass override that calls ``super()`` (e.g. ``RaggedDataset.with_seqs``):
+    the warning would then point inside the package, and Python's default
+    filter only shows ``DeprecationWarning`` attributed to ``__main__``.
+
+    Args:
+        message: The warning message.
+    """
+    # stacklevel=1 is this function; 2 is ``frame`` (our caller).
+    level = 2
+    frame = sys._getframe(1)
+    while frame is not None and str(
+        Path(frame.f_code.co_filename).resolve()
+    ).startswith(_PKG_DIR):
+        frame = frame.f_back
+        level += 1
+    warnings.warn(message, DeprecationWarning, stacklevel=level)
 
 
 def is_dtype(arr: Any, dtype: type[DTYPE]) -> TypeGuard[NDArray[DTYPE]]:

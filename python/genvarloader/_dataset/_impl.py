@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -22,6 +21,7 @@ from .._ragged import (
 )
 from .._torch import TORCH_AVAILABLE, TorchDataset, get_dataloader
 from .._types import AnnotatedHaps, Idx, StrIdx
+from .._utils import warn_deprecated
 from ._flat_variants import DummyVariant, _FlatVariantWindows
 from ._indexing import DatasetIndexer, SpliceIndexer, is_str_arr
 from ._insertion_fill import InsertionFill
@@ -357,12 +357,10 @@ class Dataset:
             if val is not None
         ]
         if deprecated:
-            warnings.warn(
+            warn_deprecated(
                 f"with_settings({', '.join(deprecated)}=...) is deprecated; use"
                 " with_seqs(gvl.VariantsOpt(flank_length=..., token_alphabet=...,"
-                " unknown_token=..., flank_source=...)) instead.",
-                DeprecationWarning,
-                stacklevel=2,
+                " unknown_token=..., flank_source=...)) instead."
             )
         to_evolve = {}
 
@@ -832,11 +830,9 @@ class Dataset:
                 )
             window_opt, kind = kind, "variant-windows"
         elif kind == "variant-windows" and window_opt is not None:
-            warnings.warn(
+            warn_deprecated(
                 "with_seqs('variant-windows', window_opt) is deprecated; use"
-                " with_seqs(window_opt) with the VarWindowOpt as the only argument.",
-                DeprecationWarning,
-                stacklevel=2,
+                " with_seqs(window_opt) with the VarWindowOpt as the only argument."
             )
         elif isinstance(kind, VariantsOpt):
             variants_opt, kind = kind, "variants"

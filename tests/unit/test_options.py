@@ -228,3 +228,32 @@ def test_with_settings_rejects_flank_build_kwargs(svar1_ds, kw):
 def test_with_settings_flank_kwargs_deprecated(svar1_ds, kw):
     with pytest.warns(DeprecationWarning, match="VariantsOpt"):
         svar1_ds.with_seqs("variants").with_settings(**kw)
+
+
+def _deprecation_records(fn):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        fn()
+    return [r for r in w if issubclass(r.category, DeprecationWarning)]
+
+
+@pytest.mark.parametrize("cls", ["RaggedDataset", "ArrayDataset"])
+def test_deprecations_attributed_to_caller(svar1_ds, cls):
+    """Deprecations must point at the user's call, not gvl internals.
+
+    ``ArrayDataset``/``RaggedDataset`` override ``with_seqs`` and call
+    ``super()``, so a fixed ``stacklevel`` would land inside ``_impl.py`` and
+    Python's default filter would hide the warning from scripts.
+    """
+    ds = svar1_ds if cls == "RaggedDataset" else svar1_ds.with_len(8)
+    assert type(ds).__name__ == cls
+    opt = gvl.VarWindowOpt(flank_length=2, token_alphabet="ACGT", unknown_token=4)
+    calls = [
+        lambda: ds.with_seqs("variant-windows", opt),
+        # with_settings is not overridden, but pin it too.
+        lambda: ds.with_settings(flank_source="reference"),
+    ]
+    for call in calls:
+        recs = _deprecation_records(call)
+        assert recs, "expected a DeprecationWarning"
+        assert all(r.filename == __file__ for r in recs), [r.filename for r in recs]
