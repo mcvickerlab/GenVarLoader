@@ -76,6 +76,11 @@ def build_dataset(work: Path, n_regions: int) -> gvl.Dataset:
 
 
 def to_cuda(x):
+    """Move a CPU batch to the GPU; S1 numpy haplotypes become uint8 cuda tensors."""
+    if isinstance(x, np.ndarray):
+        if x.dtype.kind == "S":
+            x = x.view(np.uint8)
+        return torch.from_numpy(np.ascontiguousarray(x)).to("cuda", non_blocking=True)
     if isinstance(x, torch.Tensor):
         return x.to("cuda", non_blocking=True)
     if isinstance(x, (list, tuple)):
@@ -90,7 +95,11 @@ def run_epoch(dl, n_batches: int, cpu: bool) -> float:
     t0 = time.perf_counter()
     last = None
     for b in itertools.islice(dl, n_batches):
-        last = to_cuda(b) if cpu else b
+        if cpu:
+            last = to_cuda(b)
+            assert isinstance(last, torch.Tensor) and last.is_cuda, type(last)
+        else:
+            last = b
     torch.cuda.synchronize()
     dt = time.perf_counter() - t0
     del last
@@ -106,6 +115,8 @@ def _bytes(x) -> np.ndarray:
 def check_parity(ds, B: int) -> None:
     cpu_b = next(iter(ds.to_dataloader(batch_size=B, num_workers=0)))
     gpu_b = next(iter(ds.to_dataloader(batch_size=B, num_workers=0, device="cuda")))
+    dev = to_cuda(cpu_b)
+    assert isinstance(dev, torch.Tensor) and dev.is_cuda, type(dev)
     assert np.array_equal(_bytes(cpu_b), _bytes(gpu_b)), "GPU haplotypes differ"
 
 

@@ -7,7 +7,7 @@
   "logical_cpus": 128,
   "physical_cpus": 64,
   "ram_gib": 1006.4,
-  "cpu_hz_advertised": "3.7372 GHz",
+  "cpu_hz_advertised": "3.7296 GHz",
   "cpu_count_cpuinfo": 128,
   "cpu_simd": [
     "avx",
@@ -34,5 +34,5 @@
     "py-cpuinfo": "9.0.0"
   },
   "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-  "cuda_visible_devices": "4"
+  "cuda_visible_devices": "3"
 }

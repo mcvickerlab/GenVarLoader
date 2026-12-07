@@ -38,6 +38,7 @@ from .._flat import _Flat
 from .._ragged import RaggedAnnotatedHaps
 from .._threads import should_parallelize
 from .._utils import lengths_to_offsets
+from .._gpu._hap_exec import SEG_ALT
 from .._gpu._hap_payload import HapPayload
 from ..genvarloader import (
     Svar3Store,
@@ -782,7 +783,7 @@ def _concat_plans(plans: list[dict[str, NDArray]]) -> dict[str, NDArray]:
         alt_base = np.cumsum([0] + [len(p["alt_pool"]) for p in plans[:-1]])
         n_segs = [len(p["seg_out"]) for p in plans]
         base = np.repeat(np.asarray(alt_base, np.int64), n_segs)
-        out["seg_src"] = out["seg_src"] + np.where(out["seg_kind"] == 1, base, 0)
+        out["seg_src"] = out["seg_src"] + np.where(out["seg_kind"] == SEG_ALT, base, 0)
     counts = (
         np.concatenate([np.diff(p["row_seg_offsets"]) for p in plans])
         if plans

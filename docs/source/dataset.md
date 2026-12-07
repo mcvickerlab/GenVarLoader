@@ -257,7 +257,7 @@ Haplotypes from an SVAR3 (`.svar3`) dataset can be assembled on a GPU too. The C
 
 Device results are `DeviceHaps`. `data` is a uint8 torch tensor holding the haplotype bytes. `shape` is the outer shape the CPU output would have, e.g. `(batch, ploidy)`, or `(ploidy,)` for one cell. Ragged output is a flat `data` plus int64 `offsets`, one entry per sequence in row-major order over `shape` (per transcript when spliced). Fixed and `"variable"` lengths give `data` of shape `(*shape, L)` and `offsets=None`; `"variable"` pads with `N` on the right, as the CPU path does.
 
-The GPU path helps most with large batches of long windows. At 524,288 bp fixed-length windows (Borzoi scale), end-to-end DataLoader throughput against the CPU path plus `.to("cuda")` was 1.1x at 2 cells per batch, 1.6-1.9x at 8, and 2.3-2.5x at 16 (4 or 8 workers). That is short of the 3x design target, and gains shrink as workers are added to the CPU path. Compare your own batch size against the CPU path; see `experiments/bench_gpu_haplotypes/README.md`.
+The GPU path helps most with large batches of long windows. At 524,288 bp fixed-length windows (Borzoi scale), end-to-end DataLoader throughput against the CPU path plus an unpinned `.to("cuda")` of each batch was about 1.1x at 2 cells per batch, 2.2x at 8 and 2.5x at 16, each against the best of 4 or 8 CPU workers (up to 3x against a slower CPU worker count). That is short of the 3x design target. Compare your own batch size against the CPU path; see `experiments/bench_gpu_haplotypes/README.md`.
 
 ### Indexing on a device
 
