@@ -115,10 +115,10 @@ def _build_producer_schema(ds: "Dataset") -> dict:
         # Key Config A vs Config B on the actual output kind
         # (``ds.sequence_type``), not on ``seqs.window_opt`` truthiness:
         # ``Haps.window_opt`` is never cleared when the builder chain
-        # switches away from ``with_seqs("variant-windows", ...)`` (see
+        # switches away from ``with_seqs(VarWindowOpt(...))`` (see
         # ``_impl.py``'s ``with_seqs``), so a chain like
-        # ``.with_seqs("variant-windows", opt).with_seqs("variants")
-        # .with_settings(flank_length=...)`` leaves a *stale* non-None
+        # ``.with_seqs(opt).with_seqs(VariantsOpt(flank_length=...))``
+        # leaves a *stale* non-None
         # ``window_opt`` sitting alongside an *active* flank config.
         # Branching on truthiness would silently take the Config-A branch
         # and drop the real flank settings from the schema.
@@ -132,7 +132,11 @@ def _build_producer_schema(ds: "Dataset") -> dict:
                 "alt": window_opt.alt,
                 "flank_source": window_opt.flank_source,
             }
-        elif getattr(seqs, "flank_length", None) and seqs.token_lut is not None:
+        elif (
+            ds.sequence_type == "variants"
+            and getattr(seqs, "flank_length", None)
+            and seqs.token_lut is not None
+        ):
             # Plain-variants ride-along flank tokens (Config B). ``Haps``
             # stores the normalized ``token_alphabet`` alongside the derived
             # LUT (see ``_haps.py``), so read it directly instead of

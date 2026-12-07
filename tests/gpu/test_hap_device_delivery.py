@@ -244,11 +244,10 @@ def test_hap_opt_errors(written, stores, src, device, tmp_path):
         with pytest.raises(ValueError, match="SVAR3"):
             _open(p1, ref).with_seqs(opt)
     ds = _open(p3, ref)
-    # Haplotype and flank-token device builds are exclusive, in either order.
-    with pytest.raises(ValueError, match="flank"):
-        ds.with_seqs(gvl.HapOpt(device=device)).with_settings(flank_device=device)
-    with pytest.raises(ValueError, match="flank"):
-        ds.with_settings(flank_build="deferred").with_seqs(gvl.HapOpt(deferred=True))
+    # with_settings no longer carries device/deferred flank-token builds.
+    for kw in ("flank_build", "flank_device"):
+        with pytest.raises(TypeError):
+            ds.with_settings(**{kw: device})
     # Any other output kind resets the haplotype build to the CPU default.
     plain = ds.with_seqs(gvl.HapOpt(deferred=True)).with_seqs("haplotypes")
     assert not isinstance(plain[0, 0], gvl.HapPayload)

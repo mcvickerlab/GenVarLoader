@@ -121,22 +121,16 @@ Yes. By default the ride-along `FlatVariants.flank_tokens` and the `ref_window`/
 
 ```python
 # ride-along flank tokens on flat "variants" output
-fv = (
-    ds.with_seqs("variants")
-    .with_output_format("flat")
-    .with_settings(
-        flank_length=128,
-        token_alphabet=b"ACGT",
-        unknown_token=4,
-        flank_source="haplotype",
-    )[0, 0]
+fopt = gvl.VariantsOpt(
+    flank_length=128, token_alphabet=b"ACGT", unknown_token=4, flank_source="haplotype"
 )
+fv = ds.with_output_format("flat").with_seqs(fopt)[0, 0]
 
 # variant windows
 opt = gvl.VarWindowOpt(
     flank_length=128, token_alphabet=b"ACGT", unknown_token=4, flank_source="haplotype"
 )
-win = ds.with_output_format("flat").with_seqs("variant-windows", opt)[0, 0]
+win = ds.with_output_format("flat").with_seqs(opt)[0, 0]
 ```
 
 With haplotype flanks, `alt_window` is exactly the haplotype around the variant (`flank5 . ALT . flank3`), and `ref_window` is the same haplotype context with only the focal variant reverted to REF. Flanks follow gvl's haplotype reconstruction: variants are applied left to right, and a variant that overlaps an earlier applied one is not on the haplotype. Such a variant's flanks are the haplotype around its reference position.
@@ -198,9 +192,9 @@ These methods modify the type of output returned by a `gvl.Dataset`. In order to
 
 ## Why does `device=` raise a `RuntimeError` inside a DataLoader worker?
 
-Setting `VarWindowOpt(device=...)`, `with_settings(flank_device=...)` or `with_seqs(gvl.HapOpt(device=...))` makes `ds[...]` build tokens (or SVAR3 haplotypes) on the GPU. Indexing from inside a `torch.utils.data.DataLoader` worker would initialize CUDA in a forked or spawned worker process, which is unsafe, so gvl raises `RuntimeError` there. Keep the workers on the CPU and move only the final step to the GPU, in one of two ways:
+Setting `VarWindowOpt(device=...)`, `VariantsOpt(device=...)` or `gvl.HapOpt(device=...)` (all passed to `with_seqs`) makes `ds[...]` build tokens (or SVAR3 haplotypes) on the GPU. Indexing from inside a `torch.utils.data.DataLoader` worker would initialize CUDA in a forked or spawned worker process, which is unsafe, so gvl raises `RuntimeError` there. Keep the workers on the CPU and move only the final step to the GPU, in one of two ways:
 
 - `ds.to_dataloader(device="cuda:0")` (or set the device on the options and call `to_dataloader()`): workers build CPU `WindowPayload` / `HapPayload` objects and the main-process iterator builds the device tensors.
-- Set `build="deferred"` (or `flank_build="deferred"` / `gvl.HapOpt(deferred=True)`), iterate your own `DataLoader` over the payloads, and call `payload.to_device(gpu_ref)` in the main process.
+- Set `deferred=True` on the option (`VarWindowOpt`, `VariantsOpt` or `gvl.HapOpt`), iterate your own `DataLoader` over the payloads, and call `payload.to_device(gpu_ref)` in the main process.
 
 See the "GPU variant windows" and "GPU haplotypes" sections of `dataset.md`.

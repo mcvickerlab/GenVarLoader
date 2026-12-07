@@ -86,6 +86,9 @@ Utilities for upgrading on-disk datasets written by older GVL versions.
 .. autoclass:: HapOpt
     :members:
 
+.. autoclass:: VariantsOpt
+    :members:
+
 .. autoclass:: RaggedDataset
     :exclude-members: __new__, __init__
 

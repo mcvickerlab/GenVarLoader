@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -72,3 +74,157 @@ def test_hapopt_device_on_svar1_raises(svar1_ds):
 def test_with_settings_rejects_gpu_kwargs(svar1_ds, kw):
     with pytest.raises(TypeError):
         svar1_ds.with_settings(**{kw: None})
+
+
+# --- VariantsOpt / VarWindowOpt -----------------------------------------------
+
+
+def _assert_flat_equal(a, b):
+    """Every field of two flat variants outputs (incl. ``flank_tokens``) is byte-identical."""
+    assert type(a) is type(b)
+    assert list(a.fields) == list(b.fields)
+    for k in a.fields:
+        fa, fb = a.fields[k], b.fields[k]
+        assert type(fa) is type(fb), k
+        assert fa.shape == fb.shape, k
+        for attr in ("data", "byte_data", "offsets", "seq_offsets", "var_offsets"):
+            if hasattr(fa, attr):
+                va, vb = np.asarray(getattr(fa, attr)), np.asarray(getattr(fb, attr))
+                assert va.dtype == vb.dtype, (k, attr)
+                assert va.tobytes() == vb.tobytes(), (k, attr)
+    assert (a.flank_tokens is None) == (b.flank_tokens is None)
+    if a.flank_tokens is not None:
+        ta, tb = a.flank_tokens, b.flank_tokens
+        assert ta.shape == tb.shape
+        assert ta.data.dtype == tb.data.dtype
+        assert np.asarray(ta.data).tobytes() == np.asarray(tb.data).tobytes()
+        assert np.asarray(ta.offsets).tobytes() == np.asarray(tb.offsets).tobytes()
+
+
+def test_variantsopt_equals_deprecated_settings(svar1_ds):
+    new = svar1_ds.with_seqs(
+        gvl.VariantsOpt(flank_length=4, token_alphabet="ACGT", unknown_token=4)
+    )
+    with pytest.warns(DeprecationWarning):
+        old = svar1_ds.with_seqs("variants").with_settings(
+            flank_length=4, token_alphabet="ACGT", unknown_token=4
+        )
+    a = new.with_output_format("flat")[:2, :2]
+    b = old.with_output_format("flat")[:2, :2]
+    assert a.flank_tokens is not None
+    _assert_flat_equal(a, b)
+
+
+def test_variantsopt_sets_variants_kind(svar1_ds):
+    ds = svar1_ds.with_seqs("reference").with_seqs(
+        gvl.VariantsOpt(flank_length=4, token_alphabet="ACGT", unknown_token=4)
+    )
+    assert ds.sequence_type == "variants"
+
+
+def test_variantsopt_invalid_combos():
+    with pytest.raises(ValueError, match="deferred"):
+        gvl.VariantsOpt(
+            flank_length=2,
+            token_alphabet="ACGT",
+            unknown_token=4,
+            device="cpu",
+            deferred=True,
+        )
+    with pytest.raises(ValueError, match="haplotype"):
+        gvl.VariantsOpt(
+            flank_length=2,
+            token_alphabet="ACGT",
+            unknown_token=4,
+            flank_source="haplotype",
+            deferred=True,
+        )
+    with pytest.raises(ValueError, match="flank_source"):
+        gvl.VariantsOpt(
+            flank_length=2,
+            token_alphabet="ACGT",
+            unknown_token=4,
+            flank_source="nope",  # type: ignore[arg-type]
+        )
+
+
+def test_variantsopt_normalizes_alphabet():
+    import seqpro as sp
+
+    opt = gvl.VariantsOpt(flank_length=2, token_alphabet=sp.DNA, unknown_token=4)
+    assert opt.token_alphabet == b"ACGT"
+
+
+def test_varwindowopt_deferred_device_invalid():
+    with pytest.raises(ValueError):
+        gvl.VarWindowOpt(
+            flank_length=2,
+            token_alphabet="ACGT",
+            unknown_token=4,
+            device="cpu",
+            deferred=True,
+        )
+    with pytest.raises(ValueError):
+        gvl.VarWindowOpt(
+            flank_length=2,
+            token_alphabet="ACGT",
+            unknown_token=4,
+            flank_source="haplotype",
+            deferred=True,
+        )
+
+
+def test_varwindowopt_has_no_build():
+    with pytest.raises(TypeError):
+        gvl.VarWindowOpt(
+            flank_length=2,
+            token_alphabet="ACGT",
+            unknown_token=4,
+            build="deferred",  # type: ignore[call-arg]
+        )
+
+
+def test_with_seqs_window_opt_positional_deprecated(svar1_ds):
+    with pytest.warns(DeprecationWarning):
+        svar1_ds.with_seqs(
+            "variant-windows",
+            gvl.VarWindowOpt(flank_length=2, token_alphabet="ACGT", unknown_token=4),
+        )
+
+
+def test_with_seqs_window_opt_direct(svar1_ds):
+    opt = gvl.VarWindowOpt(flank_length=2, token_alphabet="ACGT", unknown_token=4)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        ds = svar1_ds.with_seqs(opt)
+    assert ds.sequence_type == "variant-windows"
+
+
+def test_with_seqs_resets_flank_device_build(svar1_ds):
+    from genvarloader._gpu._payload import WindowPayload
+
+    opt = gvl.VariantsOpt(
+        flank_length=4, token_alphabet="ACGT", unknown_token=4, deferred=True
+    )
+    ds = svar1_ds.with_seqs(opt).with_output_format("flat")
+    assert isinstance(ds[0, 0], WindowPayload)
+    # Any with_seqs call other than a VariantsOpt drops the deferred build.
+    assert not isinstance(ds.with_seqs("variants")[0, 0], WindowPayload)
+
+
+@pytest.mark.parametrize("kw", ["flank_build", "flank_device"])
+def test_with_settings_rejects_flank_build_kwargs(svar1_ds, kw):
+    with pytest.raises(TypeError):
+        svar1_ds.with_settings(**{kw: None})
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"flank_length": 4, "token_alphabet": "ACGT", "unknown_token": 4},
+        {"flank_source": "reference"},
+    ],
+)
+def test_with_settings_flank_kwargs_deprecated(svar1_ds, kw):
+    with pytest.warns(DeprecationWarning, match="VariantsOpt"):
+        svar1_ds.with_seqs("variants").with_settings(**kw)

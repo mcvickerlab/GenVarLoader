@@ -17,7 +17,7 @@ from ._dataset._flat_variants import _FlatAlleles as FlatAlleles
 from ._dataset._flat_variants import _FlatVariants as FlatVariants
 from ._dataset._flat_variants import _FlatVariantWindows as FlatVariantWindows
 from ._dataset._impl import ArrayDataset, Dataset, RaggedDataset
-from ._dataset._options import HapOpt
+from ._dataset._options import HapOpt, VariantsOpt
 from ._dataset._insertion_fill import (
     Constant,
     FlankSample,
@@ -102,6 +102,7 @@ __all__ = [
     "SitesSchema",
     "Table",
     "VarWindowOpt",
+    "VariantsOpt",
     "WindowPayload",
     "build_haplotypes",
     "build_windows",

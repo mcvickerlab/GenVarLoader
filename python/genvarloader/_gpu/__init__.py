@@ -36,8 +36,8 @@ def build_windows(
 
     Args:
         payload: A :class:`WindowPayload` from ``ds[...]`` with
-            ``VarWindowOpt(build="deferred")`` or
-            ``with_settings(flank_build="deferred")``.
+            ``VarWindowOpt(deferred=True)`` or
+            ``VariantsOpt(deferred=True)``.
         gpu_ref: The packed reference genome the dataset was opened with, e.g.
             ``GpuReference.from_reference(ds.reference, "cuda")``.
 

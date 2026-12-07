@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -35,7 +36,7 @@ from ._reconstruct import (
     _build_reconstructor,
 )
 from ._flat_variants import VarWindowOpt
-from ._options import HapOpt
+from ._options import HapOpt, VariantsOpt
 from ._reference import Reference
 from ._splice import SpliceMap
 
@@ -88,16 +89,6 @@ def _backend_name(seqs: object) -> str:
     if isinstance(seqs, Haps):
         return "SVAR1 (.svar) genotypes"
     return "no genotypes"
-
-
-def _check_hap_flank_exclusive(seqs: object) -> None:
-    """Reject a deferred/device haplotype build together with a deferred/device flank-token build."""
-    if isinstance(seqs, Haps) and seqs.hap_deferred and seqs.flank_deferred:
-        raise ValueError(
-            "A deferred/device haplotype build (HapOpt(deferred=True / device=...))"
-            " cannot be combined with a deferred/device flank-token build"
-            " (with_settings(flank_build=... / flank_device=...)); set only one."
-        )
 
 
 @dataclass(slots=True, frozen=True)
@@ -274,8 +265,6 @@ class Dataset:
         token_alphabet: "str | bytes | sp.NucleotideAlphabet | None" = None,
         unknown_token: int | None = None,
         flank_source: Literal["reference", "haplotype"] | None = None,
-        flank_build: Literal["eager", "deferred"] | None = None,
-        flank_device: str | None = None,
         dummy_variant: "DummyVariant | Literal[False] | None" = None,
         unphased_union: bool | None = None,
         realign_tracks: bool | None = None,
@@ -302,30 +291,15 @@ class Dataset:
                 If a dictionary, the keys will be used as the transcript ID and the values should be the row number for each exon, in order.
                 If False, splicing will be disabled.
             var_filter: Whether to filter variants. If set to :code:`"exonic"`, only exonic variants will be applied.
-            flank_length: Number of reference-sequence bases to fetch as flanks around each variant. Stored on
-                the :class:`Haps` reconstructor for use by the flat-window output mode.
-            token_alphabet: Characters that define the token alphabet (e.g. ``b"ACGT"``, ``"ACGT"``, or
-                ``seqpro.alphabets.DNA``). Accepts a :class:`str`, :class:`bytes`, or
-                :class:`seqpro.NucleotideAlphabet` and is normalized to ``bytes``; position ``i``
-                in the alphabet maps to integer token ``i``. Must be supplied together with *unknown_token*.
-            unknown_token: Integer token to assign to any byte not present in *token_alphabet*. Must be supplied
-                together with *token_alphabet*.
-            flank_source: Where the ride-along ``flank_tokens`` bases come from. ``"reference"`` (default)
-                uses the reference genome. ``"haplotype"`` uses the individual's haplotype: the other ALT
-                calls in the same ``(region, sample, ploid)`` row are applied, so ``flank5 . ALT . flank3``
-                is exactly the haplotype around the variant. Only variants within the queried region are
-                applied (flank bases past the region edge stay reference). Incompatible with
-                ``unphased_union``. For ``"variant-windows"`` set
-                :class:`VarWindowOpt(flank_source=...) <genvarloader.VarWindowOpt>` instead.
-            flank_build: Where ride-along ``flank_tokens`` are built. ``"eager"`` (default) builds them on
-                the CPU. ``"deferred"`` makes ``ds[...]`` return a picklable, CPU-only ``WindowPayload``
-                (in place of the flat variants output) whenever flank tokens are requested, to be finished
-                on a device later. Requires ``output_format="flat"``; not supported with
-                ``flank_source="haplotype"``, tracks, or ``.svar2`` datasets. For ``"variant-windows"`` set
-                :class:`VarWindowOpt(build=...) <genvarloader.VarWindowOpt>` instead.
-            flank_device: Device (e.g. ``"cuda:0"``; a ``torch.device`` is stored as its ``str``) to build
-                ride-along ``flank_tokens`` on. Same restrictions as ``flank_build="deferred"``. Raises
-                ``ImportError`` if the ``gpu`` extra (torch and triton) is not installed.
+            flank_length: Deprecated: use ``with_seqs(VariantsOpt(flank_length=...))``
+                (:class:`VariantsOpt <genvarloader.VariantsOpt>`). Number of flank bases around each
+                variant for the ride-along ``flank_tokens`` of the flat variants output.
+            token_alphabet: Deprecated: use :class:`VariantsOpt <genvarloader.VariantsOpt>`. Characters
+                that define the token alphabet; must be supplied together with *unknown_token*.
+            unknown_token: Deprecated: use :class:`VariantsOpt <genvarloader.VariantsOpt>`. Token for any
+                byte not in *token_alphabet*; must be supplied together with *token_alphabet*.
+            flank_source: Deprecated: use :class:`VariantsOpt(flank_source=...) <genvarloader.VariantsOpt>`.
+                Where the ride-along ``flank_tokens`` bases come from (``"reference"`` or ``"haplotype"``).
             dummy_variant: A :class:`DummyVariant` to insert into empty (region, sample, ploid) variant
                 groups so every group has at least one variant. Valid for the ``"variants"``
                 and ``"variant-windows"`` outputs (see
@@ -362,11 +336,34 @@ class Dataset:
 
         Raises:
             ValueError: If ``parallel`` is not :code:`True`, :code:`False`, or :code:`"auto"`;
-                a deferred/device flank-token build is combined with a deferred/device
-                haplotype build (:class:`HapOpt <genvarloader.HapOpt>`); or a translating
+                ``flank_source="haplotype"`` is set while a deferred/device
+                :class:`VariantsOpt <genvarloader.VariantsOpt>` is active; or a translating
                 :class:`HapOpt <genvarloader.HapOpt>` is active and the new settings drop the
                 splice map.
+
+        Warns:
+            DeprecationWarning: If ``flank_length``, ``token_alphabet``, ``unknown_token`` or
+                ``flank_source`` is given; pass a :class:`VariantsOpt <genvarloader.VariantsOpt>`
+                to :meth:`with_seqs` instead.
         """
+        deprecated = [
+            name
+            for name, val in (
+                ("flank_length", flank_length),
+                ("token_alphabet", token_alphabet),
+                ("unknown_token", unknown_token),
+                ("flank_source", flank_source),
+            )
+            if val is not None
+        ]
+        if deprecated:
+            warnings.warn(
+                f"with_settings({', '.join(deprecated)}=...) is deprecated; use"
+                " with_seqs(gvl.VariantsOpt(flank_length=..., token_alphabet=...,"
+                " unknown_token=..., flank_source=...)) instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         to_evolve = {}
 
         if parallel is not None:
@@ -521,29 +518,13 @@ class Dataset:
                     f"flank_source must be 'reference' or 'haplotype', got {flank_source!r}"
                 )
             haps = to_evolve.get("_seqs", self._seqs)
-            to_evolve["_seqs"] = replace(haps, flank_source=flank_source)
-
-        if flank_build is not None or flank_device is not None:
-            if not isinstance(self._seqs, Haps):
+            if flank_source == "haplotype" and haps.flank_on_device:
                 raise ValueError(
-                    "flank_build/flank_device require a dataset with genotypes (variants)."
+                    "flank_source='haplotype' is not supported with a deferred/device"
+                    " flank-token build (VariantsOpt(deferred=True / device=...)); pass"
+                    " with_seqs(VariantsOpt(..., flank_source='haplotype')) instead."
                 )
-            haps = to_evolve.get("_seqs", self._seqs)
-            build_kw: dict[str, Any] = {}
-            if flank_build is not None:
-                if flank_build not in ("eager", "deferred"):
-                    raise ValueError(
-                        f"flank_build must be 'eager' or 'deferred', got {flank_build!r}"
-                    )
-                build_kw["flank_build"] = flank_build
-            if flank_device is not None:
-                from .._gpu._deps import _require_gpu_extra
-
-                _require_gpu_extra()
-                build_kw["flank_device"] = str(flank_device)
-            to_evolve["_seqs"] = replace(haps, **build_kw)
-
-        _check_hap_flank_exclusive(to_evolve.get("_seqs", self._seqs))
+            to_evolve["_seqs"] = replace(haps, flank_source=flank_source)
 
         if unphased_union is not None:
             if not isinstance(self._seqs, Haps):
@@ -756,6 +737,8 @@ class Dataset:
             "reference", "haplotypes", "annotated", "variants", "variant-windows"
         ]
         | HapOpt
+        | VariantsOpt
+        | VarWindowOpt
         | None,
         window_opt: "VarWindowOpt | None" = None,
     ):
@@ -771,6 +754,11 @@ class Dataset:
           :code:`HapOpt()`.
         - :code:`"annotated"`: annotated haplotype sequences, which includes personalized haplotypes along with annotations.
         - :code:`"variants"`: no sequences, just variants as :class:`RaggedVariants`
+        - a :class:`VariantsOpt <genvarloader.VariantsOpt>`: variants plus ride-along, tokenized
+          ``flank_tokens`` around each variant (flat output), built on the CPU, deferred to a
+          ``WindowPayload``, or built on a device.
+        - a :class:`VarWindowOpt <genvarloader.VarWindowOpt>`: :code:`"variant-windows"`, fixed-length
+          tokenized windows around each variant (flat output).
 
         Annotated haplotypes are returned as the :class:`~genvarloader._types.AnnotatedHaps` class which is roughly:
 
@@ -811,24 +799,47 @@ class Dataset:
 
         Args:
             kind: The type of sequences to return. Can be one of :code:`"reference"`, :code:`"haplotypes"`, :code:`"annotated"`, :code:`"variants"`,
-                :code:`"variant-windows"`, a :class:`HapOpt <genvarloader.HapOpt>` (haplotypes), or :code:`None` to return no sequences.
-                Any kind other than a :class:`HapOpt <genvarloader.HapOpt>` resets the haplotype build to :code:`HapOpt()`.
-            window_opt: Required when :code:`kind="variant-windows"`. A :class:`VarWindowOpt`
-                configuring the flank length, token alphabet, and unknown token used to
-                extract fixed-length windows around each variant.
+                a :class:`HapOpt <genvarloader.HapOpt>` (haplotypes), a :class:`VariantsOpt <genvarloader.VariantsOpt>`
+                (variants with flank tokens), a :class:`VarWindowOpt <genvarloader.VarWindowOpt>` (variant windows),
+                or :code:`None` to return no sequences.
+                Any kind other than a :class:`HapOpt <genvarloader.HapOpt>` resets the haplotype build to :code:`HapOpt()`,
+                and any kind other than a :class:`VariantsOpt <genvarloader.VariantsOpt>` resets the flank-token build to
+                the CPU (the flank settings themselves are kept).
+            window_opt: Deprecated: pass the :class:`VarWindowOpt <genvarloader.VarWindowOpt>` as ``kind``.
+                ``with_seqs("variant-windows", window_opt)`` still works with a ``DeprecationWarning``.
 
         Raises:
             ValueError: If the dataset cannot produce the requested kind, or a
                 :class:`HapOpt <genvarloader.HapOpt>` with ``device``, ``deferred`` or
-                ``translate`` is given for a dataset that is not SVAR3-backed, combined with a
-                deferred/device flank-token build, or ``translate=True`` without a splice map or
-                ragged output length.
-                Also if a deferred/device :class:`HapOpt <genvarloader.HapOpt>` is combined with
-                active tracks.
+                ``translate`` is given for a dataset that is not SVAR3-backed, or
+                ``translate=True`` without a splice map or ragged output length.
+                Also if a deferred/device :class:`HapOpt <genvarloader.HapOpt>`,
+                :class:`VariantsOpt <genvarloader.VariantsOpt>` or
+                :class:`VarWindowOpt <genvarloader.VarWindowOpt>` is combined with active tracks.
+
+        Warns:
+            DeprecationWarning: If :code:`"variant-windows"` is passed with ``window_opt``;
+                pass ``with_seqs(VarWindowOpt(...))`` instead.
         """
         from ._svar3_haps import Svar3Haps
 
         hap_opt = HapOpt()
+        variants_opt: VariantsOpt | None = None
+        if isinstance(kind, VarWindowOpt):
+            if window_opt is not None:
+                raise ValueError(
+                    "Pass the VarWindowOpt once: with_seqs(VarWindowOpt(...))."
+                )
+            window_opt, kind = kind, "variant-windows"
+        elif kind == "variant-windows" and window_opt is not None:
+            warnings.warn(
+                "with_seqs('variant-windows', window_opt) is deprecated; use"
+                " with_seqs(window_opt) with the VarWindowOpt as the only argument.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        elif isinstance(kind, VariantsOpt):
+            variants_opt, kind = kind, "variants"
         if isinstance(kind, HapOpt):
             hap_opt, kind = kind, "haplotypes"
             if hap_opt != HapOpt() and not isinstance(self._seqs, Svar3Haps):
@@ -868,8 +879,8 @@ class Dataset:
                 )
             if window_opt is None:
                 raise ValueError(
-                    "with_seqs('variant-windows') requires a VarWindowOpt, e.g."
-                    " with_seqs('variant-windows', VarWindowOpt(flank_length=...,"
+                    "Variant windows need a VarWindowOpt: pass it in place of the"
+                    " string, e.g. with_seqs(VarWindowOpt(flank_length=...,"
                     " token_alphabet=..., unknown_token=...))."
                 )
             if window_opt.ref == "allele" and not self._seqs.has_ref_alleles:
@@ -883,6 +894,27 @@ class Dataset:
         new_seqs = self._seqs
         if isinstance(new_seqs, Svar3Haps) and new_seqs.hap_opt != hap_opt:
             new_seqs = replace(new_seqs, hap_opt=hap_opt)
+        if variants_opt is not None:
+            from ._flat_flanks import build_token_lut
+
+            assert isinstance(new_seqs, Haps)
+            lut, lut_dtype = build_token_lut(
+                variants_opt.token_alphabet, variants_opt.unknown_token
+            )
+            new_seqs = replace(
+                new_seqs,
+                flank_length=variants_opt.flank_length,
+                token_lut=lut,
+                token_dtype=lut_dtype,
+                unknown_token=variants_opt.unknown_token,
+                token_alphabet=variants_opt.token_alphabet,
+                flank_source=variants_opt.flank_source,
+                flank_device=variants_opt.device,
+                flank_deferred=variants_opt.deferred,
+            )
+        elif isinstance(new_seqs, Haps) and new_seqs.flank_on_device:
+            # Only a VariantsOpt carries a deferred/device flank-token build.
+            new_seqs = replace(new_seqs, flank_device=None, flank_deferred=False)
         if kind == "variant-windows":
             from ._flat_flanks import build_token_lut
 
@@ -912,7 +944,6 @@ class Dataset:
                 " with_settings(unphased_union=False)."
             )
         _check_hap_flanks(new_seqs, kind)
-        _check_hap_flank_exclusive(new_seqs)
         new_recon = _build_reconstructor(
             new_seqs, self._tracks, kind, self.realign_tracks
         )
@@ -1993,7 +2024,7 @@ class Dataset:
         return None
 
     def _window_device(self) -> str | None:
-        """Device set on the active deferred build (``VarWindowOpt.device``, ``flank_device`` or ``HapOpt.device``)."""
+        """Device set on the active deferred build (``VarWindowOpt.device``, ``VariantsOpt.device`` or ``HapOpt.device``)."""
         haps = self._deferred_haps()
         if haps is None:
             return None
@@ -2005,7 +2036,7 @@ class Dataset:
         return haps.flank_device
 
     def _as_deferred(self) -> Self:
-        """Copy with the active device build set to ``"deferred"`` and the device cleared.
+        """Copy with the active device build set to ``deferred=True`` and the device cleared.
 
         Picks ``HapOpt(deferred=True)`` for SVAR3 haplotype output, else the window /
         flank-token build.
@@ -2045,7 +2076,7 @@ class Dataset:
             assert seqs.window_opt is not None
             new_seqs = replace(
                 seqs,
-                window_opt=replace(seqs.window_opt, build="deferred", device=None),
+                window_opt=replace(seqs.window_opt, deferred=True, device=None),
             )
         elif (
             isinstance(recon, Haps)
@@ -2054,14 +2085,13 @@ class Dataset:
             and bool(recon.flank_length)
             and recon.token_lut is not None
         ):
-            new_seqs = replace(seqs, flank_build="deferred", flank_device=None)
+            new_seqs = replace(seqs, flank_deferred=True, flank_device=None)
         else:
             raise ValueError(
-                "device= requires variant-window output (with_seqs('variant-windows',"
-                " ...)), variants with flank tokens (with_seqs('variants') and"
-                " with_settings(flank_length=..., token_alphabet=...,"
-                " unknown_token=...)), or haplotypes from an SVAR3 (.svar3) dataset"
-                " (with_seqs('haplotypes'))."
+                "device= requires variant-window output (with_seqs(VarWindowOpt(...))),"
+                " variants with flank tokens (with_seqs(VariantsOpt(flank_length=...,"
+                " token_alphabet=..., unknown_token=...))), or haplotypes from an SVAR3"
+                " (.svar3) dataset (with_seqs('haplotypes'))."
             )
         new_recon = _build_reconstructor(
             new_seqs, self._tracks, self._seqs_kind, self.realign_tracks
@@ -2167,10 +2197,10 @@ class Dataset:
             heartbeat_seconds: Only used when :code:`mode="double_buffered"`. Seconds to wait per slot before checking that the producer is still alive.
             device: Device (e.g. :code:`"cuda"` or :code:`"cuda:0"`) to build variant-window tokens, flank tokens or
                 SVAR3 haplotypes on. Defaults to the device set with :code:`VarWindowOpt(device=...)` (variant-windows
-                output), :code:`with_settings(flank_device=...)` (variants output) or
+                output), :code:`VariantsOpt(device=...)` (variants output) or
                 :code:`with_seqs(HapOpt(device=...))` (haplotypes output of an SVAR3 dataset), if any. With a device, the
                 workers (or the main process when :code:`num_workers=0`) only build CPU :class:`WindowPayload` /
-                :class:`HapPayload` objects, exactly as with :code:`build="deferred"` (so a :code:`transform` receives
+                :class:`HapPayload` objects, exactly as with :code:`deferred=True` (so a :code:`transform` receives
                 payloads), and each batch's payloads are built on the device in the main process, yielding
                 :class:`DeviceHaps` for haplotypes. Needs the :code:`gpu` extra (torch and triton) and :code:`mode=None`;
                 window and flank-token builds also need the flat output format.
@@ -2182,13 +2212,12 @@ class Dataset:
             :code:`len()` and every other attribute are forwarded to the wrapped loader.
 
         Raises:
-            NotImplementedError: If :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"` and a device or a
-                deferred window / flank-token build is set.
             ImportError: If ``device`` is given and the :code:`gpu` extra (torch and triton) is not installed.
             ValueError: If a device is given but the dataset outputs neither variant windows, variants with flank
                 tokens, nor SVAR3 haplotypes; or :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"`
-                on SVAR3 haplotype output with a device or a deferred/device
-                :class:`HapOpt <genvarloader.HapOpt>`; or SVAR3 haplotypes with tracks are built on a device.
+                and a device or a deferred build (:class:`HapOpt <genvarloader.HapOpt>`,
+                :class:`VariantsOpt <genvarloader.VariantsOpt>` or :class:`VarWindowOpt <genvarloader.VarWindowOpt>`)
+                is in effect; or SVAR3 haplotypes with tracks are built on a device.
         """
         if device is not None:
             from .._gpu._deps import _require_gpu_extra
@@ -2208,11 +2237,11 @@ class Dataset:
                         " builds (with_seqs(HapOpt(deferred=True / device=...)) or"
                         " to_dataloader(device=...)). Use mode=None."
                     )
-                raise NotImplementedError(
+                raise ValueError(
                     f"mode={mode!r} does not support deferred or device window /"
-                    " flank-token builds (VarWindowOpt(build='deferred' /"
-                    " device=...), with_settings(flank_build='deferred' /"
-                    " flank_device=...), or to_dataloader(device=...)). Use mode=None."
+                    " flank-token builds (VarWindowOpt(deferred=True / device=...),"
+                    " VariantsOpt(deferred=True / device=...), or"
+                    " to_dataloader(device=...)). Use mode=None."
                 )
             # Buffered modes operate directly on the Dataset, not on a TorchDataset wrapper,
             # because they need access to _output_bytes_per_instance and raw indexing.
@@ -2319,8 +2348,8 @@ class Dataset:
             raise RuntimeError(
                 f"Indexing with a device window build (device={device!r}) is not"
                 " allowed inside a DataLoader worker: workers must not use CUDA."
-                ' Set build="deferred" (VarWindowOpt(build="deferred"),'
-                ' with_settings(flank_build="deferred") or'
+                " Set deferred=True (VarWindowOpt(deferred=True),"
+                " VariantsOpt(deferred=True) or"
                 " with_seqs(HapOpt(deferred=True))) for the worker and build on"
                 " the device in the main process, or use"
                 " Dataset.to_dataloader(device=...), which does this for you."
@@ -2437,14 +2466,22 @@ class ArrayDataset(Dataset, Generic[MaybeSEQ, MaybeTRK]):
     ) -> ArrayDataset[AnnotatedHaps, MaybeTRK]: ...
     @overload
     def with_seqs(
-        self, kind: Literal["variants"]
+        self, kind: Literal["variants"] | VariantsOpt
     ) -> ArrayDataset[RaggedVariants, MaybeTRK]: ...
+    @overload
+    def with_seqs(self, kind: VarWindowOpt) -> ArrayDataset[Any, MaybeTRK]: ...
+    @overload
+    def with_seqs(
+        self, kind: Literal["variant-windows"], window_opt: VarWindowOpt
+    ) -> ArrayDataset[Any, MaybeTRK]: ...
     def with_seqs(
         self,
         kind: Literal[
             "reference", "haplotypes", "annotated", "variants", "variant-windows"
         ]
         | HapOpt
+        | VariantsOpt
+        | VarWindowOpt
         | None,
         window_opt: "VarWindowOpt | None" = None,
     ) -> ArrayDataset:
@@ -2593,14 +2630,22 @@ class RaggedDataset(Dataset, Generic[MaybeRSEQ, MaybeRTRK]):
     ) -> RaggedDataset[RaggedAnnotatedHaps, MaybeRTRK]: ...
     @overload
     def with_seqs(
-        self, kind: Literal["variants"]
+        self, kind: Literal["variants"] | VariantsOpt
     ) -> RaggedDataset[RaggedVariants, MaybeRTRK]: ...
+    @overload
+    def with_seqs(self, kind: VarWindowOpt) -> RaggedDataset[Any, MaybeRTRK]: ...
+    @overload
+    def with_seqs(
+        self, kind: Literal["variant-windows"], window_opt: VarWindowOpt
+    ) -> RaggedDataset[Any, MaybeRTRK]: ...
     def with_seqs(
         self,
         kind: Literal[
             "reference", "haplotypes", "annotated", "variants", "variant-windows"
         ]
         | HapOpt
+        | VariantsOpt
+        | VarWindowOpt
         | None,
         window_opt: "VarWindowOpt | None" = None,
     ) -> RaggedDataset:

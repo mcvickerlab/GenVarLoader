@@ -16,7 +16,18 @@ def _apply_schema(ds, schema: dict):
         if schema.get("window_opt") is not None:
             from ._dataset._flat_variants import VarWindowOpt
 
-            ds = ds.with_seqs(schema["with_seqs"], VarWindowOpt(**schema["window_opt"]))
+            ds = ds.with_seqs(VarWindowOpt(**schema["window_opt"]))
+        elif schema["with_seqs"] == "variants" and schema.get("flank_length"):
+            from ._dataset._options import VariantsOpt
+
+            ds = ds.with_seqs(
+                VariantsOpt(
+                    flank_length=schema["flank_length"],
+                    token_alphabet=schema["token_alphabet"],
+                    unknown_token=schema["unknown_token"],
+                    flank_source=schema.get("flank_source") or "reference",
+                )
+            )
         else:
             ds = ds.with_seqs(schema["with_seqs"])
     if "with_tracks" in schema:
@@ -40,12 +51,6 @@ def _apply_schema(ds, schema: dict):
         settings_kwargs["var_fields"] = schema["var_fields"]
     if schema.get("unphased_union") is not None:
         settings_kwargs["unphased_union"] = schema["unphased_union"]
-    if schema.get("flank_length") is not None:
-        settings_kwargs["flank_length"] = schema["flank_length"]
-        settings_kwargs["token_alphabet"] = schema["token_alphabet"]
-        settings_kwargs["unknown_token"] = schema["unknown_token"]
-        if schema.get("flank_source") is not None:
-            settings_kwargs["flank_source"] = schema["flank_source"]
     if schema.get("dummy_variant") is not None:
         from ._dataset._flat_variants import DummyVariant
 

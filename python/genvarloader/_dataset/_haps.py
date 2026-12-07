@@ -307,10 +307,12 @@ class Haps(Reconstructor[_H], ABC):
     """Number of reference flank bases on each side for flank/window tokenization. ``0``/``None`` disables."""
     flank_source: Literal["reference", "haplotype"] = "reference"
     """Source of ride-along ``flank_tokens`` bases: the reference, or the sample's haplotype (other ALTs in the row applied)."""
-    flank_build: Literal["eager", "deferred"] = "eager"
-    """Where ride-along ``flank_tokens`` are built: ``"eager"`` (CPU) or ``"deferred"`` (``ds[...]`` returns a ``WindowPayload``)."""
+    flank_deferred: bool = False
+    """Ride-along ``flank_tokens`` are deferred: ``ds[...]`` returns a CPU ``WindowPayload``
+    (``VariantsOpt(deferred=True)``). Reset by any ``with_seqs`` call without a ``VariantsOpt``."""
     flank_device: str | None = None
-    """Device to build ride-along ``flank_tokens`` on (implies a deferred CPU payload)."""
+    """Device to build ride-along ``flank_tokens`` on (``VariantsOpt(device=...)``; implies a
+    deferred CPU payload). Reset by any ``with_seqs`` call without a ``VariantsOpt``."""
     token_lut: NDArray | None = None
     """256-entry byte->token lookup table (see ``build_token_lut``). Set together with ``token_dtype``."""
     token_dtype: np.dtype | None = None
@@ -321,10 +323,10 @@ class Haps(Reconstructor[_H], ABC):
     """The normalized alphabet ``token_lut`` was built from (see
     ``_normalize_token_alphabet``). Set together with ``token_lut``/``token_dtype``/
     ``unknown_token`` so the original alphabet survives alongside the derived LUT
-    (needed to serialize a ``with_settings(token_alphabet=...)`` config for
+    (needed to serialize a ``VariantsOpt(token_alphabet=...)`` config for
     ``mode='double_buffered'`` without lossily inverting the LUT)."""
     window_opt: VarWindowOpt | None = None
-    """Options for variant-windows output mode. Set via ``with_seqs('variant-windows', opt)``."""
+    """Options for variant-windows output mode. Set via ``with_seqs(VarWindowOpt(...))``."""
     unphased_union: bool = False
     """When True, fold the stored ``ploidy`` haplotypes onto a single haploid sequence
     (union of called ALTs per region/sample) for variant/variant-windows output. Phase is
@@ -332,9 +334,9 @@ class Haps(Reconstructor[_H], ABC):
     See issue #222."""
 
     @property
-    def flank_deferred(self) -> bool:
-        """Whether ride-along ``flank_tokens`` are deferred (``flank_build="deferred"`` or a ``flank_device``)."""
-        return self.flank_build == "deferred" or self.flank_device is not None
+    def flank_on_device(self) -> bool:
+        """Whether ride-along ``flank_tokens`` are built off the CPU eager path (``flank_deferred`` or a ``flank_device``)."""
+        return self.flank_deferred or self.flank_device is not None
 
     @property
     def hap_deferred(self) -> bool:
@@ -355,11 +357,11 @@ class Haps(Reconstructor[_H], ABC):
         if self.kind is RaggedSeqs:
             return self.hap_deferred
         if issubclass(self.kind, _FlatVariantWindows):
-            return self.window_opt is not None and self.window_opt.deferred
+            return self.window_opt is not None and self.window_opt.on_device
         if issubclass(self.kind, RaggedVariants):
             # Flank tokens are only built when a flank length and LUT are set.
             return (
-                self.flank_deferred
+                self.flank_on_device
                 and bool(self.flank_length)
                 and self.token_lut is not None
             )
@@ -979,13 +981,13 @@ class Svar1Haps(Haps[_H]):
             if (
                 not flat
                 and issubclass(self.kind, RaggedVariants)
-                and self.flank_deferred
+                and self.flank_on_device
                 and bool(self.flank_length)
                 and self.token_lut is not None
             ):
                 raise ValueError(
-                    "with_settings(flank_build='deferred' / flank_device=...) requires"
-                    " the flat output format; call with_output_format('flat')."
+                    "VariantsOpt(deferred=True / device=...) requires the flat output"
+                    " format; call with_output_format('flat')."
                 )
             from ._flat_variants import get_variants_flat
 

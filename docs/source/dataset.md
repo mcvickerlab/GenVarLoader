@@ -164,7 +164,7 @@ ds = gvl.Dataset.open("ds.gvl", reference="ref.fa", var_fields=["AF"])
 rv = ds.with_seqs("variants")[0, 0]
 rv["AF"]  # per-variant AF values, aligned with rv.alt/.start/.ilen
 
-win = ds.with_seqs("variant-windows", gvl.VarWindowOpt(...)).with_output_format("flat")[0, 0]
+win = ds.with_seqs(gvl.VarWindowOpt(...)).with_output_format("flat")[0, 0]
 win.fields["AF"]  # same field, alongside win.fields["start"]/["ilen"]
 ```
 
@@ -194,7 +194,7 @@ Install the extra (`torch>=2`, `triton>=3`):
 pip install genvarloader[gpu]
 ```
 
-Importing `genvarloader` never imports torch or triton, and `build="deferred"` (the CPU payload) needs neither. Asking for a device build without the extra (a `device` on `VarWindowOpt`, `flank_device`, `to_dataloader(device=)`, `GpuReference.from_reference`, or `payload.to_device`) raises an `ImportError` naming `genvarloader[gpu]` right away.
+Importing `genvarloader` never imports torch or triton, and `deferred=True` (the CPU payload) needs neither. Asking for a device build without the extra (a `device` on `VarWindowOpt` or `VariantsOpt`, `to_dataloader(device=)`, `GpuReference.from_reference`, or `payload.to_device`) raises an `ImportError` naming `genvarloader[gpu]` right away.
 
 The GPU path pays off for large batches (thousands or more variants per batch) and/or long flanks (large `flank_length`). At around a few hundred variants per batch it can be slower end-to-end than the CPU path, because each batch carries a fixed host-side cost of about 0.25–0.35 ms. See `experiments/bench_gpu_windows/README.md` for measurements.
 
@@ -208,26 +208,26 @@ The simplest route. Workers build payloads; the main-process iterator converts e
 import genvarloader as gvl
 
 opt = gvl.VarWindowOpt(flank_length=128, token_alphabet=b"ACGT", unknown_token=4)
-ds = ds.with_output_format("flat").with_seqs("variant-windows", opt)
+ds = ds.with_output_format("flat").with_seqs(opt)
 
 dl = ds.to_dataloader(batch_size=32, num_workers=4, device="cuda:0")
 for batch in dl:
     batch.alt_window  # device-backed token buffer
 ```
 
-`to_dataloader(device=)` returns a DataLoader-like iterable that forwards `len()` and attributes to the wrapped `DataLoader`. A user `transform` runs in the workers and receives the CPU `WindowPayload`, not device tensors. The device conversion happens afterwards in the main process. For flank tokens use `with_settings(flank_length=..., token_alphabet=..., unknown_token=..., flank_device="cuda:0")` on `with_seqs("variants")` instead, or pass `device=` to `to_dataloader`.
+`to_dataloader(device=)` returns a DataLoader-like iterable that forwards `len()` and attributes to the wrapped `DataLoader`. A user `transform` runs in the workers and receives the CPU `WindowPayload`, not device tensors. The device conversion happens afterwards in the main process. For flank tokens use `with_seqs(gvl.VariantsOpt(flank_length=..., token_alphabet=..., unknown_token=..., device="cuda:0"))` instead, or pass `device=` to `to_dataloader`.
 
 ### With your own DataLoader
 
-Set `build="deferred"` so `ds[...]` returns a `WindowPayload`, then finish the build yourself. Indexing with a whole batch of instances (`ds[region_idxs, sample_idxs]`) already returns one `WindowPayload` for the batch, so a plain torch `DataLoader` must not collate per-instance items: pass `batch_size=None` and a `BatchSampler` as the `sampler` (or supply your own `collate_fn`). Then call `payload.to_device(gpu_ref)` in the main process, e.g. in the training loop.
+Set `deferred=True` so `ds[...]` returns a `WindowPayload`, then finish the build yourself. Indexing with a whole batch of instances (`ds[region_idxs, sample_idxs]`) already returns one `WindowPayload` for the batch, so a plain torch `DataLoader` must not collate per-instance items: pass `batch_size=None` and a `BatchSampler` as the `sampler` (or supply your own `collate_fn`). Then call `payload.to_device(gpu_ref)` in the main process, e.g. in the training loop.
 
 ```python
 import torch.utils.data as td
 
 opt = gvl.VarWindowOpt(
-    flank_length=128, token_alphabet=b"ACGT", unknown_token=4, build="deferred"
+    flank_length=128, token_alphabet=b"ACGT", unknown_token=4, deferred=True
 )
-ds = ds.with_output_format("flat").with_seqs("variant-windows", opt)
+ds = ds.with_output_format("flat").with_seqs(opt)
 
 gpu_ref = gvl.GpuReference.from_reference(ds.reference, "cuda:0")
 tds = ds.to_torch_dataset(return_indices=False, transform=None)
@@ -239,16 +239,17 @@ for payload in dl:  # one WindowPayload per batch, built in the workers
 
 `ds.to_dataloader(batch_size=32, num_workers=4)` (without `device=`) sets up the same batch sampling and also yields one `WindowPayload` per batch.
 
-For ride-along flank tokens the equivalent setting is `with_settings(flank_build="deferred")`. Deferral applies only when `flank_length` and a token lookup table (`token_alphabet` + `unknown_token`) are set; otherwise the output is eager.
+For ride-along flank tokens the equivalent is `with_seqs(gvl.VariantsOpt(..., deferred=True))`. Deferral applies only when `flank_length` is non-zero; otherwise the output is eager. Any later `with_seqs` call without a `VariantsOpt` turns the deferred/device flank-token build off again (the flank settings stay).
 
 `GpuReference` holds the genome 2-bit packed on the device (about 0.8 GB for hg38; packing it the first time takes about 1.2 GB of host memory beyond the reference itself). The packed form is cached as `twobit-v1.npz` next to the `.gvlfa` reference cache. `gvl.GpuReference.from_reference(ref, device)` builds one; the `device=` paths reuse a process-wide cache so the genome is packed and uploaded once per device.
 
 ### Restrictions (v1)
 
-- `device=` (on `VarWindowOpt`, `flank_device`, or indexing) cannot be used while indexing inside a DataLoader worker, because CUDA must not be initialized in workers; this raises `RuntimeError`. Use `build="deferred"` plus `payload.to_device(...)`, or `to_dataloader(device=)`. See the [FAQ](faq.md).
+- `device=` (on `VarWindowOpt` or `VariantsOpt`) cannot be used while indexing inside a DataLoader worker, because CUDA must not be initialized in workers; this raises `RuntimeError`. Use `deferred=True` plus `payload.to_device(...)`, or `to_dataloader(device=)`. See the [FAQ](faq.md).
 - Deferred or device builds require `with_output_format("flat")` (`ValueError` otherwise).
-- `to_dataloader(mode="buffered" | "double_buffered")` with a deferred or device setting raises `NotImplementedError`.
-- `flank_source="haplotype"`, tracks, and `.svar2` datasets combined with deferred or device builds raise `NotImplementedError`.
+- `deferred=True` together with a `device` is invalid (`ValueError` when the option is built).
+- `to_dataloader(mode="buffered" | "double_buffered")` with a deferred or device setting raises `ValueError`.
+- `flank_source="haplotype"`, tracks, and `.svar2` datasets combined with deferred or device builds raise `ValueError`.
 - Device-backed outputs hold torch tensors, so the numpy helpers (`to_ragged`, slicing, `fill_empty_groups`, `reverse_masked`) raise `TypeError` on them.
 
 ## GPU haplotypes
@@ -299,9 +300,8 @@ for payload in td.DataLoader(tds, batch_size=None, sampler=sampler, num_workers=
 - SVAR3 datasets only. `gvl.HapOpt(...)` selects haplotype output, so it cannot be attached to any other output kind; passing one with `device`, `deferred` or `translate` to `with_seqs` on an SVAR1/SVAR2 dataset raises `ValueError` (convert the variants with `genoray.SparseVar3.from_svar1` / `from_svar2` / `from_vcf`). `with_seqs("haplotypes")` (same as `gvl.HapOpt()`) or any other output kind turns it off again.
 - `gvl.HapOpt(device=..., deferred=True)` is invalid (`ValueError`): `deferred` builds a CPU payload to finish later, `device` builds now.
 - Tracks combined with a deferred or device haplotype build raise `ValueError`, as does `to_dataloader(mode="buffered" | "double_buffered")`.
-- A haplotype build and a deferred/device flank-token build (`flank_build` / `flank_device`) cannot both be set (`ValueError`).
 - `HapOpt(device=...)` cannot be used while indexing inside a DataLoader worker (`RuntimeError`); use `HapOpt(deferred=True)` or `to_dataloader(device=)`. See the [FAQ](faq.md).
-- A token alphabet set with `with_settings(token_alphabet=...)` applies to flank tokens only; haplotypes stay bytes, matching the CPU output.
+- A token alphabet set with `VariantsOpt(token_alphabet=...)` applies to flank tokens only; haplotypes stay bytes, matching the CPU output.
 
 ### Translating DNA to protein on the device
 
