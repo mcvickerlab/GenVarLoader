@@ -4,13 +4,21 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ._hap_payload import DeviceHaps, HapPayload
 from ._payload import WindowPayload
 from ._reference import GpuReference
 
 if TYPE_CHECKING:
     from .._dataset._flat_variants import _FlatVariants, _FlatVariantWindows
 
-__all__ = ["GpuReference", "WindowPayload", "build_windows"]
+__all__ = [
+    "DeviceHaps",
+    "GpuReference",
+    "HapPayload",
+    "WindowPayload",
+    "build_haplotypes",
+    "build_windows",
+]
 
 
 def build_windows(
@@ -46,3 +54,33 @@ def build_windows(
     from ._build import build_windows as _build_windows
 
     return _build_windows(payload, gpu_ref)
+
+
+def build_haplotypes(payload: HapPayload, gpu_ref: GpuReference) -> DeviceHaps:
+    """Gather a :class:`HapPayload`'s haplotypes on ``gpu_ref``'s device.
+
+    Equivalent to ``payload.to_device(gpu_ref)``. REF bytes are decoded from the
+    packed reference, ALT bytes copied from the payload, and flagged rows
+    reverse-complemented with the same complement table as the CPU path; a
+    token LUT, if the payload carries one, is applied last. Needs the ``gpu``
+    extra (torch and triton), which is imported on the first call.
+
+    Args:
+        payload: A :class:`HapPayload`.
+        gpu_ref: The packed reference genome the payload was planned against,
+            e.g. ``GpuReference.from_reference(ds.reference, "cuda")``.
+
+    Returns:
+        A :class:`DeviceHaps` on ``gpu_ref.device``.
+
+    Raises:
+        ValueError: If ``payload`` was planned against a different reference
+            (contig lengths differ from ``gpu_ref``'s).
+        ImportError: If the ``gpu`` extra (torch and triton) is not installed.
+    """
+    from ._deps import _require_gpu_extra
+
+    _require_gpu_extra()
+    from ._hap_build import build_haplotypes as _build_haplotypes
+
+    return _build_haplotypes(payload, gpu_ref)

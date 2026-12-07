@@ -11,6 +11,7 @@ import sys
 import genvarloader as gvl
 
 def check(where):
+    assert "genvarloader._gpu._hap_build" not in sys.modules, where
     assert "triton" not in sys.modules, f"triton imported by {where}"
     torch = sys.modules.get("torch")
     if torch is not None:
@@ -19,6 +20,7 @@ def check(where):
 check("import genvarloader")
 # The lazy GPU exports resolve without importing triton or touching CUDA.
 gvl.GpuReference, gvl.WindowPayload, gvl.build_windows
+gvl.HapPayload, gvl.DeviceHaps, gvl.build_haplotypes
 check("the lazy GPU exports")
 from genvarloader import *  # noqa: F403
 check("from genvarloader import *")

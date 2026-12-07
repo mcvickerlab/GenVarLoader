@@ -43,7 +43,14 @@ __version__ = importlib.metadata.version("genvarloader")
 
 # GPU symbols resolve lazily so `import genvarloader` never imports torch/triton
 # (and never initializes CUDA) for them.
-_LAZY_GPU = {"GpuReference", "WindowPayload", "build_windows"}
+_LAZY_GPU = {
+    "DeviceHaps",
+    "GpuReference",
+    "HapPayload",
+    "WindowPayload",
+    "build_haplotypes",
+    "build_windows",
+}
 
 
 def __getattr__(name: str):
@@ -67,6 +74,7 @@ __all__ = [
     "Constant",
     "Dataset",
     "DatasetWithSites",
+    "DeviceHaps",
     "DummyVariant",
     "FlankSample",
     "FlatAlleles",
@@ -76,6 +84,7 @@ __all__ = [
     "FlatVariantWindows",
     "FlatVariants",
     "GpuReference",
+    "HapPayload",
     "InsertionFill",
     "Interpolate",
     "Ragged",
@@ -91,6 +100,7 @@ __all__ = [
     "Table",
     "VarWindowOpt",
     "WindowPayload",
+    "build_haplotypes",
     "build_windows",
     "concat",
     "data_registry",

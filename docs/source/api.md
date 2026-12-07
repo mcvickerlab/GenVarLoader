@@ -209,4 +209,14 @@ the "GPU variant windows" section of `dataset.md`.
     :exclude-members: __init__
 
 .. autofunction:: build_windows
+
+.. autoclass:: HapPayload
+    :members:
+    :exclude-members: __init__
+
+.. autoclass:: DeviceHaps
+    :members:
+    :exclude-members: __init__
+
+.. autofunction:: build_haplotypes
 ```
