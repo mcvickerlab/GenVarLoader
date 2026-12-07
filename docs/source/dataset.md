@@ -318,3 +318,18 @@ It needs the `gpu` extra; without it the call raises `ImportError`. CPU tensors 
 ```python
 aa, aa_offsets = gvl.translate_on_device(seqs, offsets, truncate_stop=True)
 ```
+
+### Spliced haplotypes as protein: `hap_translate=True`
+
+`with_settings(hap_translate=True)` runs that translation as the last step of the device build, so a spliced SVAR3 dataset yields each transcript haplotype as protein without the DNA ever leaving the GPU. The result is still a `DeviceHaps`: `data` holds the uint8 ASCII amino acids, `offsets` the int64 per-transcript amino-acid offsets, and `shape` is unchanged, e.g. `(transcripts, samples, ploidy)`. Translation uses the rules above with `truncate_stop=False`: each spliced haplotype is read in frame from its first base, its trailing partial codon is dropped, and stops show as `*` without ending the protein. The protein equals `seqpro.AA.translate(..., unknown="X")` on the CPU spliced haplotype trimmed to a multiple of 3.
+
+```python
+ds = gvl.Dataset.open(
+    "cohort.gvl", reference="hg38.fa", splice_info=("transcript_id", "exon_number")
+).with_seqs("haplotypes")
+prot = ds.with_settings(hap_device="cuda:0", hap_translate=True)[:, :]  # DeviceHaps of protein
+for prot in ds.with_settings(hap_translate=True).to_dataloader(batch_size=32, device="cuda:0"):
+    aa, aa_offsets = prot.data, prot.offsets
+```
+
+It works on all three device paths: `hap_device`, `hap_build="deferred"` (the `HapPayload` carries the flag, so `payload.to_device(gpu_ref)` and `gvl.build_haplotypes` return protein), and `to_dataloader(device=)`. It needs an SVAR3 dataset with a splice map, `with_seqs("haplotypes")` and output length `"ragged"`; otherwise `with_settings`, `with_seqs` or `with_len` raises `ValueError` naming what is missing. Eager `ds[...]` with neither `hap_device` nor `hap_build="deferred"` also raises `ValueError`, because the CPU path does not translate. `with_settings(hap_translate=False)` turns it off.

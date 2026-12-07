@@ -33,12 +33,17 @@ def build_haplotypes(payload: HapPayload, gpu_ref: GpuReference) -> DeviceHaps:
     any) is applied. All host arrays reach the device in one pinned copy, and
     every size is read from the host-side payload, so the build never syncs.
 
+    When ``payload.translate`` is set, each output sequence is then translated
+    to protein with :func:`~genvarloader._gpu._translate.translate_on_device`
+    (one host sync, to size the output), and the result holds the amino acids
+    and their per-sequence offsets.
+
     Args:
         payload: The haplotype segment payload.
         gpu_ref: The packed reference genome the payload was planned against.
 
     Returns:
-        The device haplotypes.
+        The device haplotypes; protein when ``payload.translate`` is set.
 
     Raises:
         ValueError: If ``payload`` was planned against a different reference
@@ -102,4 +107,8 @@ def build_haplotypes(payload: HapPayload, gpu_ref: GpuReference) -> DeviceHaps:
             data.view(*payload.shape, payload.fixed_length), None, payload.shape
         )
     offsets = dev(k_groups) if k_groups is not None else dev(k_rows)
+    if payload.translate:
+        from ._translate import translate_on_device
+
+        data, offsets = translate_on_device(data, offsets)
     return DeviceHaps(data, offsets, payload.shape)

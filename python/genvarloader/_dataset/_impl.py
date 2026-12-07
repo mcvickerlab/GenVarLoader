@@ -249,6 +249,7 @@ class Dataset:
         flank_device: str | None = None,
         hap_build: Literal["eager", "deferred"] | None = None,
         hap_device: str | None = None,
+        hap_translate: bool | None = None,
         dummy_variant: "DummyVariant | Literal[False] | None" = None,
         unphased_union: bool | None = None,
         realign_tracks: bool | None = None,
@@ -312,6 +313,22 @@ class Dataset:
                 build haplotypes on: ``ds[...]`` returns :class:`DeviceHaps <genvarloader.DeviceHaps>`
                 whose bytes equal the CPU output. Same restrictions as ``hap_build="deferred"``. Raises
                 ``ImportError`` if the ``gpu`` extra (torch and triton) is not installed.
+            hap_translate: Translate spliced haplotypes to protein on the device. When :code:`True`, the
+                device output (:class:`DeviceHaps <genvarloader.DeviceHaps>` from ``ds[...]`` with
+                ``hap_device``, from :func:`build_haplotypes <genvarloader.build_haplotypes>` /
+                :meth:`HapPayload.to_device <genvarloader.HapPayload.to_device>` with
+                ``hap_build="deferred"``, or from ``to_dataloader(device=...)``) holds protein:
+                ``data`` is the uint8 ASCII amino acids of each (transcript, sample, ploid)
+                haplotype and ``offsets`` the int64 per-transcript amino-acid offsets; ``shape`` is
+                unchanged. Each haplotype is read in frame from its first base with the standard
+                genetic code: the trailing partial codon is dropped, stops are ``*`` (translation
+                does not stop at them) and any codon with a byte outside ``ACGTacgt`` is ``X``
+                (byte-identical to ``seqpro.AA.translate(..., unknown="X")`` on the haplotype
+                trimmed to a multiple of 3). Requires an SVAR3 dataset with a splice map
+                (``splice_info``), :code:`with_seqs("haplotypes")` and output length
+                :code:`"ragged"`, else raises ``ValueError``; eager ``ds[...]`` without
+                ``hap_device`` or ``hap_build="deferred"`` raises ``ValueError`` too (use one of
+                them, or ``to_dataloader(device=...)``). :code:`False` turns it off.
             dummy_variant: A :class:`DummyVariant` to insert into empty (region, sample, ploid) variant
                 groups so every group has at least one variant. Valid for the ``"variants"``
                 and ``"variant-windows"`` outputs (see
@@ -348,8 +365,10 @@ class Dataset:
 
         Raises:
             ValueError: If ``parallel`` is not :code:`True`, :code:`False`, or :code:`"auto"`;
-                ``hap_build`` is not ``"eager"``/``"deferred"``; or a deferred/device haplotype
-                build is combined with a deferred/device flank-token build.
+                ``hap_build`` is not ``"eager"``/``"deferred"``; a deferred/device haplotype
+                build is combined with a deferred/device flank-token build; or ``hap_translate``
+                is set on a dataset that is not SVAR3, not spliced, not ragged, or does not
+                output haplotypes.
             NotImplementedError: If ``hap_build="deferred"`` or ``hap_device`` is set on a dataset
                 that is not SVAR3-backed or does not output haplotypes.
         """
@@ -564,6 +583,18 @@ class Dataset:
                 hap_kw["hap_device"] = str(hap_device)
             to_evolve["_seqs"] = replace(haps, **hap_kw)
 
+        if hap_translate is not None:
+            from ._svar3_haps import Svar3Haps
+
+            if isinstance(self._seqs, Svar3Haps):
+                haps = to_evolve.get("_seqs", self._seqs)
+                to_evolve["_seqs"] = replace(haps, hap_translate=bool(hap_translate))
+            elif hap_translate:
+                raise ValueError(
+                    "hap_translate=True needs an SVAR3 (.svar3) dataset; this one is"
+                    " not SVAR3-backed."
+                )
+
         new_haps = to_evolve.get("_seqs", self._seqs)
         if (
             isinstance(new_haps, Haps)
@@ -605,7 +636,34 @@ class Dataset:
 
         return self
 
+    def _check_hap_translate(self) -> None:
+        """Raise if ``hap_translate`` is set but the dataset cannot translate.
+
+        Raises:
+            ValueError: Naming what is missing: haplotypes output, a splice map or
+                ragged output length.
+        """
+        seqs = self._seqs
+        if not (isinstance(seqs, Haps) and seqs.hap_translate):
+            return
+        if self._seqs_kind != "haplotypes":
+            raise ValueError(
+                "hap_translate=True needs with_seqs('haplotypes'), not"
+                f" {self._seqs_kind!r}; clear it with with_settings(hap_translate=False)."
+            )
+        if not self.is_spliced:
+            raise ValueError(
+                "hap_translate=True needs a splice map: open the dataset with"
+                " splice_info=... or call with_settings(splice_info=...)."
+            )
+        if self.output_length != "ragged":
+            raise ValueError(
+                "hap_translate=True needs output length 'ragged', not"
+                f" {self.output_length!r}; call with_len('ragged')."
+            )
+
     def _check_valid_state(self):
+        self._check_hap_translate()
         if self.is_spliced:
             if self.jitter > 0:
                 raise RuntimeError(
@@ -705,6 +763,12 @@ class Dataset:
                         f" The maximum output length is the minimum region length ({min_r_len}) + 2 * (max_jitter={self.max_jitter})."
                     )
 
+            if isinstance(self._seqs, Haps) and self._seqs.hap_translate:
+                raise ValueError(
+                    "hap_translate=True needs output length 'ragged', not"
+                    f" {output_length!r}; clear it with"
+                    " with_settings(hap_translate=False) first."
+                )
             return ArrayDataset(
                 path=self.path,
                 output_length=output_length,
@@ -890,7 +954,9 @@ class Dataset:
         new_recon = _build_reconstructor(
             new_seqs, self._tracks, kind, self.realign_tracks
         )
-        return replace(self, _seqs=new_seqs, _seqs_kind=kind, _recon=new_recon)
+        out = replace(self, _seqs=new_seqs, _seqs_kind=kind, _recon=new_recon)
+        out._check_hap_translate()
+        return out
 
     def with_tracks(
         self,
@@ -2253,6 +2319,18 @@ class Dataset:
                 "'variant-windows' outputs; call with_seqs('variants') or "
                 "with_seqs('variant-windows') (got output kind "
                 f"{self._seqs_kind!r})."
+            )
+
+        if (
+            isinstance(self._seqs, Haps)
+            and self._seqs.hap_translate
+            and not self._seqs.hap_deferred
+        ):
+            raise ValueError(
+                "hap_translate=True needs a device or deferred path: eager ds[...]"
+                " cannot translate on the CPU. Set with_settings(hap_device=...) or"
+                " with_settings(hap_build='deferred'), or use"
+                " to_dataloader(device=...)."
             )
 
         from ._query import QueryView, getitem

@@ -315,6 +315,8 @@ class Haps(Reconstructor[_H], ABC):
     """Where haplotypes are built (SVAR3 only): ``"eager"`` (CPU) or ``"deferred"`` (``ds[...]`` returns a ``HapPayload``)."""
     hap_device: str | None = None
     """Device to build haplotypes on (SVAR3 only; implies a deferred CPU ``HapPayload``)."""
+    hap_translate: bool = False
+    """Translate spliced haplotypes to protein when built on a device (SVAR3 only; sets ``HapPayload.translate``)."""
     token_lut: NDArray | None = None
     """256-entry byte->token lookup table (see ``build_token_lut``). Set together with ``token_dtype``."""
     token_dtype: np.dtype | None = None

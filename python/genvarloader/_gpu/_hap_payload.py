@@ -56,6 +56,10 @@ class HapPayload:
             applied last.
         contig_lengths: Length of every reference contig, to check the
             ``GpuReference`` matches.
+        translate: Whether the device build translates each output sequence
+            (per transcript when spliced) to protein, as
+            ``ds.with_settings(hap_translate=True)`` sets. A translated payload
+            is ragged and has no token LUT.
     """
 
     seg_out: NDArray[np.int64]
@@ -72,6 +76,7 @@ class HapPayload:
     pad_char: int
     token_lut: NDArray | None
     contig_lengths: NDArray[np.int64]
+    translate: bool = False
 
     @classmethod
     def from_plan(
@@ -85,6 +90,7 @@ class HapPayload:
         group_offsets: NDArray[np.integer] | None = None,
         fixed_length: int | None = None,
         token_lut: NDArray | None = None,
+        translate: bool = False,
     ) -> HapPayload:
         """Build a payload from a ``plan_svar3_haplotype_segments`` plan.
 
@@ -101,6 +107,8 @@ class HapPayload:
             fixed_length: If set, every output sequence (row, or group) must be
                 exactly this long and the device output is ``(*shape, L)``.
             token_lut: Optional 256-entry uint8 or int32 byte-to-token table.
+            translate: Translate each output sequence to protein on the device
+                (see :attr:`translate`).
 
         Returns:
             The payload.
@@ -109,7 +117,8 @@ class HapPayload:
             ValueError: If the plan's segments do not tile every row, a segment
                 reads outside the reference or ``alt_pool``, or ``rc``, ``shape``,
                 ``group_offsets``, ``fixed_length`` or ``token_lut`` is
-                inconsistent with the plan.
+                inconsistent with the plan; or ``translate`` is set with a
+                ``fixed_length`` or ``token_lut``.
         """
         seg_out = np.ascontiguousarray(plan["seg_out"], np.int64)
         seg_len = np.ascontiguousarray(plan["seg_len"], np.int32)
@@ -181,6 +190,11 @@ class HapPayload:
                 np.int32,
             ):
                 raise ValueError("token_lut must be a 256-entry uint8 or int32 array.")
+        translate = bool(translate)
+        if translate and (fixed_length is not None or token_lut is not None):
+            raise ValueError(
+                "A translated payload must have ragged length and no token LUT."
+            )
 
         return cls(
             seg_out=seg_out,
@@ -197,6 +211,7 @@ class HapPayload:
             pad_char=int(pad_char),
             token_lut=token_lut,
             contig_lengths=contig_lengths,
+            translate=translate,
         )
 
     @property
@@ -257,6 +272,13 @@ class HapPayload:
             self.group_offsets if self.group_offsets is not None else self.row_offsets
         )
 
+    def _check_not_translated(self, op: str) -> None:
+        if self.translate:
+            raise ValueError(
+                f"{op} needs DNA output, but this payload is translated to protein"
+                " (hap_translate=True), which requires output length 'ragged'."
+            )
+
     def to_fixed(self, length: int) -> HapPayload:
         """Mark every output sequence as ``length`` long (``(*shape, length)`` on device).
 
@@ -270,8 +292,10 @@ class HapPayload:
             A new payload sharing every array.
 
         Raises:
-            ValueError: If some sequence is not ``length`` long.
+            ValueError: If some sequence is not ``length`` long, or the payload is
+                translated (protein output must have ragged length).
         """
+        self._check_not_translated("to_fixed")
         length = int(length)
         if (np.diff(self.out_offsets) != length).any():
             raise ValueError(f"to_fixed({length}) but not every sequence has it.")
@@ -292,7 +316,12 @@ class HapPayload:
 
         Returns:
             A new fixed-length payload with one group per output sequence.
+
+        Raises:
+            ValueError: If the payload is translated (protein output must have
+                ragged length).
         """
+        self._check_not_translated("pad_to_max")
         out_off = self.out_offsets
         n_seq = len(out_off) - 1
         seq_len = np.diff(out_off)
@@ -376,7 +405,7 @@ class HapPayload:
             gpu_ref: A ``GpuReference`` built from the same reference genome.
 
         Returns:
-            The device haplotypes.
+            The device haplotypes; protein when :attr:`translate` is set.
 
         Raises:
             ValueError: If ``gpu_ref`` has different contig lengths.
@@ -392,14 +421,22 @@ class HapPayload:
 
 @dataclass(frozen=True)
 class DeviceHaps:
-    """Haplotype bytes (or tokens) on a torch device, from :func:`build_haplotypes`.
+    """Haplotype bytes (or tokens, or protein) on a torch device, from :func:`build_haplotypes`.
+
+    With ``ds.with_settings(hap_translate=True)`` (a payload with
+    :attr:`HapPayload.translate` set), :attr:`data` holds protein instead of DNA:
+    each spliced transcript haplotype translated with the standard genetic code
+    (``*`` for stops, ``X`` for codons with a non-``ACGT`` byte, the trailing
+    partial codon dropped), and :attr:`offsets` are the per-transcript amino-acid
+    offsets. :attr:`shape` is unchanged.
 
     Attributes:
-        data: uint8 bytes, or tokens in the token LUT's dtype. Flat when ragged,
-            ``(*shape, L)`` when the payload has a fixed length.
+        data: uint8 bytes, or tokens in the token LUT's dtype, or uint8 ASCII
+            amino acids when translated. Flat when ragged, ``(*shape, L)`` when
+            the payload has a fixed length.
         offsets: int64 offsets, one more than the number of sequences, row-major
-            over :attr:`shape`; per transcript for spliced data. ``None`` when
-            fixed length.
+            over :attr:`shape`; per transcript for spliced data (amino-acid
+            offsets when translated). ``None`` when fixed length.
         shape: Outer shape of the output.
     """
 

@@ -610,6 +610,7 @@ class Svar3Haps(Haps[_H]):
             contig_lengths=np.diff(ref.offsets),
             pad_char=int(ref.pad_char),
             group_offsets=group_offsets,
+            translate=self.hap_translate,
         )
 
     def _payload(
