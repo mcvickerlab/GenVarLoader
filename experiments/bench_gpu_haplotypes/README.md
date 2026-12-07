@@ -29,9 +29,9 @@ flock /root/.locks/gpu$n env CUDA_VISIBLE_DEVICES=$n bash experiments/bench_gpu_
   `torch.cuda.synchronize()`. Every batch size is first checked byte-for-byte
   against the CPU output (all passed). Workers are forked fresh each epoch for
   both paths, so startup cost is in both numbers.
-- Whole run took about 8 minutes, well inside the 45 minute budget.
-- GPU: NVIDIA RTX PRO 6000 Blackwell Server Edition, card 4 (lock
-  `/root/.locks/gpu4`). The pod is shared; other cards were busy (see
+- The whole run fit well inside the 45 minute budget.
+- GPU: NVIDIA RTX PRO 6000 Blackwell Server Edition, card 3 (lock
+  `/root/.locks/gpu3`). The pod is shared; other cards were busy (see
   `gpu_load.txt`). CPU: see `system_info.json`.
 
 ## Results
@@ -67,7 +67,7 @@ Against the best CPU worker count for each batch size, the best GPU config is
   43.3 to 61.7 batches/s).
 - The CPU path does not scale consistently from W=4 to W=8: it got slower at 8
   samples (38.7 to 28.7) and faster at 16 (16.4 to 24.9). At W=4 it processes
-  roughly 270 (2), 310 (8) and 260 (16) cells/s, i.e. about flat per cell,
-  which is consistent with the CPU path being saturated at 4 workers.
+  roughly 270 (2), 310 (8) and 260 (16) cells/s, about flat per cell
+  across batch sizes. W=8 does not raise that consistently.
 - Causes were not measured. One run per config on a shared pod with a 5-sample
   fixture: expect noise, particularly the CPU W=8 cells.
