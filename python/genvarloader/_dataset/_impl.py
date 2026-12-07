@@ -1986,11 +1986,9 @@ class Dataset:
 
         recon = self._recon
         seqs = self._seqs
-        if (
-            isinstance(recon, Svar3Haps)
-            and isinstance(seqs, Svar3Haps)
-            and recon.kind is RaggedSeqs
-        ):
+        # Keyed on the seqs, not the recon: with tracks the recon is a wrapper, and
+        # rebuilding it below raises the same NotImplementedError as ds[...].
+        if isinstance(seqs, Svar3Haps) and self._seqs_kind == "haplotypes":
             new_seqs = replace(seqs, hap_build="deferred", hap_device=None)
             new_recon = _build_reconstructor(
                 new_seqs, self._tracks, self._seqs_kind, self.realign_tracks

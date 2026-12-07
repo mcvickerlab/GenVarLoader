@@ -271,3 +271,6 @@ def test_hap_settings_errors(written, stores, src, device, tmp_path):
     tds = gvl.Dataset.open(path, reference=ref).with_seqs("haplotypes")
     with pytest.raises(NotImplementedError):
         tds.with_tracks("bw").with_settings(hap_device=device)
+    # to_dataloader(device=) with tracks: same error as ds[...] with hap_device.
+    with pytest.raises(NotImplementedError, match="track"):
+        tds.with_tracks("bw").to_dataloader(batch_size=2, device=device)

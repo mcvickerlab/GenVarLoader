@@ -577,9 +577,11 @@ class Svar3Haps(Haps[_H]):
             )
             rows.append((qsel[:, None] * P + np.arange(P)).ravel())
         plan = _concat_plans(plans)
-        src = np.empty(len(regions) * P, np.intp)
+        src = np.full(len(regions) * P, -1, np.intp)
         if rows:
             src[np.concatenate(rows)] = np.arange(len(src))
+        # The contig groups partition the queries, so every row is planned once.
+        assert (src >= 0).all(), "contig groups did not cover every query row"
         return _take_rows(plan, src)
 
     def _new_payload(
