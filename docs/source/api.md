@@ -192,10 +192,12 @@ Returned in place of the ragged containers when a Dataset uses [`with_output_for
 .. autofunction:: to_nested_tensor
 ```
 
-### GPU variant windows
+### GPU variant windows and haplotypes
 
 Needs the `gpu` extra (`pip install genvarloader[gpu]`). See
-the "GPU variant windows" section of `dataset.md`.
+the "GPU variant windows" and "GPU haplotypes" sections of `dataset.md`.
+`HapPayload`, `DeviceHaps` and `build_haplotypes` serve SVAR3 haplotypes
+(`with_settings(hap_build="deferred")` / `hap_device=`).
 
 ```{eval-rst}
 .. currentmodule:: genvarloader

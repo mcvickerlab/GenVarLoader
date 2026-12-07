@@ -250,3 +250,54 @@ For ride-along flank tokens the equivalent setting is `with_settings(flank_build
 - `to_dataloader(mode="buffered" | "double_buffered")` with a deferred or device setting raises `NotImplementedError`.
 - `flank_source="haplotype"`, tracks, and `.svar2` datasets combined with deferred or device builds raise `NotImplementedError`.
 - Device-backed outputs hold torch tensors, so the numpy helpers (`to_ragged`, slicing, `fill_empty_groups`, `reverse_masked`) raise `TypeError` on them.
+
+## GPU haplotypes
+
+Haplotypes from an SVAR3 (`.svar3`) dataset can be assembled on a GPU too. The CPU work shrinks to planning: the Rust core that writes haplotype bytes instead emits each haplotype as a short list of copy segments (a run of reference bases, an ALT allele, or padding) into a small, picklable `HapPayload`. A Triton kernel then gathers the bytes from the 2-bit packed `GpuReference` on the device. The result is byte-identical to the CPU `ds[...]` for every output length (`"ragged"`, `"variable"`, fixed), jitter, `deterministic` (random shifts use the same RNG draw for the same seed), `rc_neg`, and spliced datasets. It needs the same `gpu` extra as GPU variant windows.
+
+Device results are `DeviceHaps`. `data` is a uint8 torch tensor holding the haplotype bytes. `shape` is the outer shape the CPU output would have, e.g. `(batch, ploidy)`, or `(ploidy,)` for one cell. Ragged output is a flat `data` plus int64 `offsets`, one entry per sequence in row-major order over `shape` (per transcript when spliced). Fixed and `"variable"` lengths give `data` of shape `(*shape, L)` and `offsets=None`; `"variable"` pads with `N` on the right, as the CPU path does.
+
+When the GPU path pays off for haplotypes is still being benchmarked; until those numbers land, compare your own batch sizes against the CPU path.
+
+### Indexing on a device
+
+```python
+import genvarloader as gvl
+
+ds = gvl.Dataset.open("cohort.gvl", reference="hg38.fa").with_seqs("haplotypes")
+dev = ds.with_len(2048).with_settings(hap_device="cuda:0")
+haps = dev[region_idxs, sample_idxs]  # DeviceHaps, data: (b, ploidy, 2048) uint8
+```
+
+### With `to_dataloader(device=)`
+
+```python
+dl = ds.with_len(2048).to_dataloader(batch_size=32, num_workers=4, device="cuda:0")
+for haps in dl:  # DeviceHaps; the workers built HapPayloads on the CPU
+    x = haps.data
+```
+
+A user `transform` runs in the workers and receives the CPU `HapPayload`.
+
+### With your own DataLoader
+
+`with_settings(hap_build="deferred")` makes `ds[...]` return a `HapPayload`, which needs neither torch nor triton and pickles cheaply. Finish it in the main process with `payload.to_device(gpu_ref)` (equivalently `gvl.build_haplotypes(payload, gpu_ref)`). As with window payloads, one `ds[r_idxs, s_idxs]` call returns one payload for the whole batch, so a plain torch `DataLoader` needs `batch_size=None` and a `BatchSampler` as `sampler`.
+
+```python
+import torch.utils.data as td
+
+ds = ds.with_len(2048).with_settings(hap_build="deferred")
+gpu_ref = gvl.GpuReference.from_reference(ds.reference, "cuda:0")
+tds = ds.to_torch_dataset(return_indices=False, transform=None)
+sampler = td.BatchSampler(td.RandomSampler(tds), batch_size=32, drop_last=False)
+for payload in td.DataLoader(tds, batch_size=None, sampler=sampler, num_workers=4):
+    haps = payload.to_device(gpu_ref)  # same as gvl.build_haplotypes(payload, gpu_ref)
+```
+
+### Restrictions
+
+- SVAR3 datasets and `with_seqs("haplotypes")` only. Setting `hap_build="deferred"` or `hap_device` on another backend, or with another output kind, raises `NotImplementedError`. `with_settings(hap_build="eager")` turns it off again and clears `hap_device`.
+- Tracks combined with a deferred or device haplotype build raise `NotImplementedError`, as does `to_dataloader(mode="buffered" | "double_buffered")`.
+- A haplotype build and a deferred/device flank-token build (`flank_build` / `flank_device`) cannot both be set (`ValueError`).
+- `hap_device` cannot be used while indexing inside a DataLoader worker (`RuntimeError`); use `hap_build="deferred"` or `to_dataloader(device=)`. See the [FAQ](faq.md).
+- A token alphabet set with `with_settings(token_alphabet=...)` applies to flank tokens only; haplotypes stay bytes, matching the CPU output.

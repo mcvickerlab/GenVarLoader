@@ -360,6 +360,23 @@ for payload in ds.to_dataloader(batch_size=32, num_workers=4):
     win = payload.to_device(gpu_ref)
 ```
 
+## GPU haplotypes (`.svar3` only)
+
+Same `gpu` extra. For `with_seqs("haplotypes")` on an SVAR3-backed dataset, the CPU plans each haplotype as copy segments (REF run / ALT allele / pad) into a picklable `gvl.HapPayload` and a Triton kernel gathers the bytes from the `GpuReference`. Byte-identical to CPU `ds[...]` for `"ragged"`, `"variable"` and fixed lengths, jitter, `deterministic` (same RNG draw for the same seed), `rc_neg`, and spliced datasets.
+
+- `with_settings(hap_build="deferred")`: `ds[...]` returns a `gvl.HapPayload` (numpy only; picklable). `payload.to_device(gpu_ref)` == `gvl.build_haplotypes(payload, gpu_ref)` → `gvl.DeviceHaps`.
+- `with_settings(hap_device="cuda:0")`: `ds[...]` returns `gvl.DeviceHaps` directly. `ds.to_dataloader(device="cuda:0")` on a haplotype SVAR3 dataset yields `DeviceHaps` (workers build `HapPayload`s; a `transform` receives the payload).
+- `DeviceHaps`: `.data` uint8 torch tensor, `.shape` = outer shape of the CPU output (e.g. `(b, ploidy)`), `.offsets` int64 (one per sequence, per transcript when spliced) for ragged output, or `None` with `.data` shaped `(*shape, L)` for fixed / `"variable"` (right-padded with `N`, like CPU).
+- `with_settings(hap_build="eager")` turns it off and clears `hap_device`.
+- Raises: other backends or output kinds → `NotImplementedError` (naming SVAR3 / haplotypes); tracks → `NotImplementedError`; `to_dataloader(mode="buffered"|"double_buffered")` → `NotImplementedError`; combined with `flank_build="deferred"`/`flank_device` → `ValueError`; `hap_device` inside a DataLoader worker → `RuntimeError`. A `token_alphabet` does not tokenize haplotypes (bytes, as on CPU).
+- When it pays off: not benchmarked yet; compare with the CPU path at your batch size.
+
+```python
+ds = gvl.Dataset.open("cohort.gvl", reference="hg38.fa").with_seqs("haplotypes").with_len(2048)
+for haps in ds.to_dataloader(batch_size=32, num_workers=4, device="cuda:0"):
+    haps.data  # (32, 2, 2048) uint8 on cuda:0
+```
+
 ## Track insertion fill (only when haps + tracks together)
 
 Indels make track length differ from reference length. `Dataset.with_insertion_fill(fill)` controls what gets written into inserted positions. Only valid when the dataset returns **both** haplotypes and tracks — pure-ref and pure-hap datasets ignore it (raises if attempted).
@@ -508,6 +525,8 @@ See `docs/source/format.md` for the full schema, versioning, and SVAR-link detai
 | Flat variants + alleles types         | `python/genvarloader/_dataset/_flat_variants.py`       |
 | Flank fetch + tokenization + windows  | `python/genvarloader/_dataset/_flat_flanks.py`         |
 | GPU windows (payload, 2-bit ref, kernels, device loader) | `python/genvarloader/_gpu/`, `docs/source/dataset.md` ("GPU variant windows") |
+| GPU haplotypes (`HapPayload`, `DeviceHaps`, `build_haplotypes`, SVAR3 planner) | `python/genvarloader/_gpu/_hap_*.py`, `python/genvarloader/_dataset/_svar3_haps.py`, `src/svar3/plan.rs`, `docs/source/dataset.md` ("GPU haplotypes") |
+| GPU haplotypes (`HapPayload`, `DeviceHaps`, `build_haplotypes`, SVAR3 planner) | `python/genvarloader/_gpu/_hap_*.py`, `python/genvarloader/_dataset/_svar3_haps.py`, `src/svar3/plan.rs`, `docs/source/dataset.md` ("GPU haplotypes") |
 
 ## Common gotchas
 
@@ -538,6 +557,8 @@ See `docs/source/format.md` for the full schema, versioning, and SVAR-link detai
 - Token dtype is `uint8` when max token id ≤ 255, else `int32`; offsets are `int64`.
 - **Flanks are reference sequence by default.** Use `flank_source="haplotype"` (`with_settings` for the ride-along, `VarWindowOpt` for windows) to get the carrying haplotype's flanks instead. It raises with `unphased_union=True`, and flank bases past the query region still come from the reference.
 - **GPU variant windows v1 restrictions.** `device=` (`VarWindowOpt.device`, `flank_device`) while indexing inside a DataLoader worker raises `RuntimeError` (use `build="deferred"` + `payload.to_device(gpu_ref)`, or `to_dataloader(device=)`). `to_dataloader(mode="buffered"|"double_buffered")` with deferred/device raises `NotImplementedError`, as do `flank_source="haplotype"`, tracks, and `.svar2` with deferred/device. Deferred/device needs `with_output_format("flat")` (`ValueError`). Device-backed outputs raise `TypeError` from `to_ragged`, slicing, `fill_empty_groups`, `reverse_masked`.
+- **GPU haplotypes are SVAR3-only.** `with_settings(hap_build="deferred" / hap_device=...)` raises `NotImplementedError` on `.svar`/`.svar2`, for any output kind but `"haplotypes"`, and with tracks; it cannot be combined with a deferred/device flank-token build (`ValueError`). Copies made by `with_settings(...)` share one RNG, so to compare CPU and device output under random shifts or jitter, open two datasets with the same `rng=` seed.
+- **GPU haplotypes are SVAR3-only.** `with_settings(hap_build="deferred" / hap_device=...)` raises `NotImplementedError` on `.svar`/`.svar2`, for any output kind but `"haplotypes"`, and with tracks; it cannot be combined with a deferred/device flank-token build (`ValueError`). `ds.with_settings(...)` copies share one RNG, so to compare CPU vs device output for random shifts or jitter, open two datasets with the same `rng=` seed.
 - `VarWindowOpt(ref="allele")` (bare allele mode) requires REF alleles on disk. `flank_length` ride-along on `FlatVariants` requires `token_alphabet` and `unknown_token` to be set together in the same or a prior `with_settings` call.
 - `dummy_variant` padding applies to **both `"variants"` and `"variant-windows"`** outputs. Setting `dummy_variant=<DummyVariant>` and then indexing with any other kind (`"haplotypes"`, `"annotated"`, `"reference"`, or no seqs) raises `ValueError`. For token fields (`flank_tokens`, `ref_window`/`alt_window`, bare `ref`/`alt`), the dummy fill is all-`unknown_token` — the `DummyVariant.ref`/`.alt` bytes only set the dummy allele's byte-length, not the token value. `dummy_variant=False` with an unsupported output kind is silently ignored.
 - A non-`b"N"` `DummyVariant.alt` (or `.ref`) **is reverse-complemented** on negative-strand regions, exactly like a real variant allele. The default `b"N"` is rc-invariant; use it if you want a strand-neutral sentinel.
