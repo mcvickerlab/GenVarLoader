@@ -3197,6 +3197,92 @@ fn svar3_recon_err(
     }
 }
 
+/// Plan unspliced SVAR3 haplotypes as copy segments for a GPU gather (see
+/// `svar3::plan::plan_haplotypes`). Executing the plan reproduces
+/// `reconstruct_haplotypes_from_svar3` byte for byte.
+///
+/// Arguments mean what they do for `reconstruct_haplotypes_from_svar3`
+/// (`contig=None`: every haplotype is the reference), except there is no
+/// `out_offsets`: `output_length >= 0` fixes every row to that length and `-1`
+/// gives each row its haplotype length. `ref_global_offset` (the contig's offset
+/// in the concatenated reference, e.g. `Reference.offsets[ci]`) is added to
+/// every REF `seg_src`.
+///
+/// Returns `{"seg_out": i64[m], "seg_len": i32[m], "seg_kind": u8[m]
+/// (0 = REF, 1 = ALT, 2 = PAD), "seg_src": i64[m], "row_seg_offsets":
+/// i64[n*P+1], "row_len": i64[n*P], "alt_pool": u8[k]}`. Row `k = q * P + p`'s
+/// segments are `row_seg_offsets[k]..row_seg_offsets[k + 1]`, in output order,
+/// tiling `[0, row_len[k])`.
+#[pyfunction]
+#[pyo3(signature = (store, contig, regions, windows, haps, shifts, ref_, ref_offsets, ref_global_offset, pad_char, output_length, parallel))]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_svar3_haplotype_segments<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar3::store::Svar3Store>,
+    contig: Option<&str>,
+    regions: PyReadonlyArray2<i32>,
+    windows: PyReadonlyArray2<i32>,
+    haps: PyReadonlyArray2<u32>,
+    shifts: PyReadonlyArray2<i32>,
+    ref_: PyReadonlyArray1<u8>,
+    ref_offsets: PyReadonlyArray1<i64>,
+    ref_global_offset: i64,
+    pad_char: u8,
+    output_length: i64,
+    parallel: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    use pyo3::exceptions::PyValueError;
+    let regions_a = regions.as_array();
+    let windows_a = windows.as_array();
+    let haps_a = haps.as_array();
+    let shifts_a = shifts.as_array();
+    let ref_a = ref_.as_array();
+    let ref_off_a = ref_offsets.as_array();
+    check_svar3_recon_inputs(
+        regions_a, windows_a, haps_a, shifts_a, ref_off_a, None, false,
+    )?;
+    if output_length < -1 {
+        return Err(PyValueError::new_err(format!(
+            "output_length must be >= 0, or -1 for ragged; got {output_length}"
+        )));
+    }
+    if ref_global_offset < 0 {
+        return Err(PyValueError::new_err(format!(
+            "ref_global_offset must be >= 0; got {ref_global_offset}"
+        )));
+    }
+    if ref_a.as_slice().is_none() {
+        return Err(PyValueError::new_err("ref_ must be C-contiguous"));
+    }
+    let reader = svar3_reader(&store, contig, haps_a)?;
+    let plan = py
+        .detach(|| {
+            crate::svar3::plan::plan_haplotypes(
+                reader,
+                regions_a,
+                windows_a,
+                haps_a,
+                shifts_a,
+                ref_a,
+                ref_off_a,
+                ref_global_offset,
+                pad_char,
+                output_length,
+                parallel,
+            )
+        })
+        .map_err(|e| svar3_recon_err(e, "plan_svar3_haplotype_segments", contig))?;
+    let d = PyDict::new(py);
+    d.set_item("seg_out", plan.seg_out.into_pyarray(py))?;
+    d.set_item("seg_len", plan.seg_len.into_pyarray(py))?;
+    d.set_item("seg_kind", plan.seg_kind.into_pyarray(py))?;
+    d.set_item("seg_src", plan.seg_src.into_pyarray(py))?;
+    d.set_item("row_seg_offsets", plan.row_seg_offsets.into_pyarray(py))?;
+    d.set_item("row_len", plan.row_len.into_pyarray(py))?;
+    d.set_item("alt_pool", plan.alt_pool.into_pyarray(py))?;
+    Ok(d)
+}
+
 /// Reconstruct spliced haplotypes from an SVAR3 store straight into spliced
 /// layout (see `svar3::reconstruct::reconstruct_haplotypes_spliced`).
 ///

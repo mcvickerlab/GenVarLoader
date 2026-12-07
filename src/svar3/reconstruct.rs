@@ -23,7 +23,7 @@ use genoray_core::svar3::reader::{ContigReader3, Overlap, ReadError};
 use ndarray::{Array2, ArrayView1, ArrayView2, ArrayViewMut1};
 use rayon::prelude::*;
 
-use crate::reconstruct::reconstruct_haplotype_core;
+use crate::reconstruct::{reconstruct_haplotype_core, ByteSink};
 
 /// Number of leading calls SVAR1's write-time length walk keeps for one hap.
 ///
@@ -98,16 +98,55 @@ pub enum ReconError {
 }
 
 /// Per-cell calls handed to the kernel: CSR offsets plus the walk-kept count.
-struct CellCalls {
+pub(crate) struct CellCalls {
     pos: Vec<i32>,
     ilen: Vec<i32>,
     allele_offsets: Vec<i64>,
     alleles: Vec<u8>,
     /// `(first call, n kept)` per cell `k = q * P + p`.
-    spans: Vec<(usize, usize)>,
+    pub(crate) spans: Vec<(usize, usize)>,
 }
 
-fn query_cells(
+impl CellCalls {
+    /// The kernel's `provide` closure for the cell whose calls start at `lo`:
+    /// call `v` -> `(pos, ilen, allele, v)`.
+    ///
+    /// A pure DEL has an empty ALT (genoray stores no anchor base); the kernel
+    /// replaces the ref span with the allele, so it gets the anchor
+    /// `contig_ref[pos]` (or `[pad_char]` past the contig end), exactly as the
+    /// SVAR2 path substitutes it.
+    pub(crate) fn provide<'c>(
+        &'c self,
+        lo: usize,
+        contig_ref: &'c [u8],
+        pad_char: u8,
+    ) -> impl Fn(usize) -> (i64, i64, Cow<'c, [u8]>, i32) + Copy + 'c {
+        move |v: usize| {
+            let i = lo + v;
+            let pos = self.pos[i];
+            let (a_s, a_e) = (
+                self.allele_offsets[i] as usize,
+                self.allele_offsets[i + 1] as usize,
+            );
+            let alt = &self.alleles[a_s..a_e];
+            let allele: Cow<[u8]> = if alt.is_empty() {
+                let p = pos as usize;
+                if p < contig_ref.len() {
+                    Cow::Borrowed(&contig_ref[p..p + 1])
+                } else {
+                    Cow::Owned(vec![pad_char])
+                }
+            } else {
+                Cow::Borrowed(alt)
+            };
+            (pos as i64, self.ilen[i] as i64, allele, v as i32)
+        }
+    }
+}
+
+/// Query every `(query, hap)` cell's calls over its stored window and truncate
+/// each to SVAR1's walk (see the module doc). `reader = None` gives no calls.
+pub(crate) fn query_cells(
     reader: Option<&ContigReader3>,
     windows: ArrayView2<i32>,
     haps: ArrayView2<u32>,
@@ -362,44 +401,27 @@ fn reconstruct_cells_into(
         let (c_s, c_e) = (ref_offsets[c_idx] as usize, ref_offsets[c_idx + 1] as usize);
         let contig_ref = &ref_s[c_s..c_e];
         let (lo, n_kept) = calls.spans[k];
-        let provide = |v: usize| {
-            let i = lo + v;
-            let pos = calls.pos[i];
-            let (a_s, a_e) = (
-                calls.allele_offsets[i] as usize,
-                calls.allele_offsets[i + 1] as usize,
-            );
-            let alt = &calls.alleles[a_s..a_e];
-            // A pure DEL has an empty ALT (genoray stores no anchor base); the
-            // kernel replaces the ref span with the allele, so it needs the
-            // anchor `ref[pos]`, exactly as the SVAR2 path substitutes it.
-            let allele: Cow<[u8]> = if alt.is_empty() {
-                let p = pos as usize;
-                if p < contig_ref.len() {
-                    Cow::Borrowed(&contig_ref[p..p + 1])
-                } else {
-                    Cow::Owned(vec![pad_char])
-                }
-            } else {
-                Cow::Borrowed(alt)
-            };
-            (pos as i64, calls.ilen[i] as i64, allele, v as i32)
-        };
         let keep_k = match (keep.as_ref(), keep_offsets.as_ref()) {
             (Some(kp), Some(ko)) => Some(kp.slice(ndarray::s![ko[k] as usize..ko[k + 1] as usize])),
             _ => None,
         };
+        let length = out_chunk.len() as i64;
+        let mut sink = ByteSink::new(
+            ArrayViewMut1::from(out_chunk),
+            ArrayView1::from(contig_ref),
+            pad_char,
+            None,
+            None,
+        );
         reconstruct_haplotype_core(
             n_kept,
-            provide,
+            calls.provide(lo, contig_ref, pad_char),
             shifts[[q, k % ploidy]] as i64,
-            ArrayView1::from(contig_ref),
+            contig_ref.len() as i64,
             regions[[q, 1]] as i64,
-            ArrayViewMut1::from(out_chunk),
-            pad_char,
+            length,
             keep_k,
-            None,
-            None,
+            &mut sink,
         );
     };
 
