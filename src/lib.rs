@@ -2,6 +2,7 @@ pub mod bigwig;
 pub mod ffi;
 pub mod genotypes;
 pub mod intervals;
+pub mod pool;
 pub mod ragged;
 pub mod reconstruct;
 pub mod reference;
@@ -29,6 +30,7 @@ fn genvarloader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ffi::reconstruct_haplotypes_spliced_from_svar3, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::plan_svar3_haplotype_segments, m)?)?;
     m.add_function(wrap_pyfunction!(ragged::ragged_to_padded, m)?)?;
+    m.add_function(wrap_pyfunction!(ragged::ragged_reverse_complement, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::intervals_to_tracks, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::get_diffs_sparse, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::choose_exonic_variants, m)?)?;
