@@ -3280,20 +3280,24 @@ pub fn plan_svar3_haplotype_segments<'py>(
     let reader = svar3_reader(&store, contig, haps_a)?;
     let plan = py
         .detach(|| {
-            crate::svar3::plan::plan_haplotypes(
-                reader,
-                regions_a,
-                windows_a,
-                haps_a,
-                shifts_a,
-                ref_a,
-                ref_off_a,
-                ref_global_offset,
-                pad_char,
-                output_length,
-                parallel,
-            )
-        })
+            // `query_cells` reaches genoray's batch query, which always fans out
+            // over rayon's global pool; keep a serial plan off it (fork safety).
+            crate::svar3::with_parallelism(parallel, || {
+                crate::svar3::plan::plan_haplotypes(
+                    reader,
+                    regions_a,
+                    windows_a,
+                    haps_a,
+                    shifts_a,
+                    ref_a,
+                    ref_off_a,
+                    ref_global_offset,
+                    pad_char,
+                    output_length,
+                    parallel,
+                )
+            })
+        })?
         .map_err(|e| svar3_recon_err(e, "plan_svar3_haplotype_segments", contig))?;
     let d = PyDict::new(py);
     d.set_item("seg_out", plan.seg_out.into_pyarray(py))?;

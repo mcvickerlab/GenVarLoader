@@ -167,12 +167,12 @@ def _check_payload(x):
 def _loader_main(p3: str, ref: str, device: str, output_length) -> None:
     """Run in a fresh interpreter by :func:`test_dataloader_device`.
 
-    Iterates every loader before the parent touches the dataset: forked workers
-    hang in the SVAR3 Rust reads once this process has run one in parallel
-    (the plain CPU loader too), and the pytest process already has, building
-    the fixture stores.
+    The parent runs a parallel read first, which starts rayon's global pools, so
+    the forked workers' reads (including the deferred-payload segment planner)
+    must stay off those pools or they hang.
     """
     cpu = _open(p3, ref).with_settings(rc_neg=True).with_len(output_length)
+    cpu.with_settings(parallel=True)[:, :]
     loaders = (
         cpu.to_dataloader(batch_size=4, num_workers=2, device=device),
         cpu.with_settings(hap_device=device).to_dataloader(
@@ -202,9 +202,16 @@ def test_dataloader_device(written, src, device, output_length):
         "from tests.gpu.test_hap_device_delivery import _loader_main; "
         f"_loader_main({str(p3)!r}, {str(ref)!r}, {str(device)!r}, {output_length!r})"
     )
-    res = subprocess.run(
-        [sys.executable, "-c", code], cwd=root, capture_output=True, text=True
-    )
+    try:
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("DataLoader workers hung after a parallel read in the parent")
     assert res.returncode == 0, res.stderr[-4000:]
 
 

@@ -66,7 +66,9 @@ def _cpu(h, contig, g, win, haps, shifts, ref_, ref_off, output_length):
         diffs = np.zeros((len(g), P), np.int32)
         if contig is not None:
             diffs = np.asarray(
-                svar3_hap_diffs(h.store, contig, np.ascontiguousarray(g[:, 1:3]), haps)
+                svar3_hap_diffs(
+                    h.store, contig, np.ascontiguousarray(g[:, 1:3]), haps, False
+                )
             )
         lens = ((g[:, 2] - g[:, 1])[:, None] + diffs).ravel().astype(np.int64)
     off = lengths_to_offsets(lens, np.int64)
