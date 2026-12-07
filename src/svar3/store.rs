@@ -7,6 +7,9 @@ use genoray_core::svar3::reader::ContigReader3;
 use pyo3::exceptions::{PyIOError, PyKeyError};
 use pyo3::prelude::*;
 
+/// `(name, "INFO" | "FORMAT", numpy dtype name, default)` of a stored field.
+type FieldInfo = (String, String, String, Option<f64>);
+
 /// Handle onto a genoray SVAR3 store. Loads `Meta3` once and opens one
 /// `ContigReader3` per requested contig on first use (`OnceLock`, so readers are
 /// shared across threads without locking after initialization).
@@ -93,6 +96,31 @@ impl Svar3Store {
             self.meta.features.required.clone(),
             self.meta.features.optional.clone(),
         )
+    }
+
+    /// Returns the stored INFO/FORMAT fields as `(name, "INFO" | "FORMAT",
+    /// numpy dtype name, default)`, in the store's (and reader's) field order.
+    /// Raises `ValueError` for a field whose dtype was never resolved.
+    fn fields(&self) -> PyResult<Vec<FieldInfo>> {
+        use super::variants::{category_name, numpy_dtype};
+        self.meta
+            .fields
+            .iter()
+            .map(|f| {
+                let dtype = numpy_dtype(f.dtype).ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "SVAR3 field {} has an unresolved dtype",
+                        f.name
+                    ))
+                })?;
+                Ok((
+                    f.name.clone(),
+                    category_name(f.category).to_string(),
+                    dtype.to_string(),
+                    f.default,
+                ))
+            })
+            .collect()
     }
 
     /// Returns the number of site ids on `contig` (the count `query_batch_ids` uses).

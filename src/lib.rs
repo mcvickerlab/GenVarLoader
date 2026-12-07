@@ -28,6 +28,8 @@ fn genvarloader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(svar3::extend::svar3_fetch_ends_rows, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::svar3_hap_diffs, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::reconstruct_haplotypes_from_svar3, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar3_variants, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar3_variant_sizes, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::reconstruct_haplotypes_spliced_from_svar3, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::plan_svar3_haplotype_segments, m)?)?;
     m.add_function(wrap_pyfunction!(ragged::ragged_to_padded, m)?)?;

@@ -154,7 +154,7 @@ pub fn plan_haplotypes(
             .collect()
     };
 
-    let calls = query_cells(reader, windows, haps).map_err(|e| ReconError::Read(e.to_string()))?;
+    let calls = query_cells(reader, windows, haps, &[]).map_err(|e| ReconError::Read(e.to_string()))?;
     let ref_s = ref_.as_slice().expect("ref_ must be contiguous");
 
     let plan_row = |k: usize| -> SegmentSink {

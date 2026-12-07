@@ -107,10 +107,13 @@ pub enum ReconError {
 
 /// Per-cell calls handed to the kernel: CSR offsets plus the walk-kept count.
 pub(crate) struct CellCalls {
-    pos: Vec<i32>,
-    ilen: Vec<i32>,
-    allele_offsets: Vec<i64>,
-    alleles: Vec<u8>,
+    pub(crate) pos: Vec<i32>,
+    pub(crate) ilen: Vec<i32>,
+    pub(crate) allele_offsets: Vec<i64>,
+    pub(crate) alleles: Vec<u8>,
+    /// Per requested field: `(itemsize, values)`, values parallel to `pos`
+    /// (call `i`'s bytes are `values[i * itemsize..(i + 1) * itemsize]`).
+    pub(crate) fields: Vec<(usize, Vec<u8>)>,
     /// `(first call, n kept)` per cell `k = q * P + p`.
     pub(crate) spans: Vec<(usize, usize)>,
 }
@@ -154,10 +157,14 @@ impl CellCalls {
 
 /// Query every `(query, hap)` cell's calls over its fetch window and truncate
 /// each to SVAR1's walk (see the module doc). `reader = None` gives no calls.
+///
+/// `fields` are indices into the reader's `fields()`; their values come back
+/// parallel to the calls (empty, with itemsize 0, when `reader` is `None`).
 pub(crate) fn query_cells(
     reader: Option<&ContigReader3>,
     windows: ArrayView2<i32>,
     haps: ArrayView2<u32>,
+    fields: &[usize],
 ) -> Result<CellCalls, ReadError> {
     let (n, ploidy) = haps.dim();
     let n_work = n * ploidy;
@@ -167,6 +174,7 @@ pub(crate) fn query_cells(
             ilen: vec![],
             allele_offsets: vec![0],
             alleles: vec![],
+            fields: fields.iter().map(|_| (0, vec![])).collect(),
             spans: vec![(0, 0); n_work],
         });
     };
@@ -176,7 +184,7 @@ pub(crate) fn query_cells(
     let cells: Vec<(u32, u32)> = (0..n_work)
         .map(|k| ((k / ploidy) as u32, haps[[k / ploidy, k % ploidy]]))
         .collect();
-    let out = reader.query_batch_overlap(&cells, &qregions, false, &[], Overlap::Variant)?;
+    let out = reader.query_batch_overlap(&cells, &qregions, false, fields, Overlap::Variant)?;
     let c = out.calls;
     let spans = (0..n_work)
         .map(|k| {
@@ -196,6 +204,7 @@ pub(crate) fn query_cells(
         ilen: c.ilen,
         allele_offsets: c.allele_offsets,
         alleles: c.alleles,
+        fields: c.fields,
         spans,
     })
 }
@@ -388,7 +397,7 @@ fn reconstruct_cells_into(
     chunks: Vec<(usize, &mut [u8])>,
 ) -> Result<(), ReconError> {
     let ploidy = haps.ncols();
-    let calls = query_cells(reader, windows, haps).map_err(|e| ReconError::Read(e.to_string()))?;
+    let calls = query_cells(reader, windows, haps, &[]).map_err(|e| ReconError::Read(e.to_string()))?;
     if let (Some(k), Some(ko)) = (keep.as_ref(), keep_offsets.as_ref()) {
         for (w, &(_, n_kept)) in calls.spans.iter().enumerate() {
             let (s, e) = (ko[w], ko[w + 1]);

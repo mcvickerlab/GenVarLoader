@@ -3220,6 +3220,130 @@ fn svar3_recon_err(
     }
 }
 
+/// Flat variant records of every `(row, ploid)` cell of an SVAR3 store (see
+/// `svar3::variants::cell_variants`): exactly the calls the haplotype path
+/// consumes for the cell. `contig=None` means the store has no such contig, so
+/// every cell is empty.
+///
+/// `windows` is `(n, 3)` `(fetch_start, walk_end, fetch_end)`; `haps` is
+/// `(n, P)` store hap indices; `fields` are stored field names (see
+/// `Svar3Store.fields()`); `ref_` / `ref_offsets` (`(2,)`, `[start, end)` of the
+/// contig in `ref_`) are the contig's reference, whose base at `pos` is a pure
+/// deletion's ALT (the anchor). Returns a dict of `cell_offsets` (int64,
+/// `n * P + 1`), `pos`, `ilen` (int32), `alt_offsets` (int64), `alt` (uint8),
+/// and `field:<name>` (uint8 raw little-endian values) per requested field.
+#[pyfunction]
+#[pyo3(signature = (store, contig, windows, haps, fields, ref_, ref_offsets, parallel))]
+#[allow(clippy::too_many_arguments)]
+pub fn svar3_variants<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar3::store::Svar3Store>,
+    contig: Option<&str>,
+    windows: PyReadonlyArray2<i32>,
+    haps: PyReadonlyArray2<u32>,
+    fields: Vec<String>,
+    ref_: PyReadonlyArray1<u8>,
+    ref_offsets: PyReadonlyArray1<i64>,
+    parallel: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    use pyo3::exceptions::{PyIOError, PyValueError};
+    let windows_a = windows.as_array();
+    let haps_a = haps.as_array();
+    check_svar3_windows(windows_a, haps_a)?;
+    let ref_s = ref_.as_slice()?;
+    let ro = ref_offsets.as_slice()?;
+    let contig_ref = match *ro {
+        [s, e] if 0 <= s && s <= e && e as usize <= ref_s.len() => &ref_s[s as usize..e as usize],
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "ref_offsets must be (2,) [start, end) of the contig in ref_ (len {}), got {ro:?}",
+                ref_s.len()
+            )))
+        }
+    };
+    let field_idx = crate::svar3::variants::resolve_fields(&store.meta().fields, &fields)
+        .map_err(PyValueError::new_err)?;
+    let reader = svar3_reader(&store, contig, haps_a)?;
+    let v = py
+        .detach(|| {
+            crate::svar3::with_parallelism(parallel, || {
+                crate::svar3::variants::cell_variants(
+                    reader, windows_a, haps_a, &field_idx, contig_ref, parallel,
+                )
+            })
+        })?
+        .map_err(|e| {
+            PyIOError::new_err(format!("svar3_variants {}: {e}", contig.unwrap_or("<none>")))
+        })?;
+    let d = PyDict::new(py);
+    d.set_item("cell_offsets", v.cell_offsets.into_pyarray(py))?;
+    d.set_item("pos", v.pos.into_pyarray(py))?;
+    d.set_item("ilen", v.ilen.into_pyarray(py))?;
+    d.set_item("alt_offsets", v.alt_offsets.into_pyarray(py))?;
+    d.set_item("alt", v.alt.into_pyarray(py))?;
+    for (name, vals) in fields.iter().zip(v.fields) {
+        d.set_item(format!("field:{name}"), vals.into_pyarray(py))?;
+    }
+    Ok(d)
+}
+
+/// `(n_calls, ref_span, alt_bytes)`, each `(n, P)` int64, of the records
+/// `svar3_variants` returns for the same inputs, without building them (see
+/// `svar3::variants::cell_variant_sizes`). `ref_span` sums `1 + max(-ilen, 0)`;
+/// `alt_bytes` counts a pure deletion's anchor as 1 byte.
+#[pyfunction]
+#[pyo3(signature = (store, contig, windows, haps, parallel))]
+#[allow(clippy::type_complexity)]
+pub fn svar3_variant_sizes<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar3::store::Svar3Store>,
+    contig: Option<&str>,
+    windows: PyReadonlyArray2<i32>,
+    haps: PyReadonlyArray2<u32>,
+    parallel: bool,
+) -> PyResult<(
+    Bound<'py, PyArray2<i64>>,
+    Bound<'py, PyArray2<i64>>,
+    Bound<'py, PyArray2<i64>>,
+)> {
+    let windows_a = windows.as_array();
+    let haps_a = haps.as_array();
+    check_svar3_windows(windows_a, haps_a)?;
+    let reader = svar3_reader(&store, contig, haps_a)?;
+    let s = py
+        .detach(|| {
+            crate::svar3::with_parallelism(parallel, || {
+                crate::svar3::variants::cell_variant_sizes(reader, windows_a, haps_a, parallel)
+            })
+        })?
+        .map_err(|e| {
+            pyo3::exceptions::PyIOError::new_err(format!(
+                "svar3_variant_sizes {}: {e}",
+                contig.unwrap_or("<none>")
+            ))
+        })?;
+    Ok((
+        s.n_calls.into_pyarray(py),
+        s.ref_span.into_pyarray(py),
+        s.alt_bytes.into_pyarray(py),
+    ))
+}
+
+/// Raise `ValueError` unless `windows` is `(n, 3)` with `n = haps.shape[0]`.
+fn check_svar3_windows(
+    windows: numpy::ndarray::ArrayView2<i32>,
+    haps: numpy::ndarray::ArrayView2<u32>,
+) -> PyResult<()> {
+    if windows.dim() != (haps.nrows(), 3) {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "windows must be (n, 3) with n = haps.shape[0] = {}, got {:?}",
+            haps.nrows(),
+            windows.dim()
+        )));
+    }
+    Ok(())
+}
+
 /// Plan unspliced SVAR3 haplotypes as copy segments for a GPU gather (see
 /// `svar3::plan::plan_haplotypes`). Executing the plan reproduces
 /// `reconstruct_haplotypes_from_svar3` byte for byte.
