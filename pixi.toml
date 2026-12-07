@@ -5,13 +5,13 @@ platforms = ["linux-64", "osx-arm64"]
 
 [environments]
 default = { features = ["default", "pytorch-cpu", "py310"] }
-dev = { features = ["svar3-test", "basenji2", "py310"] }
+dev = { features = ["basenji2", "py310"] }
 docs = { features = ["docs", "pytorch-cpu", "basenji2", "py312"] }
 docs-gpu = { features = ["docs", "pytorch-gpu", "basenji2", "py312"] }
-py310 = { features = ["svar3-test", "pytorch-cpu", "py310"] }
-py311 = { features = ["svar3-test", "pytorch-cpu", "py311"] }
-py312 = { features = ["svar3-test", "pytorch-cpu", "py312"] }
-py313 = { features = ["svar3-test", "pytorch-cpu", "py313"] }
+py310 = { features = ["pytorch-cpu", "py310"] }
+py311 = { features = ["pytorch-cpu", "py311"] }
+py312 = { features = ["pytorch-cpu", "py312"] }
+py313 = { features = ["pytorch-cpu", "py313"] }
 no-torch = { features = ["py310"], no-default-feature = true }
 notebook = { features = ["notebook", "py310"] }
 splice = { features = ["notebook", "basenji2", "py310", "splice"] }
@@ -88,26 +88,6 @@ torch = { version = ">=2,<3", index = "https://download.pytorch.org/whl/cu126" }
 [feature.basenji2.target.linux-64.pypi-dependencies]
 basenji2-pytorch = ">=0.1.2"
 
-# Test-only (dev + the py31x CI envs): genoray from the same git rev as the
-# Cargo.toml pin, so tests can build `.svar3` stores with
-# `genoray.SparseVar3.from_vcf`. Source build (maturin; needs Rust + libclang for
-# hts-sys). gvl's runtime path reads `.svar3` through its own compiled Rust core,
-# so the runtime requirement stays genoray>=6.0.1,<7.
-[feature.svar3-test.dependencies]
-# Toolchain for the genoray source build below (mirrors genoray's own pixi.toml):
-# cxx-compiler builds vendored htslib (hts-sys); clangdev provides libclang for
-# rust-htslib's bindgen. Keep clangdev at 18: newer majors emit struct layouts
-# rust-htslib 1.0 does not match.
-cxx-compiler = "*"
-clangdev = "18.*"
-zlib = "*"
-
-[feature.svar3-test.activation.env]
-LIBCLANG_PATH = "$CONDA_PREFIX/lib"
-
-[feature.svar3-test.pypi-dependencies]
-genoray = { git = "https://github.com/d-laub/genoray", rev = "d6b4fc6f9284bdfdd6740b718bf4b6290a9f1be4" }
-
 [feature.py310.dependencies]
 python = "3.10.*"
 numpy = "1.26.*"
@@ -127,8 +107,10 @@ seqpro = "==0.23.0"
 # SparseVar2._find_ranges_chunked_sparse, the sparse chunked range API
 # _write_from_svar2 consumes (gvl#405), and the keyword-only, struct-grouped
 # _core pipeline entry points the test fixtures call (d-laub/genoray#153, #200).
-# 6.0.1 is the first release that allows seqpro 0.23. Mirrors the pyproject range.
-genoray = ">=6.0.1,<7"
+# 6.2.0 ships SparseVar3 (the test fixtures build `.svar3` stores with
+# SparseVar3.from_vcf), the SVAR3 site-id batch query, and the SVAR1 batch
+# range fix (d-laub/genoray#233). Mirrors the pyproject range.
+genoray = ">=6.2.0,<7"
 polars = "==1.37.1"
 loguru = "*"
 natsort = "*"

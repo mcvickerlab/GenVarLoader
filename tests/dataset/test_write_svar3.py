@@ -333,12 +333,12 @@ _TIE_SEED = 0
 def test_write_svar3_matches_per_region_svar1(tmp_path: Path):
     """40 random regions, several sharing their first overlapping variant.
 
-    SVAR1's batch kernel (genoray `_find_starts_ends_with_length`) re-sorts
-    regions with numba's unstable `np.argsort` on that variant index, so with
-    ties (and more than 16 regions) it can pair one region's start/end with
-    another's slot and swap their extensions. SVAR3 computes each region
-    independently, so the oracle here is SVAR1 run one region at a time, which
-    agrees with batch SVAR1 whenever there are no such ties.
+    Before genoray 6.2.0, SVAR1's batch kernel (`_find_starts_ends_with_length`)
+    re-sorted regions with numba's unstable `np.argsort` on that variant index,
+    so with ties (and more than 16 regions) it could pair one region's start/end
+    with another's slot and swap their extensions (d-laub/genoray#233). SVAR3
+    computes each region independently, so the oracle here is SVAR1 run one
+    region at a time, which does not depend on that fix.
     """
     from genoray import SparseVar
 
