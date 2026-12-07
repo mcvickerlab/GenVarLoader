@@ -325,8 +325,11 @@ class Dataset:
                 *whether* to parallelize, not how many threads to use -- the worker
                 count is fixed at import from ``GVL_NUM_THREADS``, because rayon reads
                 it when its global pool initializes. In a forked process, such as a
-                worker of :meth:`to_dataloader` with ``num_workers > 0``, reads are always
-                serial whatever this setting: rayon's thread pool does not survive a fork.
+                worker of :meth:`to_dataloader` with ``num_workers > 0``, GVL's own Rust
+                kernels, SVAR3 reads, and the padding and reverse-complement of sequence
+                outputs run serially whatever this setting, because rayon's thread pool
+                does not survive a fork. Some third-party kernels can still go parallel
+                there (see the FAQ); ``num_workers=0`` is always safe.
 
         Raises:
             ValueError: If ``parallel`` is not :code:`True`, :code:`False`, or :code:`"auto"`.

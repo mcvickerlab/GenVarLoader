@@ -217,6 +217,8 @@ def should_parallelize(total_bytes: int) -> bool:
     In a forked child (see :data:`_FORKED`) the answer is always False, even
     under an explicit ``parallel=True``: rayon's pool may be unusable there, and
     a fork-start DataLoader already parallelizes across its worker processes.
+    Only kernels that take this answer as their ``parallel`` flag are covered:
+    genoray's SVAR2 gather and some seqpro ragged ops decide on their own.
     """
     if _FORKED:
         return False

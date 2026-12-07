@@ -599,33 +599,46 @@ import sys
 import numpy as np
 import genvarloader as gvl
 
-path, ref, worker_parallel = sys.argv[1], sys.argv[2], sys.argv[3]
+path, ref, length = sys.argv[1], sys.argv[2], sys.argv[3]
+length = int(length) if length.isdigit() else length
 ds = (
     gvl.Dataset.open(path, reference=ref, deterministic=True)
     .with_seqs("haplotypes")
-    .with_len(50)
+    .with_len(length)
 )
+# A parallel read in the parent starts rayon's global pools (GVL's, and
+# seqpro-core's for a variable-length read) before the workers fork.
 want = ds.with_settings(parallel=True)[:, :]
-ds = ds.with_settings(parallel=True if worker_parallel == "True" else "auto")
-dl = ds.to_dataloader(batch_size=4, num_workers=2, collate_fn=np.stack)
-got = np.concatenate(list(dl))
-np.testing.assert_array_equal(got, want.reshape(-1, *want.shape[2:]))
+want = want.reshape(-1, *want.shape[2:])
+dl = ds.with_settings(parallel=True).to_dataloader(
+    batch_size=4, num_workers=2, collate_fn=list
+)
+got = [item for batch in dl for item in batch]
+assert len(got) == len(want)
+for g, w in zip(got, want):
+    # Variable-length items are padded per item; the parent's read is padded
+    # to the longest item, with b"N".
+    n = g.shape[-1]
+    np.testing.assert_array_equal(g, w[..., :n])
+    assert (w[..., n:] == b"N").all()
 print("OK", len(got))
 """
 
 
-@pytest.mark.parametrize("worker_parallel", [True, "auto"])
-def test_svar3_dataloader_workers_after_parallel_parent_read(
-    written, src, worker_parallel
-):
-    """Forked DataLoader workers read after the parent ran a parallel read."""
+@pytest.mark.parametrize("length", [50, "variable"])
+def test_svar3_dataloader_workers_after_parallel_parent_read(written, src, length):
+    """Forked DataLoader workers read after the parent ran a parallel read.
+
+    ``"variable"`` pads each item through seqpro-core's ``to_padded`` kernel,
+    which always uses rayon; it must run on a private pool in the workers.
+    """
     pytest.importorskip("torch")
     _, ref = src
     _, p3 = written
     # Own session, so a hang can be cleaned up as a group: hung workers would
     # otherwise outlive the killed script.
     proc = subprocess.Popen(
-        [sys.executable, "-c", _FORK_SCRIPT, str(p3), str(ref), str(worker_parallel)],
+        [sys.executable, "-c", _FORK_SCRIPT, str(p3), str(ref), str(length)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

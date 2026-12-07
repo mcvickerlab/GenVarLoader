@@ -85,7 +85,14 @@ ds = ds.with_settings(parallel=False)   # True | False | "auto"
 
 **An explicit `True`/`False` beats `GVL_FORCE_PARALLEL`.** Precedence is *explicit setting > environment > size gate*, so a script that says `parallel=False` runs serial no matter what the environment says. Datasets that never set it stay on `"auto"` and behave exactly as before.
 
-The setting is per-dataset and travels with it, including into dataloader worker processes. One exception: in a **forked** process, such as a worker of `ds.to_dataloader(num_workers=...)` under the default fork start method, reads are always serial, whatever the setting or `GVL_FORCE_PARALLEL`. Rayon's thread pool does not survive a fork, so a parallel read in a forked worker could hang; the worker processes already supply the parallelism.
+The setting is per-dataset and travels with it, including into dataloader worker processes. One exception: in a **forked** process, such as a worker of `ds.to_dataloader(num_workers=...)` under the default fork start method, gvl's own Rust kernels, SVAR3 reads, and the padding and reverse-complement of sequence outputs run serially, whatever the setting or `GVL_FORCE_PARALLEL`. Rayon's thread pool does not survive a fork, so a parallel call in a forked worker could hang; the worker processes already supply the parallelism.
+
+A few kernels outside gvl's control can still go parallel in a forked worker:
+
+- genoray's SVAR2 batch gather, on large batches (it applies its own size gate).
+- seqpro's ragged `concatenate`, used when variant outputs fill empty groups, and seqpro's `to_packed` on buffers over 4 MB.
+
+If workers hang in one of those, use `num_workers=0` (gvl's reads are already multithreaded) or a spawn start method.
 
 ```{note}
 This governs *whether* to parallelize, not how many threads to use. The worker count is fixed at import from `GVL_NUM_THREADS`, because rayon reads it when its global thread pool initializes — so it cannot be varied per dataset.
