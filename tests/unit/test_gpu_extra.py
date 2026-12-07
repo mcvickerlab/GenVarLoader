@@ -3,7 +3,7 @@
 Lives in ``tests/unit`` (no torch/triton needed): ``importlib.util.find_spec`` is
 patched to report torch and triton missing, and every device entry point must
 fail at setting time with a message naming ``genvarloader[gpu]``. A
-``build="deferred"`` payload alone needs neither and must keep working.
+``deferred=True`` payload alone needs neither and must keep working.
 """
 
 import importlib.util
@@ -51,15 +51,20 @@ def test_var_window_opt_device(no_gpu_extra):
         _opt(device="cuda")
 
 
-def test_flank_device(no_gpu_extra, ds):
+def test_variants_opt_device(no_gpu_extra):
     with pytest.raises(ImportError, match=_MSG):
-        ds.with_seqs("variants").with_settings(
-            flank_length=4, token_alphabet="ACGT", unknown_token=4, flank_device="cuda"
+        gvl.VariantsOpt(
+            flank_length=4, token_alphabet="ACGT", unknown_token=4, device="cuda"
         )
 
 
+def test_hap_opt_device(no_gpu_extra):
+    with pytest.raises(ImportError, match=_MSG):
+        gvl.HapOpt(device="cuda")
+
+
 def test_to_dataloader_device(no_gpu_extra, ds):
-    d = ds.with_seqs("variant-windows", _opt())
+    d = ds.with_seqs(_opt())
     with pytest.raises(ImportError, match=_MSG):
         d.to_dataloader(device="cuda")
 
@@ -74,8 +79,8 @@ def test_gpu_reference_entry_points(no_gpu_extra, reference):
 
 
 def test_build_windows_entry_points(no_gpu_extra, ds):
-    pay = ds.with_seqs("variant-windows", _opt(build="deferred"))[:, :]
-    # build="deferred" alone is numpy-only and must not need the extra.
+    pay = ds.with_seqs(_opt(deferred=True))[:, :]
+    # deferred=True alone is numpy-only and must not need the extra.
     assert isinstance(pay, WindowPayload)
     with pytest.raises(ImportError, match=_MSG):
         pay.to_device(None)

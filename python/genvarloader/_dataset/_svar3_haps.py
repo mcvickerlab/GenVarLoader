@@ -10,13 +10,14 @@ feeds the calls to the shared Rust reconstruct kernel.
 Output is byte-identical to SVAR1 over the same data. For that the kernel gets
 the calls SVAR1 would have *stored* for the region, not just the ones in the
 read window: see ``src/svar3/reconstruct.rs``. Each query therefore carries a
-``windows`` row ``(stored start, walk end, stored extended end)`` built at open
-from ``regions.npy`` and the input regions.
+``windows`` row ``(fetch_start, walk_end, fetch_end)`` (:meth:`Svar3Haps._windows_for`):
+built at open from ``regions.npy`` and the input regions for a written dataset,
+or per batch when no ``fetch_end`` is stored.
 
 Supported: ``with_seqs("haplotypes")`` / ``"reference"`` with any output length,
 jitter, ``deterministic`` and ``rc_neg``, and spliced haplotypes
-(``splice_info``). With ``with_settings(hap_build="deferred")`` (or a
-``hap_device``) haplotypes come back as a :class:`HapPayload` planned by the
+(``splice_info``). With ``with_seqs(HapOpt(deferred=True))`` (or a
+``HapOpt(device=...)``) haplotypes come back as a :class:`HapPayload` planned by the
 same Rust core (``plan_svar3_haplotype_segments``) instead of bytes. Everything else (annotated haps, variants and variant
 windows, haplotype-realigned tracks, ``min_af``/``max_af``, ``var_fields``, the
 exonic filter) raises ``NotImplementedError``.
@@ -25,7 +26,7 @@ exonic filter) raises ``NotImplementedError``.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn, cast
 
@@ -45,10 +46,12 @@ from ..genvarloader import (
     plan_svar3_haplotype_segments,
     reconstruct_haplotypes_from_svar3,
     reconstruct_haplotypes_spliced_from_svar3,
+    svar3_fetch_ends_rows,
     svar3_hap_diffs,
 )
 from ._flat_variants import _FlatVariantWindows
 from ._haps import _H, Haps
+from ._options import HapOpt
 from ._protocol import TrackRealigner
 from ._rag_variants import RaggedVariants
 from ._reference import Reference
@@ -59,6 +62,11 @@ if TYPE_CHECKING:
 
 
 _DEFAULT_VAR_FIELDS = ["alt", "ilen", "start"]
+
+
+def _unpickle_svar3_haps(cls: type["Svar3Haps"], state: dict) -> "Svar3Haps":
+    """Rebuild a pickled :class:`Svar3Haps` on a freshly opened store."""
+    return cls(store=Svar3Store(str(state["store_path"])), **state)
 
 
 def _unsupported(what: str) -> NoReturn:
@@ -82,21 +90,51 @@ class Svar3Haps(Haps[_H]):
     contig, so every haplotype on it is the reference."""
     sample_haps: NDArray[np.uint32]
     """``(S, P)`` store haplotype index of each dataset sample's ploids."""
-    windows: NDArray[np.int32]
-    """``(R, 3)`` per-region ``(stored start, walk end, stored extended end)``,
-    i.e. ``(start - max_jitter, end + max_jitter, extended end)``."""
+    input_regions: NDArray[np.int32]
+    """``(R, 3)`` sorted input regions ``(contig, start, end)``, without jitter."""
+    max_jitter: int
+    """The dataset's max_jitter."""
+    windows: NDArray[np.int32] | None
+    """``(R, 3)`` per-region ``(fetch_start, walk_end, fetch_end)``, i.e.
+    ``(start - max_jitter, end + max_jitter, svar3_fetch_ends(...))`` (from
+    ``regions.npy``), or None to compute them per batch (:meth:`_windows_for`).
+
+    ``fetch_end`` is a store query bound only; it never changes output.
+    Per-haplotype truncation is ``walk_keep_len``."""
     ploidy: int
     """The store's ploidy (backs :attr:`stored_ploidy`)."""
+    hap_opt: HapOpt = field(default_factory=HapOpt)
+    """How haplotypes are built (CPU, deferred ``HapPayload`` or on a device) and
+    whether they are translated. Set via ``with_seqs(HapOpt(...))``; the single
+    source of truth for the eager / deferred / device / translate paths."""
     _ds_to_store: list[str | None] = field(init=False)
     """``ds_contigs`` mapped through :attr:`contig_map`, parallel to ``ds_contigs``."""
 
     def __post_init__(self):
-        R, S = len(self.windows), len(self.sample_haps)
+        R, S = len(self.input_regions), len(self.sample_haps)
         # SVAR3 cannot count variants without querying; mirror SVAR2's zero-stride
         # placeholder (shape is what callers read).
         self.n_variants = np.broadcast_to(np.zeros((), np.int32), (R, S, self.ploidy))
         self.available_var_fields = list(_DEFAULT_VAR_FIELDS)
         self._ds_to_store = [self.contig_map.get(c) for c in self.ds_contigs]
+
+    def __reduce__(self):
+        """Pickle every init field but :attr:`store`; unpickling reopens the store.
+
+        The Rust store handle cannot be pickled (nor shared across processes):
+        spawned DataLoader workers get a fresh ``Svar3Store(store_path)``.
+        """
+        state = {
+            f.name: getattr(self, f.name)
+            for f in fields(self)
+            if f.init and f.name != "store"
+        }
+        return (_unpickle_svar3_haps, (type(self), state))
+
+    @property
+    def hap_deferred(self) -> bool:
+        """Whether :attr:`hap_opt` builds haplotypes as a ``HapPayload`` (deferred or on a device)."""
+        return self.hap_opt.on_device
 
     # ---- backend-agnostic query surface (see Haps) ----
 
@@ -230,26 +268,12 @@ class Svar3Haps(Haps[_H]):
             raise ValueError(
                 f"svar3_meta.json ploidy ({meta['ploidy']}) != dataset ploidy ({ploidy})."
             )
-        store_samples: list[str] = meta["store_samples"]
-        s2i = {s: i for i, s in enumerate(store_samples)}
-        if missing := [s for s in samples if s not in s2i]:
-            raise ValueError(f"Samples {missing} not found in svar3_meta.json.")
-        s_idx = np.array([s2i[s] for s in samples], np.uint32)
-        sample_haps = s_idx[:, None] * np.uint32(ploidy) + np.arange(
-            ploidy, dtype=np.uint32
-        )
 
         store_path = _resolve_svar3(path, svar3_link, svar3_override)
         # One handle on every store contig (readers open lazily) serves both the
         # fingerprint check and the reads.
         store = Svar3Store(str(store_path))
         _verify_svar3_fingerprint(store_path, svar3_link, store)
-        contig_map: dict[str, str] = dict(meta["contig_map"])
-        if missing_c := sorted(set(contig_map.values()) - set(store.store_contigs())):
-            raise ValueError(
-                f"The .svar3 store at {store_path} lacks contigs {missing_c} that this"
-                " dataset was written against. Re-run `gvl.write` against this store."
-            )
 
         stored = np.load(path / "regions.npy")
         regions = np.asarray(regions, np.int32)
@@ -260,6 +284,95 @@ class Svar3Haps(Haps[_H]):
         windows = np.stack(
             [stored[:, 1], regions[:, 2] + max_jitter, stored[:, 2]], axis=1
         ).astype(np.int32)
+
+        return cls.from_store(
+            path=path,
+            store=store,
+            store_path=store_path,
+            store_samples=meta["store_samples"],
+            contig_map=dict(meta["contig_map"]),
+            reference=reference,
+            samples=samples,
+            ploidy=ploidy,
+            contigs=contigs,
+            regions=regions,
+            windows=windows,
+            kind=kind,
+            min_af=min_af,
+            max_af=max_af,
+            max_jitter=max_jitter,
+            missing_contigs_hint="Re-run `gvl.write` against this store.",
+        )
+
+    @classmethod
+    def from_store(
+        cls,
+        *,
+        path: Path,
+        store: "Svar3Store",
+        store_path: Path,
+        store_samples: list[str],
+        contig_map: dict[str, str],
+        reference: Reference | None,
+        samples: list[str],
+        ploidy: int,
+        contigs: list[str],
+        regions: NDArray[np.int32],
+        windows: NDArray[np.int32] | None,
+        kind: type = RaggedVariants,
+        min_af: float | None = None,
+        max_af: float | None = None,
+        max_jitter: int = 0,
+        missing_contigs_hint: str = "",
+    ) -> "Svar3Haps":
+        """Build the reconstructor from an open store and its computed metadata.
+
+        Shared by :meth:`from_path` (metadata read from ``svar3_meta.json``) and
+        :meth:`Dataset.from_svar3 <genvarloader.Dataset.from_svar3>` (metadata
+        computed from the store and the regions).
+
+        Args:
+            path: The dataset path (the dataset directory, or the store itself
+                for a write-free dataset).
+            store: Query handle on the ``.svar3`` store.
+            store_path: The store directory.
+            store_samples: The store's sample names, in store order.
+            contig_map: Dataset contig -> store contig.
+            reference: The reference genome, if any.
+            samples: The dataset's samples, in dataset order.
+            ploidy: The store's ploidy.
+            contigs: The dataset's contigs.
+            regions: ``(R, 3)`` sorted input regions ``(contig, start, end)``.
+            windows: ``(R, 3)`` stored fetch windows, or None to compute them per
+                batch.
+            kind: The initial output kind.
+            min_af: Must be None (checked on read).
+            max_af: Must be None (checked on read).
+            max_jitter: The dataset's max_jitter.
+            missing_contigs_hint: Appended to the missing-contigs error.
+
+        Returns:
+            The reconstructor.
+
+        Raises:
+            ValueError: A sample is not in the store, or ``contig_map`` names a
+                contig the store lacks.
+        """
+        s2i = {s: i for i, s in enumerate(store_samples)}
+        if missing := [s for s in samples if s not in s2i]:
+            raise ValueError(
+                f"Samples {missing} not found in the .svar3 store at {store_path}."
+            )
+        s_idx = np.array([s2i[s] for s in samples], np.uint32)
+        sample_haps = s_idx[:, None] * np.uint32(ploidy) + np.arange(
+            ploidy, dtype=np.uint32
+        )
+
+        if missing_c := sorted(set(contig_map.values()) - set(store.store_contigs())):
+            raise ValueError(
+                f"The .svar3 store at {store_path} lacks contigs {missing_c} that this"
+                f" dataset was written against. {missing_contigs_hint}".rstrip()
+            )
 
         return cls(
             path=path,
@@ -273,7 +386,11 @@ class Svar3Haps(Haps[_H]):
             ds_contigs=list(contigs),
             contig_map=contig_map,
             sample_haps=np.ascontiguousarray(sample_haps, np.uint32),
-            windows=np.ascontiguousarray(windows, np.int32),
+            input_regions=np.ascontiguousarray(regions, np.int32),
+            max_jitter=max_jitter,
+            windows=None
+            if windows is None
+            else np.ascontiguousarray(windows, np.int32),
             ploidy=ploidy,
         )
 
@@ -294,8 +411,8 @@ class Svar3Haps(Haps[_H]):
     ) -> _H:
         if self.reference is None:
             raise ValueError(
-                "SVAR3 (.svar3) datasets need reference= at Dataset.open (only"
-                " haplotype output is supported)."
+                "SVAR3 (.svar3) datasets need reference= at Dataset.open or"
+                " Dataset.from_svar3 (only haplotype output is supported)."
             )
         if issubclass(self.kind, (RaggedVariants, _FlatVariantWindows)):
             _unsupported("with_seqs('variants') / 'variant-windows'")
@@ -333,9 +450,58 @@ class Svar3Haps(Haps[_H]):
         self, idx: NDArray[np.integer]
     ) -> tuple[NDArray[np.intp], NDArray[np.uint32]]:
         """Region index ``(b,)`` and store haplotypes ``(b, P)`` of each query."""
-        R, S = len(self.windows), len(self.sample_haps)
+        R, S = len(self.input_regions), len(self.sample_haps)
         r_q, s_q = np.unravel_index(np.asarray(idx, np.intp), (R, S))
         return r_q, self.sample_haps[s_q]
+
+    def _windows_for(
+        self, r_q: NDArray[np.intp], cells_haps: NDArray[np.uint32]
+    ) -> NDArray[np.int32]:
+        """``(b, 3)`` ``(fetch_start, walk_end, fetch_end)`` rows of regions ``r_q``.
+
+        The stored rows when :attr:`windows` is set. Otherwise ``fetch_end`` is
+        computed with ``svar3_fetch_ends_rows`` from the same jittered
+        start/end ``_write_from_svar3`` uses, each query over just its own
+        haplotypes (its row of ``cells_haps``): ``b * P`` haplotype walks that
+        read only the tiles they touch, with no contig-wide site table. It is
+        past every call the reconstruct walk keeps for those haplotypes, and
+        may differ from the write-time value (see ``src/svar3/extend.rs``). A
+        region on a contig the store lacks gets ``fetch_end = walk_end``
+        (nothing is queried for it).
+
+        Args:
+            r_q: ``(b,)`` region index of each query.
+            cells_haps: ``(b, P)`` store haplotypes of each query.
+
+        Returns:
+            The ``(b, 3)`` int32 rows, C-contiguous.
+        """
+        r_q = np.asarray(r_q, np.intp)
+        if self.windows is not None:
+            return np.ascontiguousarray(self.windows[r_q], np.int32)
+        reg = self.input_regions[r_q]
+        mj = self.max_jitter
+        out = np.empty((len(r_q), 3), np.int32)
+        out[:, 0] = reg[:, 1] - mj
+        out[:, 1] = reg[:, 2] + mj
+        out[:, 2] = out[:, 1]
+        for ci, qsel in self._contig_groups(reg):
+            contig = self._ds_to_store[ci]
+            if contig is None:
+                continue
+            starts = np.ascontiguousarray(out[qsel, 0])
+            ends = np.ascontiguousarray(out[qsel, 1])
+            haps = np.ascontiguousarray(cells_haps[qsel], np.uint32)
+            span = int((ends - starts).clip(min=0).sum())
+            out[qsel, 2] = svar3_fetch_ends_rows(
+                self.store,
+                contig,
+                starts,
+                ends,
+                haps,
+                should_parallelize(span * haps.shape[1]),
+            )
+        return out
 
     def _contig_groups(
         self, regions: NDArray[np.int32]
@@ -477,7 +643,7 @@ class Svar3Haps(Haps[_H]):
                     self.store,
                     self._ds_to_store[ci],
                     g_regions,
-                    np.ascontiguousarray(self.windows[r_q[qsel]], np.int32),
+                    self._windows_for(r_q[qsel], haps[qsel]),
                     np.ascontiguousarray(haps[qsel], np.uint32),
                     np.ascontiguousarray(shifts[qsel], np.int32),
                     g_off,
@@ -574,7 +740,7 @@ class Svar3Haps(Haps[_H]):
                     self.store,
                     self._ds_to_store[ci],
                     g_regions,
-                    np.ascontiguousarray(self.windows[r_q[qsel]], np.int32),
+                    self._windows_for(r_q[qsel], haps[qsel]),
                     np.ascontiguousarray(haps[qsel], np.uint32),
                     np.ascontiguousarray(shifts[qsel], np.int32),
                     ref_,
@@ -610,6 +776,7 @@ class Svar3Haps(Haps[_H]):
             contig_lengths=np.diff(ref.offsets),
             pad_char=int(ref.pad_char),
             group_offsets=group_offsets,
+            translate=self.hap_opt.translate,
         )
 
     def _payload(
@@ -650,13 +817,13 @@ class Svar3Haps(Haps[_H]):
         splice_plan: "SplicePlan",
         to_rc: "NDArray[np.bool_] | None",
     ) -> HapPayload:
-        """Plan spliced haplotypes as a per-transcript :class:`HapPayload`.
+        """Plan spliced haplotypes as a :class:`HapPayload`, one sequence per (transcript, sample, ploid).
 
         Mirrors :meth:`_reconstruct_spliced`: rows are planned unspliced (shifts
         are zero, as ``_getitem_spliced`` asserts ``jitter == 0`` and
         ``deterministic``), then gathered into the plan's permuted order, so row
         ``j`` is ``k = permutation[j]``. ``to_rc`` (per element, permuted order)
-        becomes the ``rc`` flags and ``group_offsets`` the per-transcript offsets.
+        becomes the ``rc`` flags and ``group_offsets`` the offsets of each (transcript, sample, ploid) spliced haplotype.
         """
         self._guard_unsupported()
         regions = np.asarray(regions, np.int32)
@@ -731,7 +898,7 @@ class Svar3Haps(Haps[_H]):
                 self.store,
                 self._ds_to_store[ci],
                 g_regions,
-                np.ascontiguousarray(self.windows[r_q[qsel]], np.int32),
+                self._windows_for(r_q[qsel], haps[qsel]),
                 np.ascontiguousarray(haps[qsel], np.uint32),
                 np.zeros((len(qsel), P), np.int32),
                 qsel.astype(np.int64),

@@ -335,15 +335,15 @@ class VarWindowOpt:
     variants within the queried region are applied; flank bases past the region
     edge stay reference. Not supported with ``unphased_union``.
 
-    ``build`` picks where the window tokens are assembled. ``"eager"`` (default)
-    builds them on the CPU. ``"deferred"`` makes ``ds[...]`` return a picklable,
-    CPU-only ``WindowPayload`` carrying the per-variant inputs instead, to be
-    finished on a device later; it needs neither torch nor triton and requires
-    ``with_output_format("flat")``. ``device`` (a device string such as
-    ``"cuda:0"``; a ``torch.device`` is stored as its ``str``) names the device to
-    build on; setting it raises ``ImportError`` right away if the ``gpu`` extra
-    (torch and triton) is not installed. Neither is supported with
-    ``flank_source="haplotype"``.
+    By default the window tokens are built on the CPU. ``device`` (a device string
+    such as ``"cuda:0"``; a ``torch.device`` is stored as its ``str``) builds them
+    on that device; setting it raises ``ImportError`` right away if the ``gpu``
+    extra (torch and triton) is not installed. ``deferred=True`` makes ``ds[...]``
+    return a picklable, CPU-only ``WindowPayload`` carrying the per-variant inputs
+    instead, to be finished on a device later; it needs neither torch nor triton.
+    ``deferred=True`` with a ``device`` raises ``ValueError``. Both require
+    ``with_output_format("flat")``, and neither is supported with
+    ``flank_source="haplotype"`` (``ValueError``).
     """
 
     flank_length: int
@@ -352,38 +352,24 @@ class VarWindowOpt:
     ref: Literal["window", "allele"] = "window"
     alt: Literal["window", "allele"] = "window"
     flank_source: Literal["reference", "haplotype"] = "reference"
-    build: Literal["eager", "deferred"] = "eager"
     device: str | None = None
+    deferred: bool = False
 
     def __post_init__(self) -> None:
-        if self.flank_source not in ("reference", "haplotype"):
-            raise ValueError(
-                f"flank_source must be 'reference' or 'haplotype', got {self.flank_source!r}"
-            )
-        if self.build not in ("eager", "deferred"):
-            raise ValueError(f"build must be 'eager' or 'deferred', got {self.build!r}")
-        if self.device is not None:
-            # Store as text so VarWindowOpt never needs torch (accepts torch.device).
-            object.__setattr__(self, "device", str(self.device))
-        if self.flank_source == "haplotype" and self.deferred:
-            raise NotImplementedError(
-                "flank_source='haplotype' is not supported with build='deferred' or"
-                " device=...; use the eager CPU path (build='eager', device=None)."
-            )
-        if self.device is not None:
-            from .._gpu._deps import _require_gpu_extra
-
-            _require_gpu_extra()
-        # Normalize to the raw byte alphabet so downstream consumers (e.g.
-        # ``build_token_lut``) only ever see ``bytes``.
-        object.__setattr__(
-            self, "token_alphabet", _normalize_token_alphabet(self.token_alphabet)
+        from ._options import (
+            _check_flank_source,
+            _normalize_alphabet,
+            _require_gpu_extra_for,
         )
 
+        _check_flank_source(self, "VarWindowOpt", "WindowPayload")
+        _require_gpu_extra_for(self)
+        _normalize_alphabet(self)
+
     @property
-    def deferred(self) -> bool:
-        """Whether the windows are built outside the CPU eager path (``build="deferred"`` or a ``device``)."""
-        return self.build == "deferred" or self.device is not None
+    def on_device(self) -> bool:
+        """Whether the windows are built outside the CPU eager path (``deferred`` or a ``device``)."""
+        return self.deferred or self.device is not None
 
 
 _WINDOW_FIELD_NAMES = ("ref_window", "alt_window", "ref", "alt")
@@ -1098,8 +1084,8 @@ def get_variants_flat(
         and opt is not None
     ):
         L = opt.flank_length
-        if opt.deferred:
-            # build="deferred" (or a device): hand back the per-variant inputs as a
+        if opt.on_device:
+            # deferred=True (or a device): hand back the per-variant inputs as a
             # CPU WindowPayload instead of assembling the windows here.
             return _windows_payload(
                 haps, opt, v_idxs, row_offsets, fields, regions, eff_ploidy,
@@ -1146,17 +1132,11 @@ def get_variants_flat(
         haps.flank_length and haps.token_lut is not None and regions is not None
     )
     L = haps.flank_length or 0
-    # flank_build="deferred" (or a flank_device): skip the flank tokens here and
+    # VariantsOpt(deferred=True / device=...): skip the flank tokens here and
     # return a CPU WindowPayload (kind="variants") carrying their inputs.
-    flank_deferred = want_flank and (
-        haps.flank_build == "deferred" or haps.flank_device is not None
-    )
+    # (VariantsOpt rejects flank_source="haplotype" with a deferred/device build.)
+    flank_deferred = want_flank and haps.flank_on_device
     if flank_deferred:
-        if haps.flank_source == "haplotype":
-            raise NotImplementedError(
-                "flank_source='haplotype' is not supported with flank_build='deferred'"
-                " or flank_device=...; use the eager CPU path."
-            )
         want_flank = False
     bufs = _assemble_variant_buffers_rust(
         0,  # variants mode

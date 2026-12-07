@@ -21,6 +21,7 @@ from numpy.typing import NDArray
 
 from ._indexing import DatasetIndexer
 from ._reconstruct import Haps, Ref, Svar1Haps, Tracks, _build_reconstructor
+from ._recipe import Svar3Recipe, WrittenRecipe
 from ._reference import Reference
 from ._utils import bed_to_regions
 from ._validate import validate_dataset
@@ -148,21 +149,7 @@ class OpenRequest:
         self, metadata: Metadata
     ) -> tuple[DatasetIndexer, pl.DataFrame, NDArray[np.int32]]:
         bed = pl.read_ipc(self.path / "input_regions.arrow")
-        if self.region_names is not None:
-            _region_names = bed[self.region_names].to_list()
-        else:
-            _region_names = None
-        r_idx_map = bed["r_idx_map"].to_numpy().astype(np.intp)
-        idxer = DatasetIndexer.from_region_and_sample_idxs(
-            r_idxs=r_idx_map,
-            s_idxs=np.arange(len(metadata.samples)),
-            samples=metadata.samples,
-            regions=_region_names,
-        )
-        bed = bed.drop("r_idx_map")
-        sorted_bed = sp.bed.sort(bed)
-        regions = bed_to_regions(sorted_bed, ContigNormalizer(metadata.contigs))
-        return idxer, bed, regions
+        return _indexer_from_bed(bed, metadata, self.region_names)
 
     def _resolve_reference(self, contigs: list[str]) -> Reference | None:
         if isinstance(self.reference, (str, Path)):
@@ -322,43 +309,139 @@ class OpenRequest:
         seqs_kind: SeqsKind,
         recon,
     ) -> RaggedDataset:
-        from ._impl import RaggedDataset
-
-        return RaggedDataset(
+        return _assemble(
             path=self.path,
-            output_length="ragged",
-            max_jitter=metadata.max_jitter,
+            metadata=metadata,
+            bed=bed,
+            regions=regions,
+            idxer=idxer,
+            seqs=seqs,
+            tracks=tracks,
+            seqs_kind=seqs_kind,
+            recon=recon,
             jitter=self.jitter,
-            contigs=metadata.contigs,
-            return_indices=False,
             rc_neg=self.rc_neg,
             deterministic=self.deterministic,
-            _idxer=idxer,
-            _sp_idxer=None,
-            _full_bed=bed,
-            _spliced_bed=None,
-            _full_regions=regions,
-            _seqs=seqs,
-            _tracks=tracks,
-            _seqs_kind=seqs_kind,
-            _recon=recon,
-            _rng=np.random.default_rng(self.rng),
+            rng=self.rng,
+            recipe=WrittenRecipe(
+                self.path,
+                svar3=_opt_path(self.svar3),
+                svar2=_opt_path(self.svar2),
+                svar=_opt_path(self.svar),
+                region_names=self.region_names,
+                # A list (as JSON configs give it) keeps the recipe hashable.
+                splice_info=tuple(self.splice_info)  # type: ignore[arg-type]
+                if isinstance(self.splice_info, list)
+                else self.splice_info,
+            ),
         )
 
     def _apply_post_settings(self, dataset: RaggedDataset) -> RaggedDataset:
-        if self.splice_info is None and self.var_filter is None:
-            return dataset
-        # splice_info is only valid with haplotypes/reference sequence types.
-        # If the dataset still has the default "variants" sequence type (i.e.
-        # the caller hasn't called with_seqs yet), promote to "haplotypes" so
-        # _check_valid_state() doesn't reject splice_info=... up front.
-        if (
-            self.splice_info is not None
-            and isinstance(dataset._seqs, Haps)
-            and dataset.sequence_type == "variants"
-        ):
-            dataset = dataset.with_seqs("haplotypes")
-        return dataset.with_settings(
-            splice_info=self.splice_info,
-            var_filter=self.var_filter,
-        )
+        return _post_settings(dataset, self.splice_info, self.var_filter)
+
+
+def _opt_path(p: str | Path | None) -> Path | None:
+    return None if p is None else Path(p)
+
+
+# ---- stages shared with ``Svar3OpenRequest`` (``_from_svar3.py``) ----
+
+
+def _indexer_from_bed(
+    bed: pl.DataFrame, metadata: Metadata, region_names: str | None
+) -> tuple[DatasetIndexer, pl.DataFrame, NDArray[np.int32]]:
+    """Build the indexer and sorted regions from the input regions.
+
+    Args:
+        bed: The input regions in input order, with an ``r_idx_map`` column
+            mapping each input row to its sorted row.
+        metadata: The dataset's metadata (samples and contigs).
+        region_names: The ``bed`` column holding region names, if any.
+
+    Returns:
+        The indexer, ``bed`` without ``r_idx_map``, and the ``(R, 4)`` sorted
+        regions.
+    """
+    _region_names = None if region_names is None else bed[region_names].to_list()
+    r_idx_map = bed["r_idx_map"].to_numpy().astype(np.intp)
+    idxer = DatasetIndexer.from_region_and_sample_idxs(
+        r_idxs=r_idx_map,
+        s_idxs=np.arange(len(metadata.samples)),
+        samples=metadata.samples,
+        regions=_region_names,
+    )
+    bed = bed.drop("r_idx_map")
+    sorted_bed = sp.bed.sort(bed)
+    regions = bed_to_regions(sorted_bed, ContigNormalizer(metadata.contigs))
+    return idxer, bed, regions
+
+
+def _assemble(
+    *,
+    path: Path,
+    metadata: Metadata,
+    bed: pl.DataFrame,
+    regions: NDArray[np.int32],
+    idxer: DatasetIndexer,
+    seqs: Haps | Ref | None,
+    tracks: Tracks | None,
+    seqs_kind: SeqsKind,
+    recon,
+    jitter: int,
+    rc_neg: bool,
+    deterministic: bool,
+    rng: int | np.random.Generator | None,
+    recipe: WrittenRecipe | Svar3Recipe,
+) -> RaggedDataset:
+    """Assemble the opened dataset (ragged output, no post settings).
+
+    Raises:
+        ValueError: If ``jitter`` is negative or above ``metadata.max_jitter``,
+            or ``metadata.max_jitter`` is negative.
+    """
+    from ._impl import RaggedDataset
+
+    dataset = RaggedDataset(
+        path=path,
+        output_length="ragged",
+        max_jitter=metadata.max_jitter,
+        jitter=jitter,
+        contigs=metadata.contigs,
+        return_indices=False,
+        rc_neg=rc_neg,
+        deterministic=deterministic,
+        _idxer=idxer,
+        _sp_idxer=None,
+        _full_bed=bed,
+        _spliced_bed=None,
+        _full_regions=regions,
+        _seqs=seqs,
+        _tracks=tracks,
+        _seqs_kind=seqs_kind,
+        _recon=recon,
+        _rng=np.random.default_rng(rng),
+        _recipe=recipe,
+    )
+    dataset._check_valid_state()
+    return dataset
+
+
+def _post_settings(
+    dataset: RaggedDataset,
+    splice_info: str | tuple[str, str] | None,
+    var_filter: Literal["exonic"] | None,
+) -> RaggedDataset:
+    """Apply the open-time ``splice_info`` / ``var_filter`` settings."""
+    if splice_info is None and var_filter is None:
+        return dataset
+    # splice_info is only valid with haplotypes/reference sequence types.
+    # If the dataset still has the default "variants" sequence type (i.e.
+    # the caller hasn't called with_seqs yet), promote to "haplotypes" so
+    # _check_valid_state() doesn't reject splice_info=... up front.
+    if (
+        splice_info is not None
+        and isinstance(dataset._seqs, Haps)
+        and dataset.sequence_type == "variants"
+    ):
+        dataset = dataset.with_seqs("haplotypes")
+    return dataset.with_settings(splice_info=splice_info, var_filter=var_filter)

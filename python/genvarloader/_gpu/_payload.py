@@ -26,8 +26,8 @@ class WindowPayload:
     """A picklable, CPU-only batch of per-variant inputs for building window tokens.
 
     Returned by ``ds[...]`` in place of the variant-window output when
-    ``VarWindowOpt(build="deferred")`` is set (``kind="windows"``), or in place of the
-    flat variants output when ``with_settings(flank_build="deferred")`` is set and
+    ``VarWindowOpt(deferred=True)`` is set (``kind="windows"``), or in place of the
+    flat variants output when ``VariantsOpt(deferred=True)`` is set and
     flank tokens are requested (``kind="variants"``). Every output offset is
     precomputed here, so finishing the build on a device needs no host sync.
 

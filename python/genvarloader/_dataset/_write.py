@@ -1171,6 +1171,28 @@ def _is_svar3(variants: object) -> bool:
     return isinstance(variants, SparseVar3)
 
 
+def _svar3_contig_map(bed: pl.DataFrame, store_contigs: list[str]) -> dict[str, str]:
+    """Map each BED contig name to its ``.svar3`` store contig.
+
+    The Rust store reader does no ``chr`` normalization, so BED names are mapped
+    once here. A BED contig with no store contig is left out: every haplotype on
+    it is the reference.
+
+    Args:
+        bed: Regions with a ``chrom`` column.
+        store_contigs: The store's contig names.
+
+    Returns:
+        BED contig -> store contig, for the BED contigs the store has.
+    """
+    contig_map: dict[str, str] = {}
+    for c in cast(list[str], bed["chrom"].unique(maintain_order=True).to_list()):
+        sc = normalize_contig_name(c, store_contigs)
+        if sc is not None:
+            contig_map[c] = sc
+    return contig_map
+
+
 def _write_from_svar3(
     path: Path,
     bed: pl.DataFrame,
@@ -1208,7 +1230,7 @@ def _write_from_svar3(
             "Use a .svar/VCF/PGEN source if you need un-extended haplotypes."
         )
 
-    from ..genvarloader import svar3_max_ends
+    from ..genvarloader import svar3_fetch_ends
 
     store_path = svar3.path
     store = svar3.store
@@ -1227,14 +1249,7 @@ def _write_from_svar3(
     s_idx = np.array([s2i_map[s] for s in samples], np.uint32)
     haps = (s_idx[:, None] * ploidy + np.arange(ploidy, dtype=np.uint32)).ravel()
 
-    dataset_contigs = cast(
-        list[str], bed["chrom"].unique(maintain_order=True).to_list()
-    )
-    contig_map: dict[str, str] = {}
-    for c in dataset_contigs:
-        sc = normalize_contig_name(c, store_contigs)
-        if sc is not None:
-            contig_map[c] = sc
+    contig_map = _svar3_contig_map(bed, store_contigs)
 
     required, optional = store.features()
 
@@ -1254,7 +1269,8 @@ def _write_from_svar3(
             f,
         )
 
-    max_ends = bed["chromEnd"].to_numpy().astype(np.int32, copy=True)
+    # The extended chromEnd is the store's fetch bound (``fetch_end``).
+    fetch_ends = bed["chromEnd"].to_numpy().astype(np.int32, copy=True)
     contig_offset = 0
     pbar = tqdm(total=bed.height, unit=" region")
     for (c,), df in bed.partition_by(
@@ -1266,7 +1282,7 @@ def _write_from_svar3(
             pbar.set_description(
                 f"Extending {df.height} regions on contig {c} from the svar3 store"
             )
-            max_ends[contig_offset : contig_offset + df.height] = svar3_max_ends(
+            fetch_ends[contig_offset : contig_offset + df.height] = svar3_fetch_ends(
                 store,
                 sc,
                 df["chromStart"].to_numpy().astype(np.int32),
@@ -1277,7 +1293,7 @@ def _write_from_svar3(
         pbar.update(df.height)
     pbar.close()
 
-    return bed.with_columns(chromEnd=pl.Series(max_ends)), make_svar3_link(
+    return bed.with_columns(chromEnd=pl.Series(fetch_ends)), make_svar3_link(
         path, store_path, store
     )
 

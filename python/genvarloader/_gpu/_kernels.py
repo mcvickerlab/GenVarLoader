@@ -10,7 +10,13 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-__all__ = ["_decode", "hap_gather_kernel", "ref_bytes_kernel", "window_tokens_kernel"]
+__all__ = [
+    "_decode",
+    "hap_gather_kernel",
+    "ref_bytes_kernel",
+    "translate_kernel",
+    "window_tokens_kernel",
+]
 
 # ``window_tokens_kernel`` output kinds.
 KIND_REF_WINDOW = 0
@@ -296,3 +302,51 @@ def hap_gather_kernel(
         tl.store(out_ptr + i, tok.to(out_ptr.dtype.element_ty), mask=lane)
     else:
         tl.store(out_ptr + i, byte, mask=lane)
+
+
+@triton.jit
+def _base_code(b):
+    """Map a nucleotide byte to 0..3 (A, C, G, T; case-insensitive), else -1."""
+    u = b.to(tl.int32) & 0xDF  # uppercase ASCII letters; only a/A map to 65, etc.
+    return tl.where(
+        u == 65,
+        0,
+        tl.where(u == 67, 1, tl.where(u == 71, 2, tl.where(u == 84, 3, -1))),
+    )
+
+
+@triton.jit
+def translate_kernel(
+    out_ptr,
+    seqs_ptr,
+    offsets_ptr,
+    aa_offsets_ptr,
+    rows_ptr,
+    lut_ptr,
+    n_rows,
+    n_codons_ub,
+    unk,
+    BLOCK: tl.constexpr,
+):
+    """Translate codon ``j`` of the flat output into ``out_ptr[j]``.
+
+    ``rows_ptr[j]`` is the row owning output codon ``j`` (from a search over
+    ``aa_offsets``), so every codon reads its three bytes from inside its own row.
+    Lanes at or past ``aa_offsets[n_rows]`` (the true codon count) are idle.
+    """
+    pid = tl.program_id(0)
+    j = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    total = tl.load(aa_offsets_ptr + n_rows)
+    lane = (j < n_codons_ub) & (j < total)
+    row = tl.load(rows_ptr + j, mask=lane, other=0)
+    start = tl.load(offsets_ptr + row, mask=lane, other=0)
+    a_start = tl.load(aa_offsets_ptr + row, mask=lane, other=0)
+    pos = start + 3 * (j - a_start)
+    c0 = _base_code(tl.load(seqs_ptr + pos, mask=lane, other=0))
+    c1 = _base_code(tl.load(seqs_ptr + pos + 1, mask=lane, other=0))
+    c2 = _base_code(tl.load(seqs_ptr + pos + 2, mask=lane, other=0))
+    valid = (c0 >= 0) & (c1 >= 0) & (c2 >= 0)
+    idx = tl.where(valid, 16 * c0 + 4 * c1 + c2, 0)
+    aa = tl.load(lut_ptr + idx, mask=lane, other=0)
+    aa = tl.where(valid, aa, unk).to(tl.uint8)
+    tl.store(out_ptr + j, aa, mask=lane)

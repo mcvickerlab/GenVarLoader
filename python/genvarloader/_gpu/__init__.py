@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from ._hap_payload import DeviceHaps, HapPayload
 from ._payload import WindowPayload
 from ._reference import GpuReference
+from ._translate import translate_on_device
 
 if TYPE_CHECKING:
     from .._dataset._flat_variants import _FlatVariants, _FlatVariantWindows
@@ -18,6 +19,7 @@ __all__ = [
     "WindowPayload",
     "build_haplotypes",
     "build_windows",
+    "translate_on_device",
 ]
 
 
@@ -34,8 +36,8 @@ def build_windows(
 
     Args:
         payload: A :class:`WindowPayload` from ``ds[...]`` with
-            ``VarWindowOpt(build="deferred")`` or
-            ``with_settings(flank_build="deferred")``.
+            ``VarWindowOpt(deferred=True)`` or
+            ``VariantsOpt(deferred=True)``.
         gpu_ref: The packed reference genome the dataset was opened with, e.g.
             ``GpuReference.from_reference(ds.reference, "cuda")``.
 
@@ -65,13 +67,20 @@ def build_haplotypes(payload: HapPayload, gpu_ref: GpuReference) -> DeviceHaps:
     token LUT, if the payload carries one, is applied last. Needs the ``gpu``
     extra (torch and triton), which is imported on the first call.
 
+    When ``payload.translate`` is set (``with_seqs(HapOpt(..., translate=True))``),
+    each output sequence is then translated to protein with
+    :func:`translate_on_device <genvarloader.translate_on_device>`, which adds
+    one host sync to size the output (the DNA build alone never syncs).
+
     Args:
         payload: A :class:`HapPayload`.
         gpu_ref: The packed reference genome the payload was planned against,
             e.g. ``GpuReference.from_reference(ds.reference, "cuda")``.
 
     Returns:
-        A :class:`DeviceHaps` on ``gpu_ref.device``.
+        A :class:`DeviceHaps` on ``gpu_ref.device``: protein (uint8 amino acids
+        and their int64 offsets, one per sequence) when ``payload.translate`` is
+        set, else the haplotype bytes.
 
     Raises:
         ValueError: If ``payload`` was planned against a different reference
