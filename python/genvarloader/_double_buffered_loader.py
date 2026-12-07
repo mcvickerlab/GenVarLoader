@@ -318,6 +318,13 @@ class _DoubleBufferedIterable:
         ds = self._dataset
         schema = _build_producer_schema(ds)
 
+        from ._dataset._recipe import Svar3Recipe
+
+        if isinstance(ds._recipe, Svar3Recipe):
+            raise NotImplementedError(
+                "mode='double_buffered' does not support Dataset.from_svar3 datasets"
+                " yet; use mode='buffered' or a plain DataLoader."
+            )
         ds_path = ds.path
         if not ds_path.is_dir():
             raise RuntimeError(

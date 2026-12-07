@@ -1171,6 +1171,28 @@ def _is_svar3(variants: object) -> bool:
     return isinstance(variants, SparseVar3)
 
 
+def _svar3_contig_map(bed: pl.DataFrame, store_contigs: list[str]) -> dict[str, str]:
+    """Map each BED contig name to its ``.svar3`` store contig.
+
+    The Rust store reader does no ``chr`` normalization, so BED names are mapped
+    once here. A BED contig with no store contig is left out: every haplotype on
+    it is the reference.
+
+    Args:
+        bed: Regions with a ``chrom`` column.
+        store_contigs: The store's contig names.
+
+    Returns:
+        BED contig -> store contig, for the BED contigs the store has.
+    """
+    contig_map: dict[str, str] = {}
+    for c in cast(list[str], bed["chrom"].unique(maintain_order=True).to_list()):
+        sc = normalize_contig_name(c, store_contigs)
+        if sc is not None:
+            contig_map[c] = sc
+    return contig_map
+
+
 def _write_from_svar3(
     path: Path,
     bed: pl.DataFrame,
@@ -1227,14 +1249,7 @@ def _write_from_svar3(
     s_idx = np.array([s2i_map[s] for s in samples], np.uint32)
     haps = (s_idx[:, None] * ploidy + np.arange(ploidy, dtype=np.uint32)).ravel()
 
-    dataset_contigs = cast(
-        list[str], bed["chrom"].unique(maintain_order=True).to_list()
-    )
-    contig_map: dict[str, str] = {}
-    for c in dataset_contigs:
-        sc = normalize_contig_name(c, store_contigs)
-        if sc is not None:
-            contig_map[c] = sc
+    contig_map = _svar3_contig_map(bed, store_contigs)
 
     required, optional = store.features()
 

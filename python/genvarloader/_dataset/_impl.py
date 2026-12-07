@@ -41,9 +41,11 @@ from ._reference import Reference
 from ._splice import SpliceMap
 
 if TYPE_CHECKING:
+    import genoray
     import seqpro as sp
 
     from .._gpu._loader import DeviceDataLoader
+    from ._recipe import Svar3Recipe, WrittenRecipe
 
 if TORCH_AVAILABLE:
     import torch
@@ -248,6 +250,105 @@ class Dataset:
             svar=svar,
             svar2=svar2,
             svar3=svar3,
+        ).resolve()
+
+    @staticmethod
+    @overload
+    def from_svar3(
+        svar3: "str | Path | genoray.SparseVar3",
+        regions: str | Path | pl.DataFrame,
+        reference: None = ...,
+        samples: list[str] | None = None,
+        *,
+        max_jitter: int = 0,
+        region_names: str | None = None,
+        splice_info: str | tuple[str, str] | None = None,
+        jitter: int = 0,
+        rng: int | np.random.Generator | None = False,
+        deterministic: bool = True,
+        rc_neg: bool = True,
+    ) -> RaggedDataset[MaybeRSEQ, None]: ...
+    @staticmethod
+    @overload
+    def from_svar3(
+        svar3: "str | Path | genoray.SparseVar3",
+        regions: str | Path | pl.DataFrame,
+        reference: str | Path | Reference,
+        samples: list[str] | None = None,
+        *,
+        max_jitter: int = 0,
+        region_names: str | None = None,
+        splice_info: str | tuple[str, str] | None = None,
+        jitter: int = 0,
+        rng: int | np.random.Generator | None = False,
+        deterministic: bool = True,
+        rc_neg: bool = True,
+    ) -> RaggedDataset[RaggedSeqs, None]: ...
+    @staticmethod
+    def from_svar3(
+        svar3: "str | Path | genoray.SparseVar3",
+        regions: str | Path | pl.DataFrame,
+        reference: str | Path | Reference | None = None,
+        samples: list[str] | None = None,
+        *,
+        max_jitter: int = 0,
+        region_names: str | None = None,
+        splice_info: str | tuple[str, str] | None = None,
+        jitter: int = 0,
+        rng: int | np.random.Generator | None = False,
+        deterministic: bool = True,
+        rc_neg: bool = True,
+    ) -> RaggedDataset[MaybeRSEQ, None]:
+        """Open an SVAR3 (``.svar3``) store directly over BED regions, without :func:`gvl.write <genvarloader.write>`.
+
+        Nothing is written: the store is queried at read time, so opening is
+        cheap even for very large cohorts. Reads are byte-identical to a dataset
+        written from the same store with :func:`gvl.write <genvarloader.write>`
+        and opened with :meth:`Dataset.open`. The returned dataset has no
+        tracks; its :attr:`path` is the store path.
+
+        Args:
+            svar3: Path to a ``.svar3`` store, or a :class:`genoray.SparseVar3`.
+            regions: BED-like file or DataFrame of regions, parsed as
+                :func:`gvl.write <genvarloader.write>` parses ``bed``. Extra
+                columns are kept (for ``region_names`` and ``splice_info``).
+                Contig names are matched to the store's with or without a
+                ``chr`` prefix; regions on a contig the store lacks yield the
+                reference sequence.
+            reference: Path to a reference genome or a :class:`Reference`.
+                Needed for haplotypes.
+            samples: Samples to include, in this order. Defaults to every store
+                sample, in store order.
+            max_jitter: Maximum jitter, as :func:`gvl.write <genvarloader.write>`'s
+                ``max_jitter``.
+            region_names: The ``regions`` column to use as region names.
+            splice_info: As :meth:`Dataset.open`'s ``splice_info``.
+            jitter: Amount of jitter, at most ``max_jitter``.
+            rng: Random seed or generator for stochastic operations.
+            deterministic: As :meth:`Dataset.open`'s ``deterministic``.
+            rc_neg: Whether to reverse-complement sequences on negative strands.
+
+        Returns:
+            The dataset.
+
+        Raises:
+            ValueError: ``samples`` has a name the store lacks or a duplicate,
+                or the store has duplicate sample names.
+        """
+        from ._from_svar3 import Svar3OpenRequest
+
+        return Svar3OpenRequest(
+            svar3=svar3,
+            regions=regions,
+            reference=reference,
+            samples=samples,
+            max_jitter=max_jitter,
+            region_names=region_names,
+            splice_info=splice_info,
+            jitter=jitter,
+            rng=rng,
+            deterministic=deterministic,
+            rc_neg=rc_neg,
         ).resolve()
 
     def with_settings(
@@ -700,6 +801,7 @@ class Dataset:
                 _rng=self._rng,
                 output_format=self.output_format,
                 realign_tracks=self.realign_tracks,
+                _recipe=self._recipe,
             )
         else:
             out = RaggedDataset(
@@ -723,6 +825,7 @@ class Dataset:
                 _rng=self._rng,
                 output_format=self.output_format,
                 realign_tracks=self.realign_tracks,
+                _recipe=self._recipe,
             )
 
         out._check_valid_state()
@@ -1123,6 +1226,10 @@ class Dataset:
     environment variable, so a script's parallelism can be determined by reading
     the script (issue #352). :code:`"auto"` defers to the environment, so a
     dataset that never sets this behaves exactly as it did before."""
+    _recipe: "WrittenRecipe | Svar3Recipe | None" = None
+    """How to rebuild this dataset in another process (loader producers and
+    workers): :meth:`open`'s or :meth:`from_svar3`'s arguments. None only for a
+    dataset built in memory (e.g. the dummy dataset)."""
 
     @property
     def is_subset(self) -> bool:

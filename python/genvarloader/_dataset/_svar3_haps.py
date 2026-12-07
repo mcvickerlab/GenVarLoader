@@ -250,26 +250,12 @@ class Svar3Haps(Haps[_H]):
             raise ValueError(
                 f"svar3_meta.json ploidy ({meta['ploidy']}) != dataset ploidy ({ploidy})."
             )
-        store_samples: list[str] = meta["store_samples"]
-        s2i = {s: i for i, s in enumerate(store_samples)}
-        if missing := [s for s in samples if s not in s2i]:
-            raise ValueError(f"Samples {missing} not found in svar3_meta.json.")
-        s_idx = np.array([s2i[s] for s in samples], np.uint32)
-        sample_haps = s_idx[:, None] * np.uint32(ploidy) + np.arange(
-            ploidy, dtype=np.uint32
-        )
 
         store_path = _resolve_svar3(path, svar3_link, svar3_override)
         # One handle on every store contig (readers open lazily) serves both the
         # fingerprint check and the reads.
         store = Svar3Store(str(store_path))
         _verify_svar3_fingerprint(store_path, svar3_link, store)
-        contig_map: dict[str, str] = dict(meta["contig_map"])
-        if missing_c := sorted(set(contig_map.values()) - set(store.store_contigs())):
-            raise ValueError(
-                f"The .svar3 store at {store_path} lacks contigs {missing_c} that this"
-                " dataset was written against. Re-run `gvl.write` against this store."
-            )
 
         stored = np.load(path / "regions.npy")
         regions = np.asarray(regions, np.int32)
@@ -280,6 +266,95 @@ class Svar3Haps(Haps[_H]):
         windows = np.stack(
             [stored[:, 1], regions[:, 2] + max_jitter, stored[:, 2]], axis=1
         ).astype(np.int32)
+
+        return cls.from_store(
+            path=path,
+            store=store,
+            store_path=store_path,
+            store_samples=meta["store_samples"],
+            contig_map=dict(meta["contig_map"]),
+            reference=reference,
+            samples=samples,
+            ploidy=ploidy,
+            contigs=contigs,
+            regions=regions,
+            windows=windows,
+            kind=kind,
+            min_af=min_af,
+            max_af=max_af,
+            max_jitter=max_jitter,
+            missing_contigs_hint="Re-run `gvl.write` against this store.",
+        )
+
+    @classmethod
+    def from_store(
+        cls,
+        *,
+        path: Path,
+        store: "Svar3Store",
+        store_path: Path,
+        store_samples: list[str],
+        contig_map: dict[str, str],
+        reference: Reference | None,
+        samples: list[str],
+        ploidy: int,
+        contigs: list[str],
+        regions: NDArray[np.int32],
+        windows: NDArray[np.int32] | None,
+        kind: type = RaggedVariants,
+        min_af: float | None = None,
+        max_af: float | None = None,
+        max_jitter: int = 0,
+        missing_contigs_hint: str = "",
+    ) -> "Svar3Haps":
+        """Build the reconstructor from an open store and its computed metadata.
+
+        Shared by :meth:`from_path` (metadata read from ``svar3_meta.json``) and
+        :meth:`Dataset.from_svar3 <genvarloader.Dataset.from_svar3>` (metadata
+        computed from the store and the regions).
+
+        Args:
+            path: The dataset path (the dataset directory, or the store itself
+                for a write-free dataset).
+            store: Query handle on the ``.svar3`` store.
+            store_path: The store directory.
+            store_samples: The store's sample names, in store order.
+            contig_map: Dataset contig -> store contig.
+            reference: The reference genome, if any.
+            samples: The dataset's samples, in dataset order.
+            ploidy: The store's ploidy.
+            contigs: The dataset's contigs.
+            regions: ``(R, 3)`` sorted input regions ``(contig, start, end)``.
+            windows: ``(R, 3)`` stored fetch windows, or None to compute them per
+                batch.
+            kind: The initial output kind.
+            min_af: Must be None (checked on read).
+            max_af: Must be None (checked on read).
+            max_jitter: The dataset's max_jitter.
+            missing_contigs_hint: Appended to the missing-contigs error.
+
+        Returns:
+            The reconstructor.
+
+        Raises:
+            ValueError: A sample is not in the store, or ``contig_map`` names a
+                contig the store lacks.
+        """
+        s2i = {s: i for i, s in enumerate(store_samples)}
+        if missing := [s for s in samples if s not in s2i]:
+            raise ValueError(
+                f"Samples {missing} not found in the .svar3 store at {store_path}."
+            )
+        s_idx = np.array([s2i[s] for s in samples], np.uint32)
+        sample_haps = s_idx[:, None] * np.uint32(ploidy) + np.arange(
+            ploidy, dtype=np.uint32
+        )
+
+        if missing_c := sorted(set(contig_map.values()) - set(store.store_contigs())):
+            raise ValueError(
+                f"The .svar3 store at {store_path} lacks contigs {missing_c} that this"
+                f" dataset was written against. {missing_contigs_hint}".rstrip()
+            )
 
         return cls(
             path=path,
@@ -295,7 +370,9 @@ class Svar3Haps(Haps[_H]):
             sample_haps=np.ascontiguousarray(sample_haps, np.uint32),
             input_regions=np.ascontiguousarray(regions, np.int32),
             max_jitter=max_jitter,
-            windows=np.ascontiguousarray(windows, np.int32),
+            windows=None
+            if windows is None
+            else np.ascontiguousarray(windows, np.int32),
             ploidy=ploidy,
         )
 

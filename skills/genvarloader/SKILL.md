@@ -89,6 +89,31 @@ Supported: `with_seqs("haplotypes")`, plain and spliced, all `output_length` mod
 
 Fingerprint: store sample names, ploidy, contig names and per-contig site count. A store re-converted from the same data opens. An appended store (new samples or sites) raises `ValueError` telling you to re-run `gvl.write`. Re-convert with the same command and options: a re-convert with different filters or merge options that keeps the same site counts is not detected, and write-time extended regions could be stale. Source: `python/genvarloader/_dataset/_svar3_link.py`, `_svar3_haps.py`.
 
+## Open an SVAR3 store directly (`Dataset.from_svar3`)
+
+No `gvl.write` step: open a `.svar3` store over BED regions and read haplotypes straight away. This is the entry point for very large cohorts (opening does not scan the cohort; the store's per-region fetch bound is computed per batch at read time).
+
+```python
+ds = gvl.Dataset.from_svar3(
+    "cohort.svar3",            # or a genoray.SparseVar3
+    "rois.bed",                # BED path or polars DataFrame, parsed as gvl.write's bed
+    reference="ref.fa",        # required for haplotypes
+    samples=None,              # subset + order; default: every store sample, store order
+    max_jitter=128,            # as gvl.write's max_jitter
+    region_names=None,         # BED column for string region indexing
+    splice_info=None,          # as Dataset.open's splice_info
+    # jitter=0, rng=False, deterministic=True, rc_neg=True as in Dataset.open
+).with_seqs("haplotypes").with_len(2048)
+```
+
+- Byte-identical to `gvl.write(path, bed, variants="cohort.svar3", max_jitter=...)` + `Dataset.open(path, reference=...)` with the same samples (note `gvl.write` sorts samples; `from_svar3` keeps store or `samples=` order). The same `(region, sample)` cell reads identically whatever `samples=` subset or batch it is in.
+- BED contig names match store contigs with or without a `chr` prefix; regions on a contig the store lacks (but the reference has) yield the reference sequence.
+- `samples=` with a name the store lacks or a duplicate raises `ValueError`.
+- No tracks. Same support matrix as a written `.svar3` dataset (haplotypes plain/spliced, all output lengths, jitter, `rc_neg`, `HapOpt` GPU paths; `annotated`/`variants`/variant windows raise `NotImplementedError`).
+- `ds.path` is the store path, not a dataset directory: `gvl.update`/`write_transformed_track` do not apply.
+- Loaders: `to_dataloader()` (with or without `num_workers`) and `mode="buffered"` work; `mode="double_buffered"` raises `NotImplementedError` for now.
+- Source: `python/genvarloader/_dataset/_from_svar3.py` (`Svar3OpenRequest`), `_recipe.py` (the picklable `Svar3Recipe` used to rebuild the dataset in other processes).
+
 ## `.svar2` — the read-bound sparse variant format
 
 `.svar2` is genoray's newer sparse columnar variant store. Pass it to `gvl.write` exactly like a `.svar`, BCF, or PGEN — `gvl.write(path, bed, variants="cohort.svar2")` or `variants=SparseVar2("cohort.svar2")`. Like `.svar`, the dataset stores a back-reference (`metadata.json` → `svar2_link`) instead of duplicating per-variant arrays, so the `.svar2` store must remain accessible at read time.
@@ -522,6 +547,7 @@ See `docs/source/format.md` for the full schema, versioning, and SVAR-link detai
 | Insertion fill internals              | `python/genvarloader/_dataset/_insertion_fill.py`      |
 | SVAR back-reference / migration       | `python/genvarloader/_dataset/_svar_link.py`           |
 | `.svar3` back-reference / haplotype reads | `python/genvarloader/_dataset/_svar3_link.py`, `_svar3_haps.py` |
+| `Dataset.from_svar3` (write-free open, recipes) | `python/genvarloader/_dataset/_from_svar3.py`, `_recipe.py` |
 | `.svar2` back-reference / read-bound wiring | `python/genvarloader/_dataset/_svar2_link.py`, `_svar2_haps.py` |
 | `.svar2` sparse range-cache layout (write/read/concat) | `python/genvarloader/_dataset/_svar2_ranges.py` |
 | Format 1.x → 2.0 migration internals  | `python/genvarloader/_dataset/_migrate.py`             |
@@ -540,6 +566,7 @@ See `docs/source/format.md` for the full schema, versioning, and SVAR-link detai
 - **Symbolic / breakend variants are rejected, not skipped.** Remove them before `gvl.write` — e.g. `bcftools view -e 'ALT~"<" || ALT~"\["'` (drop SVs and breakends), or construct the genoray reader with `filter=genoray.exprs.is_biallelic & ~genoray.exprs.is_symbolic & ~genoray.exprs.is_breakend`. SVAR inputs must be built from an already-filtered source, since gvl validates but cannot re-filter a materialized `.svar`. For `.svar2` the same variants are rejected **upstream at `.svar2` conversion time** (genoray), not at `gvl.write` time — the store format cannot represent them at all.
 - **`.svar2` has a Phase-1 unsupported-combination matrix.** `min_af`/`max_af`, `annotated` haplotypes, `VarWindowOpt(ref="allele")`, splicing or `var_filter="exonic"` with non-haplotype/track output, reverse-complemented or fixed-length haplotype-realigned tracks, `variants`/`variant-windows` output with jitter (`max_jitter>0` at write or `jitter>0` at read), and `extend_to_length=False` at write time all raise `NotImplementedError` on a `.svar2`-backed dataset instead of silently mis-computing. Plain haplotypes support splicing, exonic filtering, and negative-strand reverse-complementation. `with_seqs("variant-windows")`, flat `"variants"` output with ride-along `flank_tokens`, `dummy_variant`, `unphased_union`, `var_fields`-selected store INFO/FORMAT fields (on both `"variants"` and `"variant-windows"`), and multi-contig `FlankSample` track fills (issue #267) are also supported for `.svar2`. See "`.svar2` — the read-bound sparse variant format" above.
 - **`.svar3` is haplotypes-only in this version.** `annotated`, `variants`, variant windows, haplotype-realigned tracks, non-default `var_fields`, `min_af`/`max_af` and `var_filter="exonic"` splicing raise `NotImplementedError` (as does `gvl.concat`), and `reference=` is required at open; do not append to a `.svar3` after `gvl.write` (see "`.svar3`" above).
+- **`Dataset.from_svar3` keeps sample order; `gvl.write` sorts it.** Index samples by name (`ds[:, "S0"]`) when comparing the two. Its `ds.path` is the store, and `to_dataloader(mode="double_buffered")` raises `NotImplementedError` on it for now.
 - **`.svar` datasets written with genoray < 6.2.0 may need a rewrite.** If more than 16 regions on one contig shared their first overlapping variant, genoray's old batch range lookup (unstable sort, d-laub/genoray#233) could swap their extended ends. gvl now requires genoray >= 6.2.0; re-run `gvl.write` for such datasets.
 - **`.svar2` bare ALT bytes differ from `.svar` for pure deletions.** `.svar` keeps the VCF anchor base (`b"G"` for `GTA>G`); `.svar2` decodes the atomized empty ALT (`b""`) in `variants` output (ragged and flat) and `VarWindowOpt(alt="allele")`. Haplotypes, `flank_tokens`, `ref_window` and `alt_window` are byte-identical either way (`alt_window` restores the anchor).
 - Opening a genotypes-only dataset without a `reference=` defaults to the `"variants"` view (`RaggedVariants`), not `"haplotypes"`. Only `"variants"` is available without a reference; `with_seqs("haplotypes" | "annotated" | "reference")` raises `ValueError` if no reference was provided.

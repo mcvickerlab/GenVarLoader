@@ -25,6 +25,23 @@ All of the sequences in this dataset have shape `(regions: 4, samples: 4, ploidy
 Even though **all regions have a length of 3**, the personalized lengths can **differ because of indels**. Datasets can also represent variable length regions, in which case non-personalized data will also have different lengths.
 :::
 
+## Opening an SVAR3 store without writing
+
+A dataset usually comes from [`gvl.write()`](api.md#genvarloader.write) followed by [`Dataset.open()`](api.md#genvarloader.Dataset.open). For a genoray `.svar3` variant store you can skip the write: [`Dataset.from_svar3()`](api.md#genvarloader.Dataset.from_svar3) opens the store directly over a set of BED regions.
+
+```python
+ds = gvl.Dataset.from_svar3(
+    "cohort.svar3",
+    "rois.bed",  # or a polars DataFrame
+    reference="ref.fa",
+    max_jitter=128,
+).with_seqs("haplotypes")
+```
+
+Nothing is written to disk and opening does not scan the cohort, so it stays fast for very large cohorts. Reads are byte-identical to writing the same store and regions with `gvl.write` and opening the result. The regions are parsed exactly as `gvl.write` parses `bed`; extra columns are kept, so `region_names=` and `splice_info=` work as in `Dataset.open`. `samples=` selects and orders samples (by default every store sample, in store order; note that `gvl.write` sorts samples instead). BED contig names match the store's with or without a `chr` prefix, and regions on a contig the store lacks return the reference sequence.
+
+The dataset has no tracks, and its `path` is the store path. It supports the same outputs as a written `.svar3` dataset. It works with `to_dataloader()` and `to_dataloader(mode="buffered")`; `mode="double_buffered"` raises `NotImplementedError` for now.
+
 ## Obtaining ragged, variable, or fixed length data
 
 The [`Dataset.output_length`](api.md#genvarloader.Dataset.output_length) setting changes whether it returns ragged, variable, or fixed length data. For the ragged case, the data is returned exactly as it exists in the dataset. For example, suppose we define the personalized dataset from above:
