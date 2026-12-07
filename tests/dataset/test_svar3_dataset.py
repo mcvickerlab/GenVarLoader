@@ -264,6 +264,41 @@ def test_per_batch_fetch_bound_matches_stored(
     _assert_same(stored[:, :], no_bound[:, :])  # whole batch
 
 
+def test_fetch_ends_write_and_per_row(written, src):
+    """The write-time bound is ``regions.npy``; the per-row read bound covers
+    each row's own haps (>= walk end) and checks its shapes."""
+    from genvarloader.genvarloader import svar3_fetch_ends, svar3_fetch_ends_rows
+
+    _, ref = src
+    _, p3 = written
+    h = gvl.Dataset.open(p3, reference=ref)._seqs
+    stored = np.load(p3 / "regions.npy")
+    S = len(h.sample_haps)
+    starts = (h.input_regions[:, 1] - h.max_jitter).astype(np.int32)
+    ends = (h.input_regions[:, 2] + h.max_jitter).astype(np.int32)
+    all_haps = np.ascontiguousarray(h.sample_haps.ravel())
+    checked = 0
+    for ci, rsel in h._contig_groups(h.input_regions):
+        contig = h._ds_to_store[ci]
+        if contig is None:
+            continue
+        s, e = starts[rsel], ends[rsel]
+        shared = np.asarray(svar3_fetch_ends(h.store, contig, s, e, all_haps, False))
+        np.testing.assert_array_equal(shared, stored[rsel, 2])
+        rows = np.ascontiguousarray(np.tile(h.sample_haps, (len(rsel), 1)))
+        rs, re_ = np.repeat(s, S), np.repeat(e, S)
+        per_row = np.asarray(svar3_fetch_ends_rows(h.store, contig, rs, re_, rows))
+        assert (per_row >= re_).all()
+        # Parallel and serial agree.
+        np.testing.assert_array_equal(
+            per_row, svar3_fetch_ends_rows(h.store, contig, rs, re_, rows, False)
+        )
+        checked += 1
+    assert checked >= 2
+    with pytest.raises(ValueError, match="differ in length"):
+        svar3_fetch_ends_rows(h.store, "chr1", starts[:3], ends[:3], h.sample_haps[:2])
+
+
 def _assert_same_payload(a, b) -> None:
     for f in dataclasses.fields(a):
         x, y = getattr(a, f.name), getattr(b, f.name)

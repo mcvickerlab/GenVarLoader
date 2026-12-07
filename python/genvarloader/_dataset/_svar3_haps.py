@@ -46,7 +46,7 @@ from ..genvarloader import (
     plan_svar3_haplotype_segments,
     reconstruct_haplotypes_from_svar3,
     reconstruct_haplotypes_spliced_from_svar3,
-    svar3_fetch_ends,
+    svar3_fetch_ends_rows,
     svar3_hap_diffs,
 )
 from ._flat_variants import _FlatVariantWindows
@@ -91,8 +91,8 @@ class Svar3Haps(Haps[_H]):
     """The dataset's max_jitter."""
     windows: NDArray[np.int32] | None
     """``(R, 3)`` per-region ``(fetch_start, walk_end, fetch_end)``, i.e.
-    ``(start - max_jitter, end + max_jitter, svar3_fetch_ends(...))``, or None
-    to compute them per batch (:meth:`_windows_for`).
+    ``(start - max_jitter, end + max_jitter, svar3_fetch_ends(...))`` (from
+    ``regions.npy``), or None to compute them per batch (:meth:`_windows_for`).
 
     ``fetch_end`` is a store query bound only; it never changes output.
     Per-haplotype truncation is ``walk_keep_len``."""
@@ -365,12 +365,14 @@ class Svar3Haps(Haps[_H]):
         """``(b, 3)`` ``(fetch_start, walk_end, fetch_end)`` rows of regions ``r_q``.
 
         The stored rows when :attr:`windows` is set. Otherwise ``fetch_end`` is
-        computed with ``svar3_fetch_ends`` from the same jittered start/end
-        ``_write_from_svar3`` uses, over just the batch's haplotypes
-        (``cells_haps``, ``(b, P)``) on each contig. The write-time walk is per
-        haplotype, so this bound covers every haplotype of the batch. A region
-        on a contig the store lacks gets ``fetch_end = walk_end`` (nothing is
-        queried for it).
+        computed with ``svar3_fetch_ends_rows`` from the same jittered
+        start/end ``_write_from_svar3`` uses, each query over just its own
+        haplotypes (its row of ``cells_haps``): ``b * P`` haplotype walks that
+        read only the tiles they touch, with no contig-wide site table. It is
+        past every call the reconstruct walk keeps for those haplotypes, and
+        may differ from the write-time value (see ``src/svar3/extend.rs``). A
+        region on a contig the store lacks gets ``fetch_end = walk_end``
+        (nothing is queried for it).
 
         Args:
             r_q: ``(b,)`` region index of each query.
@@ -392,23 +394,18 @@ class Svar3Haps(Haps[_H]):
             contig = self._ds_to_store[ci]
             if contig is None:
                 continue
-            u_r, inv = np.unique(r_q[qsel], return_inverse=True)
-            haps = np.unique(cells_haps[qsel])
-            starts = np.ascontiguousarray(self.input_regions[u_r, 1] - mj, np.int32)
-            ends = np.ascontiguousarray(self.input_regions[u_r, 2] + mj, np.int32)
+            starts = np.ascontiguousarray(out[qsel, 0])
+            ends = np.ascontiguousarray(out[qsel, 1])
+            haps = np.ascontiguousarray(cells_haps[qsel], np.uint32)
             span = int((ends - starts).clip(min=0).sum())
-            fetch_ends = np.asarray(
-                svar3_fetch_ends(
-                    self.store,
-                    contig,
-                    starts,
-                    ends,
-                    np.ascontiguousarray(haps, np.uint32),
-                    should_parallelize(span * len(haps)),
-                ),
-                np.int32,
+            out[qsel, 2] = svar3_fetch_ends_rows(
+                self.store,
+                contig,
+                starts,
+                ends,
+                haps,
+                should_parallelize(span * haps.shape[1]),
             )
-            out[qsel, 2] = fetch_ends[inv.ravel()]
         return out
 
     def _contig_groups(
