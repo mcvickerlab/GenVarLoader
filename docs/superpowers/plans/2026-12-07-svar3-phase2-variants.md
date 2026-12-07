@@ -28,7 +28,12 @@
 ## Decisions this plan makes (spec leaves them to the builder)
 
 - **D1. Which calls a cell returns.** Exactly the calls the haplotype reconstruction consumes for that cell: `Overlap::Variant` over `[fetch_start, fetch_end)`, truncated by `walk_keep_len(.., fetch_start, walk_end)`. Task 2's parity test is the oracle against SVAR1. SVAR1 stores calls from `p0`, the first site overlapping the jitter-padded region in *any* hap. So SVAR1 can also return a hap's calls in `[p0, fetch_start)` that overlap nothing. If the parity test shows only that difference, document it as a fourth difference ("calls that do not overlap the jitter-padded region are not returned") and pin it with a test. Any other mismatch is a bug.
-- **D2. Pure-deletion ALT.** SVAR1 gives the anchor base (normalized VCF); SVAR3 stores an empty ALT. When the dataset has a reference, the FFI substitutes the anchor base `reference[pos]` (as `CellCalls::provide` already does for haplotypes), which gives parity. Without a reference, the ALT is `b""`, as for SVAR2; that is documented.
+- **D2. Deletions always carry their anchor base; SVAR2/SVAR3 variant output requires a reference (user decision 2026-12-07).** Every deletion needs its anchor base to be left-aligned and normalized. SVAR2/SVAR3 don't store it, because the normalization assumptions they rely on make it recoverable from the reference. So:
+  - the FFI always substitutes `reference[pos]` as a pure deletion's ALT (as `CellCalls::provide` does for haplotypes), which gives parity with SVAR1;
+  - `Dataset.from_svar3` makes `reference` **required**, so a reference-less SVAR3 dataset can't be built;
+  - `Dataset.open` of a written SVAR2/SVAR3-backed dataset with no reference still opens, so tracks-only use keeps working, but `with_seqs("variants")` / `VariantsOpt` and the no-reference default sequence output raise `ValueError` naming `reference=`.
+  - SVAR2's current `b""` pure-deletion ALT is a bug, fixed in Task 5.
+  - `"ref"` is therefore always in an SVAR2/SVAR3 dataset's `available_var_fields` when variants output is possible.
 - **D3. `var_filter="exonic"` on variants.** SVAR1's variants output ignores it (`_flat_variants.py:951-953`). SVAR3 applies the SVAR2 rule instead: keep only calls with `start >= row_start` and `start + max(-ilen,0) + 1 <= row_end`. This is a documented difference: SVAR1 variants silently ignored the filter.
 - **D4. `unphased_union`.** Match SVAR1 exactly: fold ploids by concatenation in ploid order, no dedup (`row_offsets[::ploidy]`). The existing `tests/dataset/test_unphased_union.py` semantics are the oracle.
 - **D5. Buffer sizing.** `measure_variant_payload` uses the same FFI in sizes-only mode (no allele/field copies). It returns exact post-walk counts. SVAR1 returns raw pre-filter counts; both are valid upper bounds for the exact output.
@@ -38,7 +43,7 @@
 
 1. **Subset or batch changes a record.** A `(region, sample)` must give identical variant records whatever the `samples=` subset, batch composition or `jitter` (within `max_jitter`). Test: Task 2 `test_svar3_variants_subset_invariant`.
 2. **Edge calls.** Overlapping deletions on one hap, a deletion ending at the contig end, and a contig with no variants (fixture chr1 30/35, chr2 end, chr3) must not read out of bounds, and must give empty groups (or the dummy) where there are no calls. Test: Task 2 parity (covers all three) and Task 4 `test_svar3_dummy_variant_fills_empty`.
-3. **Asking for a field that isn't there.** A field missing from the store, or `"ref"` without a reference, raises `ValueError` listing the available fields at `with_settings` time, not at `ds[r, s]`. Test: Task 3 `test_svar3_var_fields_validation`.
+3. **Asking for a field that isn't there.** A field missing from the store raises `ValueError` listing the available fields at `with_settings` time, not at `ds[r, s]`. Test: Task 3 `test_svar3_var_fields_validation`.
 4. **FORMAT missing values and dtypes.** A FORMAT value absent for a call must come out as the store's sentinel/default, and int vs float views must use the stored dtype. Test: Task 3 `test_svar3_format_fields_match_decode`.
 5. **Negative strand with `rc_neg=True`.** ALT/REF bytes are reverse-complemented and record order matches SVAR1. Test: Task 2 parity is parametrized over `rc_neg`.
 
@@ -54,17 +59,17 @@
 **Interfaces:**
 - Produces:
   - `Svar3Store.fields(self) -> list[tuple[str, str, str, float | None]]`: `(name, category "INFO"|"FORMAT", numpy dtype str e.g. "float32"/"int32", default)`, in `reader.fields()` order.
-  - `genvarloader.genvarloader.svar3_variants(store, contig: str | None, windows: NDArray[int32] (n,3), haps: NDArray[uint32] (n,P), fields: list[str], ref_: NDArray[uint8] | None, ref_offsets: NDArray[int64] | None, parallel: bool) -> dict[str, NDArray]` with keys:
+  - `genvarloader.genvarloader.svar3_variants(store, contig: str | None, windows: NDArray[int32] (n,3), haps: NDArray[uint32] (n,P), fields: list[str], ref_: NDArray[uint8], ref_offsets: NDArray[int64], parallel: bool) -> dict[str, NDArray]` with keys:
     - `"cell_offsets"`: int64 `(n*P+1,)`, cells row-major `(row, ploid)`;
     - `"pos"`: int32; `"ilen"`: int32;
-    - `"alt_offsets"`: int64; `"alt"`: uint8. With `ref_` given, a pure-deletion ALT is the anchor base `ref_[pos]` (D2).
+    - `"alt_offsets"`: int64; `"alt"`: uint8. A pure-deletion ALT is always the anchor base `ref_[pos]` (D2).
     - one `uint8` raw byte array per requested field name (little-endian, `itemsize` from `Svar3Store.fields()`), keyed `"field:<name>"`.
   - `svar3_variant_sizes(store, contig, windows, haps, parallel) -> tuple[NDArray[int64], NDArray[int64], NDArray[int64]]`, each `(n,P)`: `n_calls`, `ref_span` = Σ(1+max(-ilen,0)), `alt_bytes` (pure DEL counted as 1 byte, the anchor). No allele or field copies.
   - Unknown field name: `ValueError(f"SVAR3 store has no field {name!r}; available: {names}")`.
 - Consumes: `query_cells` semantics (D1), `crate::pool::with_parallelism`.
 
 - [ ] **Step 1: Write the failing tests.** The oracle is genoray's `SparseVar3.decode(contig, regions, samples=, haplotypes=, regions_overlap="variant")` with `walk_keep_len` truncation re-implemented in the test (`pos`/`ilen` walk from `fetch_start`, keep while the running reference length is `< walk_end - fetch_start`; mirror `src/svar3/reconstruct.rs::walk_keep_len`).
-  - `test_svar3_variants_matches_decode`, on the `test_svar3_dataset.py` fixture data. For every region × hap, `pos`, `ilen` and `alt` equal the oracle. Pure-DEL ALT is `b""` with `ref_=None` and the anchor base with `ref_` given.
+  - `test_svar3_variants_matches_decode`, on the `test_svar3_dataset.py` fixture data. For every region × hap, `pos`, `ilen` and `alt` equal the oracle. Pure-DEL ALT is the anchor base `ref[pos]`, never `b""`.
   - `test_svar3_variant_sizes_match_variants`: sizes equal the counts and byte sums derived from `svar3_variants` output.
   - `test_svar3_store_fields_lists_stored`: a store converted with `info_fields=["AF"], format_fields=["DS"]` (from a small VCF built in the test file) lists `("AF","INFO","float32",…)` and `("DS","FORMAT","float32",…)`.
   - `test_svar3_variants_unknown_field_raises`: `pytest.raises(ValueError, match="no field 'XX'")`.
@@ -91,14 +96,18 @@
   - `svar3_variants_flat(haps: Svar3Haps, idx: NDArray[np.intp], regions: NDArray[np.int32]) -> _FlatVariants`, with fields in SVAR1 order: alt, start, ilen, ref?, then the rest.
   - `svar3_variant_payload(haps, idx, regions) -> tuple[NDArray[int64], NDArray[int64], NDArray[int64]]`, summed over ploidy (or the folded cell under union).
   - `Svar3Haps.__call__` returns `svar3_variants_flat(...)` for `RaggedVariants` when `flat=True`, else its `.to_ragged()`.
-  - `Svar3Haps.available_var_fields`: `["alt","ilen","start"]`, plus `"ref"` when `reference is not None`, plus `Svar3Store.fields()` names.
+  - `Svar3Haps.available_var_fields`: `["alt","ilen","start","ref"]`, plus `Svar3Store.fields()` names.
   - `ref` for a call: `reference[pos : pos + 1 + max(-ilen, 0)]`.
 
 - [ ] **Step 1: Write the failing tests** in `tests/dataset/test_svar3_variants.py`, reusing `test_svar3_dataset.py`'s fixtures (move `src`/`stores`/`written` into `tests/dataset/conftest.py` if needed to share them; keep their names).
   - `test_svar3_variants_match_svar1`, parametrized over ploidy p1/p3 × `rc_neg` × `var_fields` (`["alt","ilen","start"]`, `["alt","ilen","start","ref"]`) × output path (ragged `ds[r, s]`, `ds[:, :]` flat). The written SVAR1 dataset and `from_svar3` on the SVAR3 store (same regions, `max_jitter=3`) give equal `alt`, `ilen`, `start` and `ref` per `(region, sample, ploid)`, compared by sample name. Apply D1: if the only mismatches are leading calls not overlapping the jitter-padded region, add `test_svar3_variants_skip_nonoverlapping_leading_calls`, pinning the documented difference, and assert equality on the rest.
   - `test_svar3_variants_written_equals_from_svar3`: written `.svar3` and `from_svar3` give identical variants.
   - `test_svar3_variants_subset_invariant` (Review Focus 1): records for `(r, "S1")` are identical under `samples=["S1"]`, `samples=["S2","S1"]`, `jitter=0` and `jitter=3`.
-  - `test_svar3_variants_no_reference`: `from_svar3(store, bed)` with no reference defaults to variants output (`sequence_type == "variants"`). `ds[0, 0]` returns records whose pure-DEL ALT is `b""` (D2). Asking for `"ref"` raises `ValueError`.
+  - `test_svar3_reference_required` (D2):
+    - `Dataset.from_svar3(store, bed)` with no reference raises `TypeError`, because `reference` is a required argument.
+    - A written `.svar3` dataset opened without a reference opens; `with_seqs("variants")` and `ds[0, 0]` raise `ValueError(match="reference=")`.
+    - Update `tests/dataset/test_from_svar3.py:78`, which asserts the no-reference `sequence_type == "variants"`, to the new behavior.
+    - Every pure-DEL ALT in the parity fixture is a single anchor base equal to SVAR1's.
   - `test_svar3_variant_payload_upper_bounds`: `_output_bytes_per_instance` ≥ actual bytes for every instance, and `to_dataloader(mode="buffered")` / `"double_buffered"` epochs equal `ds[:, :]` (reuse the subprocess harness from `test_from_svar3_loaders.py`).
 - [ ] **Step 2: Run, verify fail.** `pixi run -e dev pytest tests/dataset/test_svar3_variants.py -q` fails with `ValueError ... not supported for SVAR3`.
 - [ ] **Step 3: Implement.**
@@ -107,7 +116,7 @@
   - Feed `_assemble_variant_buffers_rust` with identity `v_idxs` and mode 0 (see `_svar2_haps._flat_from_decoded`); its existing `want_ref_bytes`/reference inputs produce `ref`.
   - RC stays in `_query.py`.
 - [ ] **Step 4: Verify pass.** The new file passes, and so do `tests/dataset/test_svar3_dataset.py tests/dataset/test_from_svar3.py tests/dataset/test_from_svar3_loaders.py`.
-- [ ] **Step 5: Docs.** In faq.md:103, write.md:131-148, dataset.md:43 and the var_fields section, and SKILL.md :82-90/:113/:258: SVAR3 now supports variants output. Add D1 (if it applies) and D2 to "Documented differences", along with the spec's REF-from-FASTA note.
+- [ ] **Step 5: Docs.** In faq.md:103, write.md:131-148, dataset.md:43 and the var_fields section, and SKILL.md :82-90/:113/:258: SVAR3 now supports variants output. Add D1 (if it applies) to "Documented differences". State D2: SVAR2/SVAR3 variant output needs `reference=` because the anchor base is recovered from it, and `from_svar3` requires `reference`. Keep the spec's REF-from-FASTA note. Update every `from_svar3(...)` example to pass `reference=`.
 - [ ] **Step 6: Commit.** `feat(svar3): variants output on SVAR3 with SVAR1 parity`
 
 ### Task 3: INFO/FORMAT `var_fields` on SVAR3
@@ -158,3 +167,25 @@
   - SKILL.md :66/:249: AF is deprecated. :260-266: dummy and union work on SVAR3.
   - dataset.md and faq.md: D3 goes under documented differences. Remove the remaining "variants not supported on SVAR3" claims everywhere (`grep -rn "variants" docs/source skills | grep -i svar3`).
 - [ ] **Step 6: Commit.** `feat(svar3): exonic/dummy/union/flanks on SVAR3 variants; deprecate min_af/max_af`
+
+### Task 5: SVAR2 variants carry the anchor base; reference required
+
+**Files:**
+- Modify: `python/genvarloader/_dataset/_svar2_haps.py` (`_flat_from_decoded` / `_reconstruct_variants`: substitute `reference[pos]` for empty pure-DEL ALT; `__call__`: variants without reference → `ValueError`; `measure_variant_payload`: count the anchor byte), and `skills/genvarloader/SKILL.md:139` (the `b"G"` vs `b""` note becomes "both give the anchor base")
+- Test: `tests/dataset/test_svar2_readbound_variants.py`
+
+**Interfaces:**
+- Consumes: D2. Reuse the anchor-substitution helper if Task 2 put one in Python. Otherwise use a small numpy gather over the flat `alt_offsets`, shared from `_svar3_variants.py`.
+- Produces:
+  - SVAR2 pure-deletion ALT equals SVAR1's anchor base.
+  - SVAR2 variants output without a reference raises `ValueError(match="reference=")`.
+
+- [ ] **Step 1: Write the failing tests.**
+  - `test_svar2_deletion_alt_is_anchor_base`: on the existing SVAR2 fixture, every record with `ilen < 0` and a 1-byte ALT has that ALT equal to `reference[start]`, and equals the SVAR1 output where the fixture has one.
+  - `test_svar2_variants_require_reference`: the dataset without a reference raises `ValueError`.
+  - Update any test asserting `b""` for SVAR2 deletions.
+- [ ] **Step 2: Run, verify fail.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Verify pass.** Run the full tree (`pixi run -e dev pytest tests -q`).
+- [ ] **Step 5: Docs.** Update SKILL.md :139 and any dataset.md/faq.md mention of the SVAR2 empty deletion ALT.
+- [ ] **Step 6: Commit.** `fix(svar2): deletions carry the anchor base; variants output requires a reference`
