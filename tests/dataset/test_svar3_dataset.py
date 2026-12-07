@@ -13,7 +13,9 @@ whole `ds[:, :]` batch (including its random shift draws) can be compared.
 
 from __future__ import annotations
 
+import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -586,3 +588,54 @@ def test_svar3_concat_not_supported(written, tmp_path):
     with pytest.raises(NotImplementedError, match="SVAR3"):
         gvl.concat(tmp_path / "cat.gvl", [p3, p3], axis="regions")
     assert not (tmp_path / "cat.gvl").exists()
+
+
+# Runs in a fresh interpreter so a hang fails as a subprocess timeout instead of
+# wedging pytest. The parallel parent read brings up rayon's global pool; forked
+# DataLoader workers inherit that pool without its threads, so a worker read
+# that hands work to it blocks forever.
+_FORK_SCRIPT = """
+import sys
+import numpy as np
+import genvarloader as gvl
+
+path, ref, worker_parallel = sys.argv[1], sys.argv[2], sys.argv[3]
+ds = (
+    gvl.Dataset.open(path, reference=ref, deterministic=True)
+    .with_seqs("haplotypes")
+    .with_len(50)
+)
+want = ds.with_settings(parallel=True)[:, :]
+ds = ds.with_settings(parallel=True if worker_parallel == "True" else "auto")
+dl = ds.to_dataloader(batch_size=4, num_workers=2, collate_fn=np.stack)
+got = np.concatenate(list(dl))
+np.testing.assert_array_equal(got, want.reshape(-1, *want.shape[2:]))
+print("OK", len(got))
+"""
+
+
+@pytest.mark.parametrize("worker_parallel", [True, "auto"])
+def test_svar3_dataloader_workers_after_parallel_parent_read(
+    written, src, worker_parallel
+):
+    """Forked DataLoader workers read after the parent ran a parallel read."""
+    pytest.importorskip("torch")
+    _, ref = src
+    _, p3 = written
+    # Own session, so a hang can be cleaned up as a group: hung workers would
+    # otherwise outlive the killed script.
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _FORK_SCRIPT, str(p3), str(ref), str(worker_parallel)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        pytest.fail("DataLoader workers hung after a parallel read in the parent")
+    assert proc.returncode == 0, err[-3000:]
+    assert out.startswith("OK 48"), out

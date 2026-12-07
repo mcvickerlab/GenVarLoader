@@ -48,6 +48,24 @@ is pickled to the worker and re-establishes the scope there, whereas a
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
+_FORKED = False
+"""True in a process forked from one that imported GVL (a fork-start DataLoader worker).
+
+Rayon's global pool cannot survive a fork: the child inherits the pool's state
+but none of its threads, so if the parent had started the pool, the first
+parallel call in the child blocks forever. :func:`should_parallelize` therefore
+answers False in a forked child, whatever the policy.
+"""
+
+
+def _mark_forked() -> None:
+    global _FORKED
+    _FORKED = True
+
+
+if hasattr(os, "register_at_fork"):  # POSIX only
+    os.register_at_fork(after_in_child=_mark_forked)
+
 # cgroup CPU-quota files (module-level so tests can repoint them).
 _CGROUP_V2_CPU_MAX = Path("/sys/fs/cgroup/cpu.max")
 _CGROUP_V1_QUOTA = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
@@ -195,7 +213,13 @@ def should_parallelize(total_bytes: int) -> bool:
     GVL_FORCE_PARALLEL bypasses the size gate so the multithreaded paths run on
     small inputs (tests, repro harnesses). It is read live, so it can be
     toggled mid-process. See issue #263.
+
+    In a forked child (see :data:`_FORKED`) the answer is always False, even
+    under an explicit ``parallel=True``: rayon's pool may be unusable there, and
+    a fork-start DataLoader already parallelizes across its worker processes.
     """
+    if _FORKED:
+        return False
     policy = _PARALLEL.get()
     if policy is True or policy is False:
         return policy  # explicit: never consult the environment

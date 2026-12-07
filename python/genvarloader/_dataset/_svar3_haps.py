@@ -33,7 +33,7 @@ from numpy.typing import NDArray
 from seqpro.rag import Ragged
 
 from .._flat import _Flat
-from .._ragged import _COMP, RaggedAnnotatedHaps
+from .._ragged import RaggedAnnotatedHaps
 from .._threads import should_parallelize
 from .._utils import lengths_to_offsets
 from ..genvarloader import (
@@ -305,13 +305,9 @@ class Svar3Haps(Haps[_H]):
             rng=rng,
             deterministic=deterministic,
             splice_plan=None,
+            to_rc=to_rc,
         )
-        if to_rc is None or not bool(np.asarray(to_rc).any()):
-            return cast(_H, haps)
-        out = _Flat.from_offsets(
-            np.asarray(haps.data), haps.shape, np.asarray(haps.offsets, np.int64)
-        ).view("S1")
-        return cast(_H, out.reverse_masked(np.asarray(to_rc, np.bool_), comp=_COMP))
+        return cast(_H, haps)
 
     def _guard_unsupported(self) -> None:
         if self.min_af is not None or self.max_af is not None:
@@ -350,11 +346,15 @@ class Svar3Haps(Haps[_H]):
             contig = self._ds_to_store[ci]
             if contig is None:
                 continue  # no store contig: every haplotype is the reference
+            g_regions = np.ascontiguousarray(regions[qsel, 1:3], np.int32)
+            # Gate on the haplotype bytes the read walks, as the reconstruct call does.
+            span = int((g_regions[:, 1] - g_regions[:, 0]).clip(min=0).sum())
             d = svar3_hap_diffs(
                 self.store,
                 contig,
-                np.ascontiguousarray(regions[qsel, 1:3], np.int32),
+                g_regions,
                 np.ascontiguousarray(haps[qsel], np.uint32),
+                should_parallelize(span * self.ploidy),
             )
             diffs[qsel] = np.asarray(d, np.int32)
         return diffs
@@ -414,8 +414,11 @@ class Svar3Haps(Haps[_H]):
         """Reconstruct haplotypes and return the role's 7-tuple.
 
         ``geno_offset_idx`` is a placeholder (there are no stored genotypes);
-        ``keep``/``keep_offsets`` are None. ``to_rc`` is applied by
-        :meth:`__call__`, not here. Spliced reads go through :meth:`__call__`
+        ``keep``/``keep_offsets`` are None. ``to_rc`` (per query) reverse-
+        complements the marked queries' haplotypes in the kernel, as SVAR1's
+        fused path does; seqpro's reverse-complement is not used because it
+        always runs on rayon's global pool, which hangs in a forked DataLoader
+        worker. Spliced reads go through :meth:`__call__`
         (:meth:`_reconstruct_spliced`), so ``splice_plan`` must be None.
 
         Raises:
@@ -451,9 +454,15 @@ class Svar3Haps(Haps[_H]):
         total = int(out_offsets[-1])
         pad = np.uint8(self.reference.pad_char)
 
+        rc = (
+            None
+            if to_rc is None or not bool(np.asarray(to_rc).any())
+            else np.repeat(np.asarray(to_rc, np.bool_).reshape(b), P)
+        )
         groups = self._contig_groups(regions)
         out: NDArray[np.uint8] | None = None
         for ci, qsel in groups:
+            rows = (qsel[:, None] * P + np.arange(P)).ravel()
             ref_, ref_offsets = self._ref_for_contig(ci)
             g_regions = np.ascontiguousarray(regions[qsel, :3], np.int32)
             g_regions[:, 0] = 0  # index into the single-contig ref slice
@@ -473,6 +482,7 @@ class Svar3Haps(Haps[_H]):
                     pad,
                     ffi_len,
                     should_parallelize(int(g_off[-1])),
+                    to_rc=None if rc is None else np.ascontiguousarray(rc[rows]),
                 ),
                 np.uint8,
             )
@@ -482,7 +492,6 @@ class Svar3Haps(Haps[_H]):
             if out is None:
                 out = np.empty(total, np.uint8)
             # Scatter the group's rows to their global (q * P + p) positions.
-            rows = (qsel[:, None] * P + np.arange(P)).ravel()
             dst = out_offsets[rows]
             within = np.arange(int(g_off[-1]), dtype=np.int64) - np.repeat(
                 g_off[:-1], g_lens

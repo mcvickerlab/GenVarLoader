@@ -85,7 +85,7 @@ ds = ds.with_settings(parallel=False)   # True | False | "auto"
 
 **An explicit `True`/`False` beats `GVL_FORCE_PARALLEL`.** Precedence is *explicit setting > environment > size gate*, so a script that says `parallel=False` runs serial no matter what the environment says. Datasets that never set it stay on `"auto"` and behave exactly as before.
 
-The setting is per-dataset and travels with it, including into dataloader worker processes.
+The setting is per-dataset and travels with it, including into dataloader worker processes. One exception: in a **forked** process, such as a worker of `ds.to_dataloader(num_workers=...)` under the default fork start method, reads are always serial, whatever the setting or `GVL_FORCE_PARALLEL`. Rayon's thread pool does not survive a fork, so a parallel read in a forked worker could hang; the worker processes already supply the parallelism.
 
 ```{note}
 This governs *whether* to parallelize, not how many threads to use. The worker count is fixed at import from `GVL_NUM_THREADS`, because rayon reads it when its global thread pool initializes — so it cannot be varied per dataset.

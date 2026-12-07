@@ -324,7 +324,9 @@ class Dataset:
                 environment variable; :code:`"auto"` defers to it. Note this governs
                 *whether* to parallelize, not how many threads to use -- the worker
                 count is fixed at import from ``GVL_NUM_THREADS``, because rayon reads
-                it when its global pool initializes.
+                it when its global pool initializes. In a forked process, such as a
+                worker of :meth:`to_dataloader` with ``num_workers > 0``, reads are always
+                serial whatever this setting: rayon's thread pool does not survive a fork.
 
         Raises:
             ValueError: If ``parallel`` is not :code:`True`, :code:`False`, or :code:`"auto"`.
