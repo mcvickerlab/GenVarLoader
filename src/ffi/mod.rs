@@ -3077,7 +3077,7 @@ fn check_svar3_haps(haps: numpy::ndarray::ArrayView2<u32>, n_haps: u32) -> PyRes
 /// has no such contig, so every haplotype is the reference.
 ///
 /// `regions` is `(n, 3)` `(contig index into ref_offsets, read start, read end)`;
-/// `windows` is `(n, 3)` `(stored start, walk end, stored extended end)`;
+/// `windows` is `(n, 3)` `(fetch_start, walk_end, fetch_end)`;
 /// `out_offsets` is `(n * P + 1)`. `output_length >= 0` asserts every row has
 /// that length; `-1` means ragged. `to_rc` (`n * P`, row `k = q * P + p`)
 /// reverse-complements the marked rows in place, as SVAR1's fused kernel does.

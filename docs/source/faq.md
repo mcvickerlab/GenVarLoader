@@ -102,6 +102,8 @@ This governs *whether* to parallelize, not how many threads to use. The worker c
 
 Yes, for haplotypes. `gvl.write(variants="cohort.svar3")` links the dataset to a pre-built genoray `.svar3` store and queries haplotypes from it at read time, with no write-time genotype cache. Output is byte-identical to a `.svar` dataset of the same data. Annotated haplotypes, `variants` and variant-window output, haplotype-realigned tracks, non-default `var_fields`, `min_af`/`max_af`, and splicing with `var_filter="exonic"` raise `NotImplementedError`. `gvl.concat` does not support `.svar3` datasets yet. Open a `.svar3` dataset with `reference=`: without one, indexing raises `ValueError`. Build the store with `genoray.SparseVar3`, which ships in genoray 6.2.0 and later (gvl's minimum). Do not append samples or sites to the store after `gvl.write`: the dataset is then rejected on open and you must re-run `gvl.write`. See [write.md](write.md) for the details.
 
+You can also skip `gvl.write` entirely: `gvl.Dataset.from_svar3("cohort.svar3", "rois.bed", reference="ref.fa")` opens the store directly over your regions and reads byte-identical haplotypes. Nothing is written and opening does not scan the cohort, so this is the recommended path for very large cohorts. See [dataset.md](dataset.md#opening-an-svar3-store-without-writing).
+
 ## Should I use `.svar` or `.svar2` as my variant source?
 
 **Rewrite older `.svar` datasets with many regions per contig.** genoray before 6.2.0 could swap the extended ends of regions when more than 16 regions on one contig shared their first overlapping variant (an unstable sort in its batch range lookup, [d-laub/genoray#233](https://github.com/d-laub/genoray/issues/233)). gvl now requires genoray 6.2.0 or later. If you wrote a `.svar`-backed dataset with an older genoray and your BED has such regions, re-run `gvl.write`.
@@ -121,22 +123,16 @@ Yes. By default the ride-along `FlatVariants.flank_tokens` and the `ref_window`/
 
 ```python
 # ride-along flank tokens on flat "variants" output
-fv = (
-    ds.with_seqs("variants")
-    .with_output_format("flat")
-    .with_settings(
-        flank_length=128,
-        token_alphabet=b"ACGT",
-        unknown_token=4,
-        flank_source="haplotype",
-    )[0, 0]
+fopt = gvl.VariantsOpt(
+    flank_length=128, token_alphabet=b"ACGT", unknown_token=4, flank_source="haplotype"
 )
+fv = ds.with_output_format("flat").with_seqs(fopt)[0, 0]
 
 # variant windows
 opt = gvl.VarWindowOpt(
     flank_length=128, token_alphabet=b"ACGT", unknown_token=4, flank_source="haplotype"
 )
-win = ds.with_output_format("flat").with_seqs("variant-windows", opt)[0, 0]
+win = ds.with_output_format("flat").with_seqs(opt)[0, 0]
 ```
 
 With haplotype flanks, `alt_window` is exactly the haplotype around the variant (`flank5 . ALT . flank3`), and `ref_window` is the same haplotype context with only the focal variant reverted to REF. Flanks follow gvl's haplotype reconstruction: variants are applied left to right, and a variant that overlaps an earlier applied one is not on the haplotype. Such a variant's flanks are the haplotype around its reference position.
@@ -176,7 +172,7 @@ are reverse-complemented automatically when the BED includes `strand="-"`. See
 the [splicing guide](splicing.html) for BED construction and output shapes.
 
 For protein, translate the spliced haplotypes. On an `.svar3` dataset,
-`with_settings(hap_translate=True)` does this on the GPU (see "Spliced haplotypes as
+`with_seqs(gvl.HapOpt(device=..., translate=True))` does this on the GPU (see "Spliced haplotypes as
 protein" in the [dataset guide](dataset.md)). Either way the result is the real protein
 only when the BED holds CDS segments (as `gvl.get_splice_bed` writes; UTRs shift the
 reading frame) and `rc_neg=True` (the default) reverse-complements minus-strand transcripts.
@@ -198,9 +194,9 @@ These methods modify the type of output returned by a `gvl.Dataset`. In order to
 
 ## Why does `device=` raise a `RuntimeError` inside a DataLoader worker?
 
-Setting `VarWindowOpt(device=...)`, `with_settings(flank_device=...)` or `with_settings(hap_device=...)` makes `ds[...]` build tokens (or SVAR3 haplotypes) on the GPU. Indexing from inside a `torch.utils.data.DataLoader` worker would initialize CUDA in a forked or spawned worker process, which is unsafe, so gvl raises `RuntimeError` there. Keep the workers on the CPU and move only the final step to the GPU, in one of two ways:
+Setting `VarWindowOpt(device=...)`, `VariantsOpt(device=...)` or `gvl.HapOpt(device=...)` (all passed to `with_seqs`) makes `ds[...]` build tokens (or SVAR3 haplotypes) on the GPU. Indexing from inside a `torch.utils.data.DataLoader` worker would initialize CUDA in a forked or spawned worker process, which is unsafe, so gvl raises `RuntimeError` there. Keep the workers on the CPU and move only the final step to the GPU, in one of two ways:
 
 - `ds.to_dataloader(device="cuda:0")` (or set the device on the options and call `to_dataloader()`): workers build CPU `WindowPayload` / `HapPayload` objects and the main-process iterator builds the device tensors.
-- Set `build="deferred"` (or `flank_build="deferred"` / `hap_build="deferred"`), iterate your own `DataLoader` over the payloads, and call `payload.to_device(gpu_ref)` in the main process.
+- Set `deferred=True` on the option (`VarWindowOpt`, `VariantsOpt` or `gvl.HapOpt`), iterate your own `DataLoader` over the payloads, and call `payload.to_device(gpu_ref)` in the main process.
 
 See the "GPU variant windows" and "GPU haplotypes" sections of `dataset.md`.

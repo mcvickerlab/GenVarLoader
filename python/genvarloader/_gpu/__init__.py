@@ -36,8 +36,8 @@ def build_windows(
 
     Args:
         payload: A :class:`WindowPayload` from ``ds[...]`` with
-            ``VarWindowOpt(build="deferred")`` or
-            ``with_settings(flank_build="deferred")``.
+            ``VarWindowOpt(deferred=True)`` or
+            ``VariantsOpt(deferred=True)``.
         gpu_ref: The packed reference genome the dataset was opened with, e.g.
             ``GpuReference.from_reference(ds.reference, "cuda")``.
 
@@ -67,7 +67,7 @@ def build_haplotypes(payload: HapPayload, gpu_ref: GpuReference) -> DeviceHaps:
     token LUT, if the payload carries one, is applied last. Needs the ``gpu``
     extra (torch and triton), which is imported on the first call.
 
-    When ``payload.translate`` is set (``with_settings(hap_translate=True)``),
+    When ``payload.translate`` is set (``with_seqs(HapOpt(..., translate=True))``),
     each output sequence is then translated to protein with
     :func:`translate_on_device <genvarloader.translate_on_device>`, which adds
     one host sync to size the output (the DNA build alone never syncs).

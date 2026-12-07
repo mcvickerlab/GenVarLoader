@@ -14,7 +14,7 @@ def _require_gpu_extra() -> None:
 
     Uses ``importlib.util.find_spec``, so neither package is imported and CUDA is
     never initialized. Called wherever a device build is requested (a device on
-    ``VarWindowOpt`` / ``with_settings`` / ``to_dataloader``, building a
+    ``HapOpt`` / ``VariantsOpt`` / ``VarWindowOpt`` / ``to_dataloader``, building a
     ``GpuReference``, finishing a ``WindowPayload``), so a missing extra fails
     at setting time instead of on the first batch.
 

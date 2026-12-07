@@ -278,16 +278,6 @@ def _build_reconstructor(
     Invariant: after resolving view state, at least one of (active_seqs,
     active_tracks) must be non-None.
     """
-    if (
-        isinstance(seqs, Haps)
-        and seqs.hap_deferred
-        and seqs_kind not in ("haplotypes", None)
-    ):
-        raise NotImplementedError(
-            "with_settings(hap_build='deferred' / hap_device=...) only supports"
-            f" with_seqs('haplotypes'), not {seqs_kind!r}. Reset it with"
-            " with_settings(hap_build='eager') before changing the output kind."
-        )
     # Resolve active seqs from storage + view kind.
     active_seqs: Haps | Ref | None
     if seqs_kind is None or seqs is None:
@@ -337,12 +327,17 @@ def _build_reconstructor(
         case Ref() as s, Tracks() as t:
             return SeqsTracks(seqs=s, tracks=t)
         case Haps() as s, Tracks() as t:
+            if s.hap_deferred:
+                raise ValueError(
+                    "Tracks cannot be combined with a deferred/device haplotype build"
+                    " (with_seqs(HapOpt(deferred=True / device=...)))."
+                    " Disable tracks with with_tracks(False) or use with_seqs('haplotypes')."
+                )
             if s.deferred_requested:
-                raise NotImplementedError(
-                    "Tracks cannot be combined with deferred/device window builds"
-                    " (VarWindowOpt(build='deferred' / device=...),"
-                    " with_settings(flank_build='deferred' / flank_device=...) or"
-                    " with_settings(hap_build='deferred' / hap_device=...))."
+                raise ValueError(
+                    "Tracks cannot be combined with deferred/device window or"
+                    " flank-token builds (VarWindowOpt(deferred=True / device=...) or"
+                    " VariantsOpt(deferred=True / device=...))."
                     " Disable tracks with with_tracks(False) or use the eager CPU path."
                 )
             is_intervals = issubclass(t.kind, RaggedIntervals)

@@ -529,10 +529,11 @@ class Svar2Haps(Haps[_H]):
                     "'variant-windows' sequence types."
                 )
             if self.deferred_requested:
-                raise NotImplementedError(
-                    "Deferred/device window builds (VarWindowOpt(build='deferred' /"
-                    " device=...), with_settings(flank_build='deferred' /"
-                    " flank_device=...)) are not supported for SVAR2 (.svar2) datasets."
+                raise ValueError(
+                    "Deferred/device window and flank-token builds"
+                    " (VarWindowOpt(deferred=True / device=...),"
+                    " VariantsOpt(deferred=True / device=...)) are not supported for"
+                    " SVAR2 (.svar2) datasets."
                 )
             if self.filter == "exonic" and issubclass(self.kind, _FlatVariantWindows):
                 raise NotImplementedError(

@@ -12,6 +12,7 @@
 GenVarLoader provides a fast, memory efficient data structure for training sequence models on genetic variation. For example, this can be used to train a DNA language model on human genetic variation (e.g. [Dalla-Torre et al.](https://www.biorxiv.org/content/10.1101/2023.01.11.523679)) or train sequence to function models with genetic variation (e.g. [Celaj et al.](https://www.biorxiv.org/content/10.1101/2023.09.20.558508v1), [Drusinsky et al.](https://www.biorxiv.org/content/10.1101/2024.07.27.605449v1), [He et al.](https://www.biorxiv.org/content/10.1101/2024.10.15.618510v1), and [Rastogi et al.](https://www.biorxiv.org/content/10.1101/2024.09.23.614632v1)).
 
 - Avoid writing any sequences to disk (can save >2,000x storage vs. writing personalized genomes with bcftools consensus)
+- Open a genoray `.svar3` variant store directly over BED regions with `gvl.Dataset.from_svar3`, with no dataset write step
 - Generate haplotypes up to 1,000 times faster than reading a FASTA file
 - Generate tracks up to 450 times faster than reading a BigWig
 - **Supports indels** and re-aligns tracks to haplotypes that have them

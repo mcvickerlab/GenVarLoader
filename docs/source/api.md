@@ -68,6 +68,8 @@ Utilities for upgrading on-disk datasets written by older GVL versions.
 
 ### Personalized data
 
+Open a written dataset with [`Dataset.open()`](#genvarloader.Dataset.open), or an SVAR3 store directly over BED regions, with no write step, with [`Dataset.from_svar3()`](#genvarloader.Dataset.from_svar3).
+
 ```{eval-rst}
 .. currentmodule:: genvarloader
 
@@ -81,6 +83,12 @@ Utilities for upgrading on-disk datasets written by older GVL versions.
     :members:
 
 .. autoclass:: VarWindowOpt
+    :members:
+
+.. autoclass:: HapOpt
+    :members:
+
+.. autoclass:: VariantsOpt
     :members:
 
 .. autoclass:: RaggedDataset
@@ -197,7 +205,7 @@ Returned in place of the ragged containers when a Dataset uses [`with_output_for
 Needs the `gpu` extra (`pip install genvarloader[gpu]`). See
 the "GPU variant windows" and "GPU haplotypes" sections of `dataset.md`.
 `HapPayload`, `DeviceHaps` and `build_haplotypes` serve SVAR3 haplotypes
-(`with_settings(hap_build="deferred")` / `hap_device=`).
+(`with_seqs(HapOpt(deferred=True))` / `HapOpt(device=...)`).
 
 ```{eval-rst}
 .. currentmodule:: genvarloader

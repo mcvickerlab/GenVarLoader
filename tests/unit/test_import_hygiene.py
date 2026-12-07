@@ -22,6 +22,11 @@ check("import genvarloader")
 gvl.GpuReference, gvl.WindowPayload, gvl.build_windows
 gvl.HapPayload, gvl.DeviceHaps, gvl.build_haplotypes
 check("the lazy GPU exports")
+# Deferred option objects are CPU-only: no torch/triton needed or imported.
+gvl.HapOpt(deferred=True)
+gvl.VariantsOpt(flank_length=2, token_alphabet="ACGT", unknown_token=4, deferred=True)
+gvl.VarWindowOpt(flank_length=2, token_alphabet="ACGT", unknown_token=4, deferred=True)
+check("the deferred option objects")
 from genvarloader import *  # noqa: F403
 check("from genvarloader import *")
 """

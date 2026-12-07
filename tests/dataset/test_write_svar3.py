@@ -357,6 +357,58 @@ def test_write_svar3_matches_per_region_svar1(tmp_path: Path):
     assert (got[:, 2] > sb["chromEnd"].to_numpy()).sum() >= 10
 
 
+# Fixed lengths are capped by the shortest region (1 bp) + 2 * max_jitter.
+@pytest.mark.parametrize("output_length, jitter", [("ragged", 2), (5, 0), (1, 2)])
+def test_svar3_per_batch_fetch_bound_random_case(tmp_path: Path, output_length, jitter):
+    """Reads with a per-batch (per-row) fetch bound equal reads with the stored
+    one on the tie-rich random case, where a row's own bound can exceed the
+    write-time region bound (SVAR1 takes the greatest-POS call's end, not the
+    greatest end)."""
+    import dataclasses
+
+    _, svar3, bed = _random_case(_TIE_SEED, tmp_path)
+    p3 = tmp_path / "svar3.gvl"
+    gvl.write(p3, bed, variants=svar3, max_jitter=2)
+    ref = tmp_path / "ref.fa"
+
+    def open_(no_bound: bool):
+        ds = gvl.Dataset.open(p3, reference=ref, rng=7)
+        if no_bound:
+            ds = dataclasses.replace(
+                ds, _seqs=dataclasses.replace(ds._seqs, windows=None)
+            )
+        return (
+            ds.with_seqs("haplotypes")
+            .with_settings(jitter=jitter, deterministic=output_length == "ragged")
+            .with_len(output_length)
+        )
+
+    a, b = open_(False), open_(True)
+    for _ in range(2):
+        x, y = a[:, :], b[:, :]
+        if isinstance(x, np.ndarray):
+            assert np.array_equal(x.view("u1"), y.view("u1"))
+        else:
+            assert np.array_equal(np.asarray(x.offsets), np.asarray(y.offsets))
+            assert np.array_equal(
+                np.asarray(x.data).view("u1"), np.asarray(y.data).view("u1")
+            )
+    for r in range(a.n_regions):
+        for s in range(a.n_samples):
+            x, y = a[r, s], b[r, s]
+            xd = x if isinstance(x, np.ndarray) else np.asarray(x.data)
+            yd = y if isinstance(y, np.ndarray) else np.asarray(y.data)
+            assert np.array_equal(xd.view("u1"), yd.view("u1")), (r, s)
+
+    h = b._seqs
+    r_q = np.repeat(np.arange(a.n_regions), a.n_samples)
+    cells = np.tile(h.sample_haps, (a.n_regions, 1))
+    per_row = h._windows_for(r_q, cells)[:, 2].reshape(a.n_regions, a.n_samples)
+    stored = np.load(p3 / "regions.npy")[:, 2]
+    # Non-max semantics are real in this fixture: some row exceeds its region.
+    assert (per_row > stored[:, None]).any()
+
+
 def test_svar3_link_accepts_reconverted_store(
     vcf_and_ref, svar3_store: Path, tmp_path: Path
 ):

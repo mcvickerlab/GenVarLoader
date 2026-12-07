@@ -5,18 +5,42 @@ from __future__ import annotations
 import os
 import traceback
 from multiprocessing.shared_memory import SharedMemory
+from typing import TYPE_CHECKING
 
-import genvarloader as gvl
+import numpy as np
+
 from ._shm_layout import write_chunk
+
+if TYPE_CHECKING:
+    from ._dataset._recipe import Svar3Recipe, WrittenRecipe
 
 
 def _apply_schema(ds, schema: dict):
-    """Reapply a serializable schema dict to a freshly opened Dataset."""
+    """Reapply a serializable schema dict to a freshly rebuilt Dataset.
+
+    ``ds`` is what a recipe's ``open`` returns (any recipe kind): the schema
+    carries only settings, never how the dataset was opened.
+    """
+    if schema.get("splice_info") is False and ds.is_spliced:
+        # The recipe re-spliced on open but the parent is unspliced: undo it
+        # first, so every later setting applies to the unspliced rows.
+        ds = ds.with_settings(splice_info=False)
     if schema.get("with_seqs", "UNSET") != "UNSET":
         if schema.get("window_opt") is not None:
             from ._dataset._flat_variants import VarWindowOpt
 
-            ds = ds.with_seqs(schema["with_seqs"], VarWindowOpt(**schema["window_opt"]))
+            ds = ds.with_seqs(VarWindowOpt(**schema["window_opt"]))
+        elif schema["with_seqs"] == "variants" and schema.get("flank_length"):
+            from ._dataset._options import VariantsOpt
+
+            ds = ds.with_seqs(
+                VariantsOpt(
+                    flank_length=schema["flank_length"],
+                    token_alphabet=schema["token_alphabet"],
+                    unknown_token=schema["unknown_token"],
+                    flank_source=schema.get("flank_source") or "reference",
+                )
+            )
         else:
             ds = ds.with_seqs(schema["with_seqs"])
     if "with_tracks" in schema:
@@ -36,48 +60,55 @@ def _apply_schema(ds, schema: dict):
         settings_kwargs["max_af"] = schema["max_af"]
     if schema.get("var_filter") is not None:
         settings_kwargs["var_filter"] = schema["var_filter"]
-    if schema.get("var_fields") is not None:
-        settings_kwargs["var_fields"] = schema["var_fields"]
+    var_fields = schema.get("var_fields")
+    # Replay only a change: backends without variants output (SVAR3) reject any
+    # var_fields, including their own default.
+    if var_fields is not None and list(var_fields) != list(
+        getattr(ds._seqs, "var_fields", None) or []
+    ):
+        settings_kwargs["var_fields"] = var_fields
     if schema.get("unphased_union") is not None:
         settings_kwargs["unphased_union"] = schema["unphased_union"]
-    if schema.get("flank_length") is not None:
-        settings_kwargs["flank_length"] = schema["flank_length"]
-        settings_kwargs["token_alphabet"] = schema["token_alphabet"]
-        settings_kwargs["unknown_token"] = schema["unknown_token"]
-        if schema.get("flank_source") is not None:
-            settings_kwargs["flank_source"] = schema["flank_source"]
     if schema.get("dummy_variant") is not None:
         from ._dataset._flat_variants import DummyVariant
 
         settings_kwargs["dummy_variant"] = DummyVariant(**schema["dummy_variant"])
     if settings_kwargs:
         ds = ds.with_settings(**settings_kwargs)
+    if schema.get("output_length") is not None:
+        ds = ds.with_len(schema["output_length"])
+    regions = schema.get("region_subset_idxs")
+    samples = schema.get("sample_subset_idxs")
+    if regions is not None or samples is not None:
+        ds = ds.subset_to(
+            regions=None if regions is None else np.asarray(regions, np.intp),
+            samples=None if samples is None else np.asarray(samples, np.intp),
+        )
     return ds
 
 
 def producer_main(
-    dataset_path: str,
+    recipe: WrittenRecipe | Svar3Recipe,
     schema: dict,
     shm_names: list[str],
     events: list[tuple],
     index_queue,
     exc_q,
 ) -> None:
-    """Producer subprocess: opens dataset, replays schema, writes chunks to shm slots."""
+    """Producer subprocess: rebuilds the dataset from its recipe, replays schema, writes chunks to shm slots."""
     try:
         if os.environ.get("GVL_TEST_PRODUCER_RAISE") == "1":
             raise RuntimeError("test-injected producer failure")
 
         reference_path = schema.get("reference_path")
-        reference_in_memory = schema.get("reference_in_memory", True)
+        ref = None
         if reference_path is not None:
             from ._dataset._reference import Reference
 
-            ref = Reference.from_path(reference_path, in_memory=reference_in_memory)
-            ds = gvl.Dataset.open(dataset_path, reference=ref)
-        else:
-            ds = gvl.Dataset.open(dataset_path)
-        ds = _apply_schema(ds, schema)
+            ref = Reference.from_path(
+                reference_path, in_memory=schema.get("reference_in_memory", True)
+            )
+        ds = _apply_schema(recipe.open(ref), schema)
 
         shms = [SharedMemory(name=n) for n in shm_names]
         try:

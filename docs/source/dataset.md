@@ -25,6 +25,23 @@ All of the sequences in this dataset have shape `(regions: 4, samples: 4, ploidy
 Even though **all regions have a length of 3**, the personalized lengths can **differ because of indels**. Datasets can also represent variable length regions, in which case non-personalized data will also have different lengths.
 :::
 
+## Opening an SVAR3 store without writing
+
+A dataset usually comes from [`gvl.write()`](api.md#genvarloader.write) followed by [`Dataset.open()`](api.md#genvarloader.Dataset.open). For a genoray `.svar3` variant store you can skip the write: [`Dataset.from_svar3()`](api.md#genvarloader.Dataset.from_svar3) opens the store directly over a set of BED regions.
+
+```python
+ds = gvl.Dataset.from_svar3(
+    "cohort.svar3",
+    "rois.bed",  # or a polars DataFrame
+    reference="ref.fa",
+    max_jitter=128,
+).with_seqs("haplotypes")
+```
+
+Nothing is written to disk and opening does not scan the cohort, so it stays fast for very large cohorts. Reads are byte-identical to writing the same store and regions with `gvl.write` and opening the result. The regions are parsed exactly as `gvl.write` parses `bed`; extra columns are kept, so `region_names=` and `splice_info=` work as in `Dataset.open`. `samples=` selects and orders samples (by default every store sample, in store order; note that `gvl.write` sorts samples instead). As with `Dataset.open`, a `jitter` above `max_jitter` (or a negative `jitter` or `max_jitter`) raises `ValueError`. BED contig names match the store's with or without a `chr` prefix, and regions on a contig the store lacks return the reference sequence.
+
+The dataset has no tracks, and its `path` is the store path. It supports the same outputs as a written `.svar3` dataset. It works with every `to_dataloader()` mode: `mode=None` with any `num_workers` and either the fork or the spawn start method, `mode="buffered"`, and `mode="double_buffered"`. A loader process (the `double_buffered` producer, a spawned worker) reopens the store itself rather than sharing the parent's handle. Deferred and device builds (`HapOpt(deferred=True / device=...)`, `to_dataloader(device=...)`) need `mode=None`; with `mode="buffered"` or `"double_buffered"` they raise `ValueError`.
+
 ## Obtaining ragged, variable, or fixed length data
 
 The [`Dataset.output_length`](api.md#genvarloader.Dataset.output_length) setting changes whether it returns ragged, variable, or fixed length data. For the ragged case, the data is returned exactly as it exists in the dataset. For example, suppose we define the personalized dataset from above:
@@ -164,7 +181,7 @@ ds = gvl.Dataset.open("ds.gvl", reference="ref.fa", var_fields=["AF"])
 rv = ds.with_seqs("variants")[0, 0]
 rv["AF"]  # per-variant AF values, aligned with rv.alt/.start/.ilen
 
-win = ds.with_seqs("variant-windows", gvl.VarWindowOpt(...)).with_output_format("flat")[0, 0]
+win = ds.with_seqs(gvl.VarWindowOpt(...)).with_output_format("flat")[0, 0]
 win.fields["AF"]  # same field, alongside win.fields["start"]/["ilen"]
 ```
 
@@ -194,7 +211,7 @@ Install the extra (`torch>=2`, `triton>=3`):
 pip install genvarloader[gpu]
 ```
 
-Importing `genvarloader` never imports torch or triton, and `build="deferred"` (the CPU payload) needs neither. Asking for a device build without the extra (a `device` on `VarWindowOpt`, `flank_device`, `to_dataloader(device=)`, `GpuReference.from_reference`, or `payload.to_device`) raises an `ImportError` naming `genvarloader[gpu]` right away.
+Importing `genvarloader` never imports torch or triton, and `deferred=True` (the CPU payload) needs neither. Asking for a device build without the extra (a `device` on `VarWindowOpt` or `VariantsOpt`, `to_dataloader(device=)`, `GpuReference.from_reference`, or `payload.to_device`) raises an `ImportError` naming `genvarloader[gpu]` right away.
 
 The GPU path pays off for large batches (thousands or more variants per batch) and/or long flanks (large `flank_length`). At around a few hundred variants per batch it can be slower end-to-end than the CPU path, because each batch carries a fixed host-side cost of about 0.25–0.35 ms. See `experiments/bench_gpu_windows/README.md` for measurements.
 
@@ -208,26 +225,26 @@ The simplest route. Workers build payloads; the main-process iterator converts e
 import genvarloader as gvl
 
 opt = gvl.VarWindowOpt(flank_length=128, token_alphabet=b"ACGT", unknown_token=4)
-ds = ds.with_output_format("flat").with_seqs("variant-windows", opt)
+ds = ds.with_output_format("flat").with_seqs(opt)
 
 dl = ds.to_dataloader(batch_size=32, num_workers=4, device="cuda:0")
 for batch in dl:
     batch.alt_window  # device-backed token buffer
 ```
 
-`to_dataloader(device=)` returns a DataLoader-like iterable that forwards `len()` and attributes to the wrapped `DataLoader`. A user `transform` runs in the workers and receives the CPU `WindowPayload`, not device tensors. The device conversion happens afterwards in the main process. For flank tokens use `with_settings(flank_length=..., token_alphabet=..., unknown_token=..., flank_device="cuda:0")` on `with_seqs("variants")` instead, or pass `device=` to `to_dataloader`.
+`to_dataloader(device=)` returns a DataLoader-like iterable that forwards `len()` and attributes to the wrapped `DataLoader`. A user `transform` runs in the workers and receives the CPU `WindowPayload`, not device tensors. The device conversion happens afterwards in the main process. For flank tokens use `with_seqs(gvl.VariantsOpt(flank_length=..., token_alphabet=..., unknown_token=..., device="cuda:0"))` instead, or pass `device=` to `to_dataloader`.
 
 ### With your own DataLoader
 
-Set `build="deferred"` so `ds[...]` returns a `WindowPayload`, then finish the build yourself. Indexing with a whole batch of instances (`ds[region_idxs, sample_idxs]`) already returns one `WindowPayload` for the batch, so a plain torch `DataLoader` must not collate per-instance items: pass `batch_size=None` and a `BatchSampler` as the `sampler` (or supply your own `collate_fn`). Then call `payload.to_device(gpu_ref)` in the main process, e.g. in the training loop.
+Set `deferred=True` so `ds[...]` returns a `WindowPayload`, then finish the build yourself. Indexing with a whole batch of instances (`ds[region_idxs, sample_idxs]`) already returns one `WindowPayload` for the batch, so a plain torch `DataLoader` must not collate per-instance items: pass `batch_size=None` and a `BatchSampler` as the `sampler` (or supply your own `collate_fn`). Then call `payload.to_device(gpu_ref)` in the main process, e.g. in the training loop.
 
 ```python
 import torch.utils.data as td
 
 opt = gvl.VarWindowOpt(
-    flank_length=128, token_alphabet=b"ACGT", unknown_token=4, build="deferred"
+    flank_length=128, token_alphabet=b"ACGT", unknown_token=4, deferred=True
 )
-ds = ds.with_output_format("flat").with_seqs("variant-windows", opt)
+ds = ds.with_output_format("flat").with_seqs(opt)
 
 gpu_ref = gvl.GpuReference.from_reference(ds.reference, "cuda:0")
 tds = ds.to_torch_dataset(return_indices=False, transform=None)
@@ -239,16 +256,17 @@ for payload in dl:  # one WindowPayload per batch, built in the workers
 
 `ds.to_dataloader(batch_size=32, num_workers=4)` (without `device=`) sets up the same batch sampling and also yields one `WindowPayload` per batch.
 
-For ride-along flank tokens the equivalent setting is `with_settings(flank_build="deferred")`. Deferral applies only when `flank_length` and a token lookup table (`token_alphabet` + `unknown_token`) are set; otherwise the output is eager.
+For ride-along flank tokens the equivalent is `with_seqs(gvl.VariantsOpt(..., deferred=True))`. Deferral applies only when `flank_length` is non-zero; otherwise the output is eager. Any later `with_seqs` call without a `VariantsOpt` turns the deferred/device flank-token build off again (the flank settings stay).
 
 `GpuReference` holds the genome 2-bit packed on the device (about 0.8 GB for hg38; packing it the first time takes about 1.2 GB of host memory beyond the reference itself). The packed form is cached as `twobit-v1.npz` next to the `.gvlfa` reference cache. `gvl.GpuReference.from_reference(ref, device)` builds one; the `device=` paths reuse a process-wide cache so the genome is packed and uploaded once per device.
 
 ### Restrictions (v1)
 
-- `device=` (on `VarWindowOpt`, `flank_device`, or indexing) cannot be used while indexing inside a DataLoader worker, because CUDA must not be initialized in workers; this raises `RuntimeError`. Use `build="deferred"` plus `payload.to_device(...)`, or `to_dataloader(device=)`. See the [FAQ](faq.md).
+- `device=` (on `VarWindowOpt` or `VariantsOpt`) cannot be used while indexing inside a DataLoader worker, because CUDA must not be initialized in workers; this raises `RuntimeError`. Use `deferred=True` plus `payload.to_device(...)`, or `to_dataloader(device=)`. See the [FAQ](faq.md).
 - Deferred or device builds require `with_output_format("flat")` (`ValueError` otherwise).
-- `to_dataloader(mode="buffered" | "double_buffered")` with a deferred or device setting raises `NotImplementedError`.
-- `flank_source="haplotype"`, tracks, and `.svar2` datasets combined with deferred or device builds raise `NotImplementedError`.
+- `deferred=True` together with a `device` is invalid (`ValueError` when the option is built).
+- `to_dataloader(mode="buffered" | "double_buffered")` with a deferred or device setting raises `ValueError`.
+- `flank_source="haplotype"`, tracks, and `.svar2` datasets combined with deferred or device builds raise `ValueError`.
 - Device-backed outputs hold torch tensors, so the numpy helpers (`to_ragged`, slicing, `fill_empty_groups`, `reverse_masked`) raise `TypeError` on them.
 
 ## GPU haplotypes
@@ -265,7 +283,7 @@ The GPU path helps most with large batches of long windows. At 524,288 bp fixed-
 import genvarloader as gvl
 
 ds = gvl.Dataset.open("cohort.gvl", reference="hg38.fa").with_seqs("haplotypes")
-dev = ds.with_len(2048).with_settings(hap_device="cuda:0")
+dev = ds.with_len(2048).with_seqs(gvl.HapOpt(device="cuda:0"))
 haps = dev[region_idxs, sample_idxs]  # DeviceHaps, data: (b, ploidy, 2048) uint8
 ```
 
@@ -281,12 +299,12 @@ A user `transform` runs in the workers and receives the CPU `HapPayload`.
 
 ### With your own DataLoader
 
-`with_settings(hap_build="deferred")` makes `ds[...]` return a `HapPayload`, which needs neither torch nor triton and pickles cheaply. Finish it in the main process with `payload.to_device(gpu_ref)` (equivalently `gvl.build_haplotypes(payload, gpu_ref)`). As with window payloads, one `ds[r_idxs, s_idxs]` call returns one payload for the whole batch, so a plain torch `DataLoader` needs `batch_size=None` and a `BatchSampler` as `sampler`.
+`with_seqs(gvl.HapOpt(deferred=True))` makes `ds[...]` return a `HapPayload`, which needs neither torch nor triton and pickles cheaply. Finish it in the main process with `payload.to_device(gpu_ref)` (equivalently `gvl.build_haplotypes(payload, gpu_ref)`). As with window payloads, one `ds[r_idxs, s_idxs]` call returns one payload for the whole batch, so a plain torch `DataLoader` needs `batch_size=None` and a `BatchSampler` as `sampler`.
 
 ```python
 import torch.utils.data as td
 
-ds = ds.with_len(2048).with_settings(hap_build="deferred")
+ds = ds.with_len(2048).with_seqs(gvl.HapOpt(deferred=True))
 gpu_ref = gvl.GpuReference.from_reference(ds.reference, "cuda:0")
 tds = ds.to_torch_dataset(return_indices=False, transform=None)
 sampler = td.BatchSampler(td.RandomSampler(tds), batch_size=32, drop_last=False)
@@ -296,11 +314,11 @@ for payload in td.DataLoader(tds, batch_size=None, sampler=sampler, num_workers=
 
 ### Restrictions
 
-- SVAR3 datasets and `with_seqs("haplotypes")` only. Setting `hap_build="deferred"` or `hap_device` on another backend, or with another output kind, raises `NotImplementedError`. `with_settings(hap_build="eager")` turns it off again and clears `hap_device`.
-- Tracks combined with a deferred or device haplotype build raise `NotImplementedError`, as does `to_dataloader(mode="buffered" | "double_buffered")`.
-- A haplotype build and a deferred/device flank-token build (`flank_build` / `flank_device`) cannot both be set (`ValueError`).
-- `hap_device` cannot be used while indexing inside a DataLoader worker (`RuntimeError`); use `hap_build="deferred"` or `to_dataloader(device=)`. See the [FAQ](faq.md).
-- A token alphabet set with `with_settings(token_alphabet=...)` applies to flank tokens only; haplotypes stay bytes, matching the CPU output.
+- SVAR3 datasets only. `gvl.HapOpt(...)` selects haplotype output, so it cannot be attached to any other output kind; passing one with `device`, `deferred` or `translate` to `with_seqs` on an SVAR1/SVAR2 dataset raises `ValueError` (convert the variants with `genoray.SparseVar3.from_svar1` / `from_svar2` / `from_vcf`). `with_seqs("haplotypes")` (same as `gvl.HapOpt()`) or any other output kind turns it off again.
+- `gvl.HapOpt(device=..., deferred=True)` is invalid (`ValueError`): `deferred` builds a CPU payload to finish later, `device` builds now.
+- Tracks combined with a deferred or device haplotype build raise `ValueError`, as does `to_dataloader(mode="buffered" | "double_buffered")`.
+- `HapOpt(device=...)` cannot be used while indexing inside a DataLoader worker (`RuntimeError`); use `HapOpt(deferred=True)` or `to_dataloader(device=)`. See the [FAQ](faq.md).
+- A token alphabet set with `VariantsOpt(token_alphabet=...)` applies to flank tokens only; haplotypes stay bytes, matching the CPU output.
 
 ### Translating DNA to protein on the device
 
@@ -319,9 +337,9 @@ It needs the `gpu` extra; without it the call raises `ImportError`. CPU tensors 
 aa, aa_offsets = gvl.translate_on_device(seqs, offsets, truncate_stop=True)
 ```
 
-### Spliced haplotypes as protein: `hap_translate=True`
+### Spliced haplotypes as protein: `HapOpt(translate=True)`
 
-`with_settings(hap_translate=True)` runs that translation as the last step of the device build, so a spliced SVAR3 dataset yields each transcript haplotype as protein without the DNA ever leaving the GPU. The result is still a `DeviceHaps`: `data` holds the uint8 ASCII amino acids, `offsets` the int64 amino-acid offsets, one per (transcript, sample, ploid) haplotype (`prod(shape) + 1` entries, row-major over `shape`), and `shape` is unchanged, e.g. `(transcripts, samples, ploidy)`. Translation uses the rules above with `truncate_stop=False`: each spliced haplotype is read in frame from its first base, its trailing partial codon is dropped, and stops show as `*` without ending the protein. The protein equals `seqpro.AA.translate(..., unknown="X")` on the CPU spliced haplotype trimmed to a multiple of 3.
+`with_seqs(gvl.HapOpt(device=..., translate=True))` (or `HapOpt(deferred=True, translate=True)`) runs that translation as the last step of the device build, so a spliced SVAR3 dataset yields each transcript haplotype as protein without the DNA ever leaving the GPU. The result is still a `DeviceHaps`: `data` holds the uint8 ASCII amino acids, `offsets` the int64 amino-acid offsets, one per (transcript, sample, ploid) haplotype (`prod(shape) + 1` entries, row-major over `shape`), and `shape` is unchanged, e.g. `(transcripts, samples, ploidy)`. Translation uses the rules above with `truncate_stop=False`: each spliced haplotype is read in frame from its first base, its trailing partial codon is dropped, and stops show as `*` without ending the protein. The protein equals `seqpro.AA.translate(..., unknown="X")` on the CPU spliced haplotype trimmed to a multiple of 3.
 
 Because translation starts at the first base of each spliced haplotype, the output is the real protein only when the splice regions are CDS segments (as `gvl.get_splice_bed` writes; exon BEDs that include UTRs shift the frame) and `rc_neg=True` (the default), so minus-strand transcripts are reverse-complemented before translation. Otherwise the bytes still match seqpro but are not a meaningful protein.
 
@@ -329,9 +347,10 @@ Because translation starts at the first base of each spliced haplotype, the outp
 ds = gvl.Dataset.open(
     "cohort.gvl", reference="hg38.fa", splice_info=("transcript_id", "exon_number")
 ).with_seqs("haplotypes")
-prot = ds.with_settings(hap_device="cuda:0", hap_translate=True)[:, :]  # DeviceHaps of protein
-for prot in ds.with_settings(hap_translate=True).to_dataloader(batch_size=32, device="cuda:0"):
+prot = ds.with_seqs(gvl.HapOpt(device="cuda:0", translate=True))[:, :]  # DeviceHaps of protein
+tr = ds.with_seqs(gvl.HapOpt(deferred=True, translate=True))
+for prot in tr.to_dataloader(batch_size=32, device="cuda:0"):
     aa, aa_offsets = prot.data, prot.offsets
 ```
 
-It works on all three device paths: `hap_device`, `hap_build="deferred"` (the `HapPayload` carries the flag, so `payload.to_device(gpu_ref)` and `gvl.build_haplotypes` return protein), and `to_dataloader(device=)`. It needs an SVAR3 dataset with a splice map, `with_seqs("haplotypes")` and output length `"ragged"`; otherwise `with_settings`, `with_seqs` or `with_len` raises `ValueError` naming what is missing. Eager `ds[...]` with neither `hap_device` nor `hap_build="deferred"` also raises `ValueError`, because the CPU path does not translate. `with_settings(hap_translate=False)` turns it off.
+It works on all three device paths: `HapOpt(device=...)`, `HapOpt(deferred=True)` (the `HapPayload` carries the flag, so `payload.to_device(gpu_ref)` and `gvl.build_haplotypes` return protein), and `to_dataloader(device=)` over a deferred dataset. Because the CPU path does not translate, `gvl.HapOpt(translate=True)` without `device` or `deferred` raises `ValueError` on construction. It also needs an SVAR3 dataset with a splice map and output length `"ragged"`; otherwise `with_seqs`, `with_settings(splice_info=False)` or `with_len` raises `ValueError` naming what is missing. `with_seqs("haplotypes")` turns it off.
