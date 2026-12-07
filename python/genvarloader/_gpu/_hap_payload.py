@@ -250,6 +250,95 @@ class HapPayload:
             shape = self.shape[:ax] + self.shape[ax + 1 :]
         return replace(self, shape=shape)
 
+    @property
+    def out_offsets(self) -> NDArray[np.int64]:
+        """Byte offsets of each output sequence: per group when spliced, else per row."""
+        return (
+            self.group_offsets if self.group_offsets is not None else self.row_offsets
+        )
+
+    def to_fixed(self, length: int) -> HapPayload:
+        """Mark every output sequence as ``length`` long (``(*shape, length)`` on device).
+
+        The payload-side twin of the CPU ``to_fixed`` step for an integer
+        ``output_length``: the planner already wrote fixed-length rows.
+
+        Args:
+            length: The length every sequence must have.
+
+        Returns:
+            A new payload sharing every array.
+
+        Raises:
+            ValueError: If some sequence is not ``length`` long.
+        """
+        length = int(length)
+        if (np.diff(self.out_offsets) != length).any():
+            raise ValueError(f"to_fixed({length}) but not every sequence has it.")
+        return replace(self, fixed_length=length)
+
+    def pad_to_max(self, pad_byte: int = ord("N")) -> HapPayload:
+        """Right-pad every output sequence to the longest one with ``pad_byte``.
+
+        The payload-side twin of the CPU ``"variable"`` output step
+        (``to_padded(b"N")``): each sequence gets one extra row after its own
+        rows, holding the pad. The pad row is never reverse-complemented, so the
+        pad stays on the right of a reverse-complemented sequence, as on the CPU.
+
+        Args:
+            pad_byte: The byte to pad with. PAD segments write it when it equals
+                :attr:`pad_char`; otherwise ALT segments copy it from a run
+                appended to :attr:`alt_pool`.
+
+        Returns:
+            A new fixed-length payload with one group per output sequence.
+        """
+        out_off = self.out_offsets
+        n_seq = len(out_off) - 1
+        seq_len = np.diff(out_off)
+        L = int(seq_len.max()) if n_seq else 0
+        pad_len = (L - seq_len).astype(np.int64)
+        # Old-row index each sequence's pad row is inserted before (one past its
+        # last row). Zero-length rows on a boundary may land in either group:
+        # they hold no bytes and no segments, so the output is the same.
+        if self.group_offsets is None:
+            seq_end = np.arange(1, n_seq + 1, dtype=np.int64)
+        else:
+            seq_end = np.searchsorted(self.row_offsets[1:], out_off[1:], side="right")
+        has_pad = pad_len > 0
+
+        alt_pool = self.alt_pool
+        if int(pad_byte) == self.pad_char:
+            kind, src = SEG_PAD, 0
+        else:
+            kind, src = SEG_ALT, len(alt_pool)
+            alt_pool = np.concatenate([alt_pool, np.full(L, pad_byte, np.uint8)])
+        at = self.row_seg_offsets[seq_end][has_pad]
+        seg_counts = np.insert(
+            np.diff(self.row_seg_offsets), seq_end, has_pad.astype(np.int64)
+        )
+        rso = np.zeros(len(seg_counts) + 1, np.int64)
+        np.cumsum(seg_counts, out=rso[1:])
+        plan = {
+            "seg_out": np.insert(self.seg_out, at, 0),
+            "seg_len": np.insert(self.seg_len, at, pad_len[has_pad]),
+            "seg_kind": np.insert(self.seg_kind, at, kind),
+            "seg_src": np.insert(self.seg_src, at, src),
+            "row_seg_offsets": rso,
+            "row_len": np.insert(np.diff(self.row_offsets), seq_end, pad_len),
+            "alt_pool": alt_pool,
+        }
+        return HapPayload.from_plan(
+            plan,
+            rc=np.insert(self.rc, seq_end, False),
+            shape=self.shape,
+            contig_lengths=self.contig_lengths,
+            pad_char=self.pad_char,
+            group_offsets=np.arange(n_seq + 1, dtype=np.int64) * L,
+            fixed_length=L,
+            token_lut=self.token_lut,
+        )
+
     def reverse_masked(self, mask: NDArray[np.bool_]) -> HapPayload:
         """Flag selected rows for reverse complement; no bytes move.
 

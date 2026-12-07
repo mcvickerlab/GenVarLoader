@@ -247,6 +247,8 @@ class Dataset:
         flank_source: Literal["reference", "haplotype"] | None = None,
         flank_build: Literal["eager", "deferred"] | None = None,
         flank_device: str | None = None,
+        hap_build: Literal["eager", "deferred"] | None = None,
+        hap_device: str | None = None,
         dummy_variant: "DummyVariant | Literal[False] | None" = None,
         unphased_union: bool | None = None,
         realign_tracks: bool | None = None,
@@ -297,6 +299,19 @@ class Dataset:
             flank_device: Device (e.g. ``"cuda:0"``; a ``torch.device`` is stored as its ``str``) to build
                 ride-along ``flank_tokens`` on. Same restrictions as ``flank_build="deferred"``. Raises
                 ``ImportError`` if the ``gpu`` extra (torch and triton) is not installed.
+            hap_build: Where haplotypes are built for :code:`with_seqs("haplotypes")` on an SVAR3
+                (``.svar3``) dataset. ``"eager"`` (default) builds them on the CPU and also clears any
+                ``hap_device``. ``"deferred"`` makes ``ds[...]`` return a picklable, CPU-only
+                :class:`HapPayload <genvarloader.HapPayload>` (a plan of copy segments) to be gathered
+                on a device later with :func:`build_haplotypes <genvarloader.build_haplotypes>`.
+                Works with every output length, jitter, ``deterministic``, ``rc_neg`` and spliced
+                datasets. Raises ``NotImplementedError`` on other backends, with tracks, or with any
+                other output kind, and ``ValueError`` when combined with a deferred/device flank-token
+                build.
+            hap_device: Device (e.g. ``"cuda:0"``; a ``torch.device`` is stored as its ``str``) to
+                build haplotypes on: ``ds[...]`` returns :class:`DeviceHaps <genvarloader.DeviceHaps>`
+                whose bytes equal the CPU output. Same restrictions as ``hap_build="deferred"``. Raises
+                ``ImportError`` if the ``gpu`` extra (torch and triton) is not installed.
             dummy_variant: A :class:`DummyVariant` to insert into empty (region, sample, ploid) variant
                 groups so every group has at least one variant. Valid for the ``"variants"``
                 and ``"variant-windows"`` outputs (see
@@ -327,7 +342,11 @@ class Dataset:
                 it when its global pool initializes.
 
         Raises:
-            ValueError: If ``parallel`` is not :code:`True`, :code:`False`, or :code:`"auto"`.
+            ValueError: If ``parallel`` is not :code:`True`, :code:`False`, or :code:`"auto"`;
+                ``hap_build`` is not ``"eager"``/``"deferred"``; or a deferred/device haplotype
+                build is combined with a deferred/device flank-token build.
+            NotImplementedError: If ``hap_build="deferred"`` or ``hap_device`` is set on a dataset
+                that is not SVAR3-backed or does not output haplotypes.
         """
         to_evolve = {}
 
@@ -504,6 +523,53 @@ class Dataset:
                 _require_gpu_extra()
                 build_kw["flank_device"] = str(flank_device)
             to_evolve["_seqs"] = replace(haps, **build_kw)
+
+        if hap_build is not None or hap_device is not None:
+            from ._svar3_haps import Svar3Haps
+
+            if not isinstance(self._seqs, Svar3Haps):
+                raise NotImplementedError(
+                    "with_settings(hap_build='deferred' / hap_device=...) is only"
+                    " supported for SVAR3 (.svar3) datasets."
+                )
+            if self._seqs_kind != "haplotypes":
+                raise NotImplementedError(
+                    "with_settings(hap_build='deferred' / hap_device=...) only supports"
+                    f" with_seqs('haplotypes'), not {self._seqs_kind!r}."
+                )
+            haps = to_evolve.get("_seqs", self._seqs)
+            hap_kw: dict[str, Any] = {}
+            if hap_build is not None:
+                if hap_build not in ("eager", "deferred"):
+                    raise ValueError(
+                        f"hap_build must be 'eager' or 'deferred', got {hap_build!r}"
+                    )
+                if hap_build == "eager" and hap_device is not None:
+                    raise ValueError(
+                        "hap_build='eager' builds on the CPU; it cannot be combined"
+                        " with hap_device."
+                    )
+                hap_kw["hap_build"] = hap_build
+                if hap_build == "eager":
+                    hap_kw["hap_device"] = None
+            if hap_device is not None:
+                from .._gpu._deps import _require_gpu_extra
+
+                _require_gpu_extra()
+                hap_kw["hap_device"] = str(hap_device)
+            to_evolve["_seqs"] = replace(haps, **hap_kw)
+
+        new_haps = to_evolve.get("_seqs", self._seqs)
+        if (
+            isinstance(new_haps, Haps)
+            and new_haps.hap_deferred
+            and new_haps.flank_deferred
+        ):
+            raise ValueError(
+                "A deferred/device haplotype build (hap_build / hap_device) cannot be"
+                " combined with a deferred/device flank-token build (flank_build /"
+                " flank_device); set only one."
+            )
 
         if unphased_union is not None:
             if not isinstance(self._seqs, Haps):
@@ -1887,36 +1953,58 @@ class Dataset:
         return replace(self, _tracks=new_tracks)  # type: ignore[bad-return]  # dataclasses.replace returns Self but pyrefly widens to base Dataset union
 
     def _deferred_haps(self) -> Haps | None:
-        """The active reconstructor when it would return a ``WindowPayload``, else ``None``."""
+        """The active reconstructor when it would return a deferred payload, else ``None``."""
         recon = self._recon
         if isinstance(recon, Haps) and recon.deferred_requested:
             return recon
         return None
 
     def _window_device(self) -> str | None:
-        """Device set on the active window / flank-token build (``VarWindowOpt.device`` or ``flank_device``)."""
+        """Device set on the active deferred build (``VarWindowOpt.device``, ``flank_device`` or ``hap_device``)."""
         haps = self._deferred_haps()
         if haps is None:
             return None
+        if haps.kind is RaggedSeqs:
+            return haps.hap_device
         if issubclass(haps.kind, _FlatVariantWindows):
             assert haps.window_opt is not None
             return haps.window_opt.device
         return haps.flank_device
 
     def _as_deferred(self) -> Self:
-        """Copy with the window / flank-token build set to ``"deferred"`` and the device cleared.
+        """Copy with the active device build set to ``"deferred"`` and the device cleared.
+
+        Picks ``hap_build`` for SVAR3 haplotype output, else the window /
+        flank-token build.
 
         Raises:
-            ValueError: If the dataset does not output variant windows or variants
-                with flank tokens, or its output format is not ``"flat"``.
+            ValueError: If the dataset outputs neither SVAR3 haplotypes, variant
+                windows nor variants with flank tokens, or a window / flank-token
+                build's output format is not ``"flat"``.
         """
-        if self.output_format != "flat":
+        from ._svar3_haps import Svar3Haps
+
+        recon = self._recon
+        seqs = self._seqs
+        if (
+            isinstance(recon, Svar3Haps)
+            and isinstance(seqs, Svar3Haps)
+            and recon.kind is RaggedSeqs
+        ):
+            new_seqs = replace(seqs, hap_build="deferred", hap_device=None)
+            new_recon = _build_reconstructor(
+                new_seqs, self._tracks, self._seqs_kind, self.realign_tracks
+            )
+            return replace(self, _seqs=new_seqs, _recon=new_recon)
+        is_window = isinstance(recon, Haps) and (
+            issubclass(recon.kind, _FlatVariantWindows)
+            or issubclass(recon.kind, RaggedVariants)
+        )
+        if is_window and self.output_format != "flat":
             raise ValueError(
                 "Deferred/device window builds require the flat output format;"
                 " call with_output_format('flat')."
             )
-        recon = self._recon
-        seqs = self._seqs
         if (
             isinstance(recon, Haps)
             and isinstance(seqs, Haps)
@@ -1938,9 +2026,10 @@ class Dataset:
         else:
             raise ValueError(
                 "device= requires variant-window output (with_seqs('variant-windows',"
-                " ...)) or variants with flank tokens (with_seqs('variants') and"
+                " ...)), variants with flank tokens (with_seqs('variants') and"
                 " with_settings(flank_length=..., token_alphabet=...,"
-                " unknown_token=...))."
+                " unknown_token=...)), or haplotypes from an SVAR3 (.svar3) dataset"
+                " (with_seqs('haplotypes'))."
             )
         new_recon = _build_reconstructor(
             new_seqs, self._tracks, self._seqs_kind, self.realign_tracks
@@ -2044,26 +2133,28 @@ class Dataset:
             copy: Only used when :code:`mode="double_buffered"`. If :code:`True` (default), each batch owns its data. If :code:`False`,
                 batches are zero-copy views into shared memory and are only valid until the next batch is yielded.
             heartbeat_seconds: Only used when :code:`mode="double_buffered"`. Seconds to wait per slot before checking that the producer is still alive.
-            device: Device (e.g. :code:`"cuda"` or :code:`"cuda:0"`) to build variant-window or flank tokens on. Defaults to
-                the device set with :code:`VarWindowOpt(device=...)` (variant-windows output), else
-                :code:`with_settings(flank_device=...)` (variants output), if any. With a device, the workers (or the main
-                process when :code:`num_workers=0`) only build CPU :class:`WindowPayload` objects, exactly as with
-                :code:`build="deferred"` (so a :code:`transform` receives payloads), and each batch's payloads are built on
-                the device in the main process. Needs the :code:`gpu` extra (torch and triton), the flat output format and
-                :code:`mode=None`.
+            device: Device (e.g. :code:`"cuda"` or :code:`"cuda:0"`) to build variant-window tokens, flank tokens or
+                SVAR3 haplotypes on. Defaults to the device set with :code:`VarWindowOpt(device=...)` (variant-windows
+                output), :code:`with_settings(flank_device=...)` (variants output) or
+                :code:`with_settings(hap_device=...)` (haplotypes output of an SVAR3 dataset), if any. With a device, the
+                workers (or the main process when :code:`num_workers=0`) only build CPU :class:`WindowPayload` /
+                :class:`HapPayload` objects, exactly as with :code:`build="deferred"` (so a :code:`transform` receives
+                payloads), and each batch's payloads are built on the device in the main process, yielding
+                :class:`DeviceHaps` for haplotypes. Needs the :code:`gpu` extra (torch and triton) and :code:`mode=None`;
+                window and flank-token builds also need the flat output format.
 
         Returns:
             A :class:`DataLoader <torch.utils.data.DataLoader>`, or a :code:`DeviceDataLoader` wrapping one when a device is
-            in effect. The wrapper yields the same batches with every :class:`WindowPayload` (the whole batch, or an
-            element of a top-level tuple, list or dict) replaced by its device-built output; :code:`len()` and every other
-            attribute are forwarded to the wrapped loader.
+            in effect. The wrapper yields the same batches with every :class:`WindowPayload` or :class:`HapPayload` (the
+            whole batch, or an element of a top-level tuple, list or dict) replaced by its device-built output;
+            :code:`len()` and every other attribute are forwarded to the wrapped loader.
 
         Raises:
             NotImplementedError: If :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"` and a device or a
-                deferred window / flank-token build is set.
+                deferred window / flank-token / haplotype build is set.
             ImportError: If ``device`` is given and the :code:`gpu` extra (torch and triton) is not installed.
-            ValueError: If a device is given but the dataset outputs neither variant windows nor variants with flank
-                tokens.
+            ValueError: If a device is given but the dataset outputs neither variant windows, variants with flank
+                tokens, nor SVAR3 haplotypes.
         """
         if device is not None:
             from .._gpu._deps import _require_gpu_extra
@@ -2074,9 +2165,10 @@ class Dataset:
             if eff_device is not None or self._deferred_haps() is not None:
                 raise NotImplementedError(
                     f"mode={mode!r} does not support deferred or device window /"
-                    " flank-token builds (VarWindowOpt(build='deferred' / device=...),"
-                    " with_settings(flank_build='deferred' / flank_device=...), or"
-                    " to_dataloader(device=...)). Use mode=None."
+                    " flank-token / haplotype builds (VarWindowOpt(build='deferred' /"
+                    " device=...), with_settings(flank_build='deferred' /"
+                    " flank_device=...), with_settings(hap_build='deferred' /"
+                    " hap_device=...), or to_dataloader(device=...)). Use mode=None."
                 )
             # Buffered modes operate directly on the Dataset, not on a TorchDataset wrapper,
             # because they need access to _output_bytes_per_instance and raw indexing.
@@ -2167,8 +2259,9 @@ class Dataset:
             raise RuntimeError(
                 f"Indexing with a device window build (device={device!r}) is not"
                 " allowed inside a DataLoader worker: workers must not use CUDA."
-                ' Set build="deferred" (VarWindowOpt(build="deferred") or'
-                ' with_settings(flank_build="deferred")) for the worker and build on'
+                ' Set build="deferred" (VarWindowOpt(build="deferred"),'
+                ' with_settings(flank_build="deferred") or'
+                ' with_settings(hap_build="deferred")) for the worker and build on'
                 " the device in the main process, or use"
                 " Dataset.to_dataloader(device=...), which does this for you."
             )
@@ -2207,16 +2300,18 @@ class Dataset:
         return reference
 
     def _payloads_to_device(self, out: Any, device: str) -> Any:
-        """Build every ``WindowPayload`` in ``out`` (one output or a tuple) on ``device``."""
+        """Build every ``WindowPayload`` / ``HapPayload`` in ``out`` (one output or a tuple) on ``device``."""
+        from .._gpu._hap_payload import HapPayload
         from .._gpu._payload import WindowPayload
         from .._gpu._reference import get_gpu_reference
 
         gpu_ref = get_gpu_reference(self._require_reference(), device)
+        payloads = (WindowPayload, HapPayload)
         if isinstance(out, tuple):
             return tuple(
-                o.to_device(gpu_ref) if isinstance(o, WindowPayload) else o for o in out
+                o.to_device(gpu_ref) if isinstance(o, payloads) else o for o in out
             )
-        return out.to_device(gpu_ref) if isinstance(out, WindowPayload) else out
+        return out.to_device(gpu_ref) if isinstance(out, payloads) else out
 
 
 SEQ = TypeVar("SEQ", NDArray[np.bytes_], AnnotatedHaps, RaggedVariants)

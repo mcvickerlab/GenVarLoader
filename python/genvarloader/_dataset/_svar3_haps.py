@@ -15,7 +15,9 @@ from ``regions.npy`` and the input regions.
 
 Supported: ``with_seqs("haplotypes")`` / ``"reference"`` with any output length,
 jitter, ``deterministic`` and ``rc_neg``, and spliced haplotypes
-(``splice_info``). Everything else (annotated haps, variants and variant
+(``splice_info``). With ``with_settings(hap_build="deferred")`` (or a
+``hap_device``) haplotypes come back as a :class:`HapPayload` planned by the
+same Rust core (``plan_svar3_haplotype_segments``) instead of bytes. Everything else (annotated haps, variants and variant
 windows, haplotype-realigned tracks, ``min_af``/``max_af``, ``var_fields``, the
 exonic filter) raises ``NotImplementedError``.
 """
@@ -36,8 +38,10 @@ from .._flat import _Flat
 from .._ragged import _COMP, RaggedAnnotatedHaps
 from .._threads import should_parallelize
 from .._utils import lengths_to_offsets
+from .._gpu._hap_payload import HapPayload
 from ..genvarloader import (
     Svar3Store,
+    plan_svar3_haplotype_segments,
     reconstruct_haplotypes_from_svar3,
     reconstruct_haplotypes_spliced_from_svar3,
     svar3_hap_diffs,
@@ -296,6 +300,13 @@ class Svar3Haps(Haps[_H]):
             _unsupported("with_seqs('variants') / 'variant-windows'")
         if issubclass(self.kind, RaggedAnnotatedHaps):
             _unsupported("with_seqs('annotated')")
+        if self.hap_deferred:
+            if splice_plan is not None:
+                return cast(_H, self._payload_spliced(idx, regions, splice_plan, to_rc))
+            return cast(
+                _H,
+                self._payload(idx, regions, output_length, rng, deterministic, to_rc),
+            )
         if splice_plan is not None:
             return cast(_H, self._reconstruct_spliced(idx, regions, splice_plan, to_rc))
         haps, *_ = self.get_haps_and_shifts(
@@ -428,18 +439,10 @@ class Svar3Haps(Haps[_H]):
         regions = np.asarray(regions, np.int32)
         P = self.ploidy
         b = len(idx)
-        lengths = (regions[:, 2] - regions[:, 1]).astype(np.int32)
         r_q, haps = self._cells(idx)
-
-        # Same arithmetic and the same single RNG draw as Svar1Haps._prepare_request.
-        diffs = self._haplotype_diffs(idx, regions)
-        hap_lengths = (lengths[:, None] + diffs).astype(np.int32)
-        if deterministic or isinstance(output_length, str):
-            shifts = np.zeros((b, P), np.int32)
-        else:
-            max_shift = diffs.clip(min=0)
-            max_shift += (lengths - output_length).clip(min=0)[:, None]
-            shifts = rng.integers(0, max_shift + 1, dtype=np.int32)
+        diffs, hap_lengths, shifts = self._draw_shifts(
+            idx, regions, output_length, rng, deterministic
+        )
 
         if isinstance(output_length, int):
             out_lengths = np.full((b, P), output_length, np.int64)
@@ -504,6 +507,164 @@ class Svar3Haps(Haps[_H]):
             hap_lengths,
             None,
             None,
+        )
+
+    def _draw_shifts(
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.int32],
+        output_length: Literal["ragged", "variable"] | int,
+        rng: np.random.Generator,
+        deterministic: bool,
+    ) -> tuple[NDArray[np.int32], NDArray[np.int32], NDArray[np.int32]]:
+        """``(b, P)`` length deltas, haplotype lengths and shifts of each query.
+
+        Same arithmetic and the same single RNG draw as
+        ``Svar1Haps._prepare_request``, shared by the eager and deferred paths so
+        both consume the generator identically.
+        """
+        lengths = (regions[:, 2] - regions[:, 1]).astype(np.int32)
+        diffs = self._haplotype_diffs(idx, regions)
+        hap_lengths = (lengths[:, None] + diffs).astype(np.int32)
+        if deterministic or isinstance(output_length, str):
+            shifts = np.zeros((len(regions), self.ploidy), np.int32)
+        else:
+            max_shift = diffs.clip(min=0)
+            max_shift += (lengths - output_length).clip(min=0)[:, None]
+            shifts = rng.integers(0, max_shift + 1, dtype=np.int32)
+        return diffs, hap_lengths, shifts
+
+    # ---- deferred (HapPayload) ----
+
+    def _plan_rows(
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.int32],
+        shifts: NDArray[np.int32],
+        ffi_len: int,
+    ) -> dict[str, NDArray]:
+        """Plan every ``(query, ploid)`` row, in ``q * P + p`` order.
+
+        One ``plan_svar3_haplotype_segments`` call per contig group (each with
+        its own ``ref_global_offset``), then the groups' rows are scattered to
+        their global positions as :meth:`get_haps_and_shifts` does with bytes.
+        """
+        assert self.reference is not None, "haplotypes need a reference"
+        P = self.ploidy
+        r_q, haps = self._cells(idx)
+        pad = np.uint8(self.reference.pad_char)
+        plans: list[dict[str, NDArray]] = []
+        rows: list[NDArray[np.intp]] = []
+        for ci, qsel in self._contig_groups(regions):
+            ref_, ref_offsets = self._ref_for_contig(ci)
+            g_regions = np.ascontiguousarray(regions[qsel, :3], np.int32)
+            g_regions[:, 0] = 0  # index into the single-contig ref slice
+            plans.append(
+                plan_svar3_haplotype_segments(
+                    self.store,
+                    self._ds_to_store[ci],
+                    g_regions,
+                    np.ascontiguousarray(self.windows[r_q[qsel]], np.int32),
+                    np.ascontiguousarray(haps[qsel], np.uint32),
+                    np.ascontiguousarray(shifts[qsel], np.int32),
+                    ref_,
+                    ref_offsets,
+                    int(self.reference.offsets[ci]),
+                    pad,
+                    ffi_len,
+                    should_parallelize(len(qsel) * P),
+                )
+            )
+            rows.append((qsel[:, None] * P + np.arange(P)).ravel())
+        plan = _concat_plans(plans)
+        src = np.empty(len(regions) * P, np.intp)
+        if rows:
+            src[np.concatenate(rows)] = np.arange(len(src))
+        return _take_rows(plan, src)
+
+    def _new_payload(
+        self,
+        plan: dict[str, NDArray],
+        rc: NDArray[np.bool_],
+        shape: tuple[int, ...],
+        group_offsets: NDArray[np.int64] | None = None,
+    ) -> HapPayload:
+        ref = self.reference
+        assert ref is not None
+        return HapPayload.from_plan(
+            plan,
+            rc=rc,
+            shape=shape,
+            contig_lengths=np.diff(ref.offsets),
+            pad_char=int(ref.pad_char),
+            group_offsets=group_offsets,
+        )
+
+    def _payload(
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        output_length: Literal["ragged", "variable"] | int,
+        rng: np.random.Generator,
+        deterministic: bool,
+        to_rc: NDArray[np.bool_] | None,
+    ) -> HapPayload:
+        """Plan unspliced haplotypes as a ``(b, P)`` :class:`HapPayload`.
+
+        Rows, shifts (the same single RNG draw) and bytes match
+        :meth:`get_haps_and_shifts`. ``to_rc`` sets per-row ``rc`` flags instead
+        of reversing bytes; the query path pads ``"variable"`` output and fixes
+        integer lengths on the payload afterwards, as it does for CPU bytes.
+        """
+        self._guard_unsupported()
+        regions = np.asarray(regions, np.int32)
+        P = self.ploidy
+        b = len(idx)
+        _, _, shifts = self._draw_shifts(
+            idx, regions, output_length, rng, deterministic
+        )
+        ffi_len = int(output_length) if isinstance(output_length, int) else -1
+        plan = self._plan_rows(idx, regions, shifts, ffi_len)
+        if to_rc is None:
+            rc = np.zeros(b * P, np.bool_)
+        else:
+            rc = np.repeat(np.asarray(to_rc, np.bool_), P)
+        return self._new_payload(plan, rc, (b, P))
+
+    def _payload_spliced(
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        splice_plan: "SplicePlan",
+        to_rc: "NDArray[np.bool_] | None",
+    ) -> HapPayload:
+        """Plan spliced haplotypes as a per-transcript :class:`HapPayload`.
+
+        Mirrors :meth:`_reconstruct_spliced`: rows are planned unspliced (shifts
+        are zero, as ``_getitem_spliced`` asserts ``jitter == 0`` and
+        ``deterministic``), then gathered into the plan's permuted order, so row
+        ``j`` is ``k = permutation[j]``. ``to_rc`` (per element, permuted order)
+        becomes the ``rc`` flags and ``group_offsets`` the per-transcript offsets.
+        """
+        self._guard_unsupported()
+        regions = np.asarray(regions, np.int32)
+        P = self.ploidy
+        b = len(idx)
+        perm = np.asarray(splice_plan.permutation, np.intp)
+        if len(perm) != b * P:
+            raise AssertionError(
+                f"splice permutation length {len(perm)} != n_queries*ploidy {b * P}"
+            )
+        plan = self._plan_rows(idx, regions, np.zeros((b, P), np.int32), -1)
+        plan = _take_rows(plan, perm)
+        rc = (
+            np.zeros(len(perm), np.bool_)
+            if to_rc is None
+            else np.asarray(to_rc, np.bool_)
+        )
+        shape = tuple(int(d) for d in splice_plan.flat_out_shape if d is not None)
+        return self._new_payload(
+            plan, rc, shape, np.asarray(splice_plan.group_offsets, np.int64)
         )
 
     def _reconstruct_spliced(
@@ -585,3 +746,52 @@ class Svar3Haps(Haps[_H]):
         o_s, o_e = int(ref.offsets[contig_idx]), int(ref.offsets[contig_idx + 1])
         ref_ = np.ascontiguousarray(ref.reference[o_s:o_e], np.uint8)
         return ref_, np.array([0, o_e - o_s], np.int64)
+
+
+_PLAN_SEG_KEYS = ("seg_out", "seg_len", "seg_kind", "seg_src")
+_PLAN_DTYPES = {
+    "seg_out": np.int64,
+    "seg_len": np.int32,
+    "seg_kind": np.uint8,
+    "seg_src": np.int64,
+    "row_len": np.int64,
+    "alt_pool": np.uint8,
+}
+
+
+def _concat_plans(plans: list[dict[str, NDArray]]) -> dict[str, NDArray]:
+    """Concatenate segment plans row-wise, rebasing ALT sources into one pool."""
+    out: dict[str, NDArray] = {
+        k: np.concatenate([np.asarray(p[k]) for p in plans]).astype(dt, copy=False)
+        if plans
+        else np.empty(0, dt)
+        for k, dt in _PLAN_DTYPES.items()
+    }
+    if len(plans) > 1:
+        alt_base = np.cumsum([0] + [len(p["alt_pool"]) for p in plans[:-1]])
+        n_segs = [len(p["seg_out"]) for p in plans]
+        base = np.repeat(np.asarray(alt_base, np.int64), n_segs)
+        out["seg_src"] = out["seg_src"] + np.where(out["seg_kind"] == 1, base, 0)
+    counts = (
+        np.concatenate([np.diff(p["row_seg_offsets"]) for p in plans])
+        if plans
+        else np.empty(0, np.int64)
+    )
+    out["row_seg_offsets"] = lengths_to_offsets(counts, np.int64)
+    return out
+
+
+def _take_rows(plan: dict[str, NDArray], order: NDArray[np.intp]) -> dict[str, NDArray]:
+    """Gather a plan's rows (and their CSR segments) into ``order``."""
+    rso = np.asarray(plan["row_seg_offsets"], np.int64)
+    counts = np.diff(rso)[order]
+    starts = rso[:-1][order]
+    new_rso = lengths_to_offsets(counts, np.int64)
+    seg = np.arange(int(new_rso[-1]), dtype=np.int64) + np.repeat(
+        starts - new_rso[:-1], counts
+    )
+    out = {k: np.asarray(plan[k])[seg] for k in _PLAN_SEG_KEYS}
+    out["row_seg_offsets"] = new_rso
+    out["row_len"] = np.asarray(plan["row_len"], np.int64)[order]
+    out["alt_pool"] = plan["alt_pool"]
+    return out

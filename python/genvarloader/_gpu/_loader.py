@@ -1,7 +1,8 @@
-"""``DeviceDataLoader``: finish deferred window builds on a device in the main process.
+"""``DeviceDataLoader``: finish deferred builds on a device in the main process.
 
-DataLoader workers only ever build CPU ``WindowPayload`` objects (no CUDA in
-workers); this wrapper turns each one into device tensors as batches are yielded.
+DataLoader workers only ever build CPU ``WindowPayload`` / ``HapPayload`` objects
+(no CUDA in workers); this wrapper turns each one into device tensors as batches
+are yielded.
 Importing this module does not import torch or triton.
 """
 
@@ -10,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
+from ._hap_payload import HapPayload
 from ._payload import WindowPayload
 
 if TYPE_CHECKING:
@@ -17,9 +19,11 @@ if TYPE_CHECKING:
 
 __all__ = ["DeviceDataLoader"]
 
+_PAYLOADS = (WindowPayload, HapPayload)
+
 
 class DeviceDataLoader:
-    """Wrap a data loader so every ``WindowPayload`` in a batch is built on a device.
+    """Wrap a data loader so every ``WindowPayload`` / ``HapPayload`` in a batch is built on a device.
 
     Returned by :meth:`Dataset.to_dataloader(device=...) <genvarloader.Dataset.to_dataloader>`.
     Payloads may be a whole batch or sit at the top level of a tuple (including a
@@ -29,7 +33,7 @@ class DeviceDataLoader:
 
     Args:
         loader: The wrapped loader, typically a :class:`torch.utils.data.DataLoader`.
-        gpu_ref: The packed reference genome to build windows against.
+        gpu_ref: The packed reference genome to build windows / haplotypes against.
     """
 
     def __init__(self, loader: Iterable, gpu_ref: GpuReference):
@@ -51,7 +55,7 @@ class DeviceDataLoader:
         return getattr(self.loader, name)
 
     def _to_device(self, batch: Any) -> Any:
-        if isinstance(batch, WindowPayload):
+        if isinstance(batch, _PAYLOADS):
             return batch.to_device(self.gpu_ref)
         if isinstance(batch, tuple):
             converted = [self._convert(b) for b in batch]
@@ -65,4 +69,4 @@ class DeviceDataLoader:
         return batch
 
     def _convert(self, x: Any) -> Any:
-        return x.to_device(self.gpu_ref) if isinstance(x, WindowPayload) else x
+        return x.to_device(self.gpu_ref) if isinstance(x, _PAYLOADS) else x

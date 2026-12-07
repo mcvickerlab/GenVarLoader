@@ -311,6 +311,10 @@ class Haps(Reconstructor[_H], ABC):
     """Where ride-along ``flank_tokens`` are built: ``"eager"`` (CPU) or ``"deferred"`` (``ds[...]`` returns a ``WindowPayload``)."""
     flank_device: str | None = None
     """Device to build ride-along ``flank_tokens`` on (implies a deferred CPU payload)."""
+    hap_build: Literal["eager", "deferred"] = "eager"
+    """Where haplotypes are built (SVAR3 only): ``"eager"`` (CPU) or ``"deferred"`` (``ds[...]`` returns a ``HapPayload``)."""
+    hap_device: str | None = None
+    """Device to build haplotypes on (SVAR3 only; implies a deferred CPU ``HapPayload``)."""
     token_lut: NDArray | None = None
     """256-entry byte->token lookup table (see ``build_token_lut``). Set together with ``token_dtype``."""
     token_dtype: np.dtype | None = None
@@ -337,12 +341,20 @@ class Haps(Reconstructor[_H], ABC):
         return self.flank_build == "deferred" or self.flank_device is not None
 
     @property
-    def deferred_requested(self) -> bool:
-        """Whether this reconstructor's output kind would return a ``WindowPayload``.
+    def hap_deferred(self) -> bool:
+        """Whether haplotypes are deferred (``hap_build="deferred"`` or a ``hap_device``)."""
+        return self.hap_build == "deferred" or self.hap_device is not None
 
-        True for variant-windows with a deferred/device ``window_opt``, or for
-        variants with deferred/device flank tokens.
+    @property
+    def deferred_requested(self) -> bool:
+        """Whether this reconstructor's output kind would return a deferred payload.
+
+        True for variant-windows with a deferred/device ``window_opt``, for
+        variants with deferred/device flank tokens (both a ``WindowPayload``), or
+        for haplotypes with a deferred/device haplotype build (a ``HapPayload``).
         """
+        if self.kind is RaggedSeqs:
+            return self.hap_deferred
         if issubclass(self.kind, _FlatVariantWindows):
             return self.window_opt is not None and self.window_opt.deferred
         if issubclass(self.kind, RaggedVariants):
