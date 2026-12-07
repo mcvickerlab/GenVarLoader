@@ -26,7 +26,7 @@ exonic filter) raises ``NotImplementedError``.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn, cast
 
@@ -62,6 +62,11 @@ if TYPE_CHECKING:
 
 
 _DEFAULT_VAR_FIELDS = ["alt", "ilen", "start"]
+
+
+def _unpickle_svar3_haps(cls: type["Svar3Haps"], state: dict) -> "Svar3Haps":
+    """Rebuild a pickled :class:`Svar3Haps` on a freshly opened store."""
+    return cls(store=Svar3Store(str(state["store_path"])), **state)
 
 
 def _unsupported(what: str) -> NoReturn:
@@ -112,6 +117,19 @@ class Svar3Haps(Haps[_H]):
         self.n_variants = np.broadcast_to(np.zeros((), np.int32), (R, S, self.ploidy))
         self.available_var_fields = list(_DEFAULT_VAR_FIELDS)
         self._ds_to_store = [self.contig_map.get(c) for c in self.ds_contigs]
+
+    def __reduce__(self):
+        """Pickle every init field but :attr:`store`; unpickling reopens the store.
+
+        The Rust store handle cannot be pickled (nor shared across processes):
+        spawned DataLoader workers get a fresh ``Svar3Store(store_path)``.
+        """
+        state = {
+            f.name: getattr(self, f.name)
+            for f in fields(self)
+            if f.init and f.name != "store"
+        }
+        return (_unpickle_svar3_haps, (type(self), state))
 
     @property
     def hap_deferred(self) -> bool:

@@ -46,7 +46,7 @@ def _build_producer_schema(ds: "Dataset") -> dict:
     """Build the serializable schema dict the producer subprocess replays.
 
     Factored out of ``_spawn_producer`` so it is a pure function of ``ds``
-    (no process spawn, no requirement that ``ds`` be file-backed), which lets
+    (no process spawn, no recipe needed), which lets
     tests exercise the exact schema-emission logic directly and feed the
     result straight into ``_producer._apply_schema`` for a full round trip.
 
@@ -55,7 +55,8 @@ def _build_producer_schema(ds: "Dataset") -> dict:
 
     Returns:
         A plain dict of JSON/pickle-safe primitives describing how to
-        rebuild ``ds`` from a freshly opened ``Dataset.open(ds.path)``.
+        rebuild ``ds`` from ``ds._recipe.open(reference)`` (a written or an
+        ``Dataset.from_svar3`` dataset alike).
 
     Raises:
         ValueError: If ``ds`` uses a splice or a non-default track
@@ -91,6 +92,17 @@ def _build_producer_schema(ds: "Dataset") -> dict:
         "jitter": ds.jitter,
         "output_format": ds.output_format,
     }
+    if ds.output_length != "ragged":
+        schema["output_length"] = ds.output_length
+    # The loader indexes the producer's dataset with the parent's (subset)
+    # positions, so the producer must see the same subset. Subset indices are
+    # full-dataset input indices: replayed on the fresh dataset, they select
+    # the same rows in the same order.
+    idxer = ds._idxer
+    if idxer.region_subset_idxs is not None:
+        schema["region_subset_idxs"] = np.asarray(idxer.region_subset_idxs).tolist()
+    if idxer.sample_subset_idxs is not None:
+        schema["sample_subset_idxs"] = np.asarray(idxer.sample_subset_idxs).tolist()
 
     seqs = ds._seqs
     if isinstance(seqs, Haps):
@@ -318,24 +330,18 @@ class _DoubleBufferedIterable:
         ds = self._dataset
         schema = _build_producer_schema(ds)
 
-        from ._dataset._recipe import Svar3Recipe
-
-        if isinstance(ds._recipe, Svar3Recipe):
-            raise NotImplementedError(
-                "mode='double_buffered' does not support Dataset.from_svar3 datasets"
-                " yet; use mode='buffered' or a plain DataLoader."
-            )
-        ds_path = ds.path
-        if not ds_path.is_dir():
+        recipe = ds._recipe
+        if recipe is None:
             raise RuntimeError(
-                f"mode='double_buffered' requires a file-backed dataset (got path={ds_path!r}). "
-                "The dummy in-memory dataset cannot be used; open a dataset via Dataset.open(path)."
+                "mode='double_buffered' requires a dataset opened with Dataset.open or"
+                " Dataset.from_svar3; the dummy in-memory dataset cannot be rebuilt"
+                " in the producer subprocess."
             )
 
         proc = self._ctx.Process(
             target=producer_main,
             args=(
-                str(ds_path),
+                recipe,
                 schema,
                 list(self._shm_names),
                 self._events,
@@ -441,7 +447,8 @@ def make_double_buffered_dataset(
     """Create a PyTorch IterableDataset backed by the double-buffered producer.
 
     Args:
-        dataset: The gvl Dataset to read from (must be file-backed).
+        dataset: The gvl Dataset to read from (opened with :meth:`Dataset.open`
+            or :meth:`Dataset.from_svar3`; the producer rebuilds it from its recipe).
         batch_size: Mini-batch size.
         slot_bytes: Byte budget per shared-memory slot (= buffer_bytes / 2).
         bytes_per_instance: 2-D array of shape (n_regions, n_samples) with per-instance byte

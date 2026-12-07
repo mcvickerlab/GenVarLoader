@@ -324,12 +324,24 @@ class OpenRequest:
             deterministic=self.deterministic,
             rng=self.rng,
             recipe=WrittenRecipe(
-                self.path, svar3=None if self.svar3 is None else Path(self.svar3)
+                self.path,
+                svar3=_opt_path(self.svar3),
+                svar2=_opt_path(self.svar2),
+                svar=_opt_path(self.svar),
+                region_names=self.region_names,
+                # A list (as JSON configs give it) keeps the recipe hashable.
+                splice_info=tuple(self.splice_info)  # type: ignore[arg-type]
+                if isinstance(self.splice_info, list)
+                else self.splice_info,
             ),
         )
 
     def _apply_post_settings(self, dataset: RaggedDataset) -> RaggedDataset:
         return _post_settings(dataset, self.splice_info, self.var_filter)
+
+
+def _opt_path(p: str | Path | None) -> Path | None:
+    return None if p is None else Path(p)
 
 
 # ---- stages shared with ``Svar3OpenRequest`` (``_from_svar3.py``) ----

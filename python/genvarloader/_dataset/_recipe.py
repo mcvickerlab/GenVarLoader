@@ -22,12 +22,26 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class WrittenRecipe:
-    """Rebuild a dataset written by :func:`genvarloader.write` (:meth:`Dataset.open`)."""
+    """Rebuild a dataset written by :func:`genvarloader.write` (:meth:`Dataset.open`).
+
+    Carries every structural :meth:`Dataset.open` argument that settings replay
+    cannot restore: the store overrides, the region-name column (the indexer)
+    and ``splice_info``. Everything else (``jitter``, ``rc_neg``, ``min_af``,
+    ``var_filter``, ...) is a setting the caller replays.
+    """
 
     path: Path
     """The dataset directory."""
     svar3: Path | None = None
     """The ``svar3=`` store override passed to :meth:`Dataset.open`, if any."""
+    svar2: Path | None = None
+    """The ``svar2=`` store override passed to :meth:`Dataset.open`, if any."""
+    svar: Path | None = None
+    """The ``svar=`` store override passed to :meth:`Dataset.open`, if any."""
+    region_names: str | None = None
+    """The ``region_names=`` column passed to :meth:`Dataset.open`, if any."""
+    splice_info: str | tuple[str, str] | None = None
+    """The ``splice_info=`` passed to :meth:`Dataset.open`, if any."""
 
     def open(self, reference: Reference | None) -> RaggedDataset:
         """Reopen the dataset, before any settings replay.
@@ -36,12 +50,19 @@ class WrittenRecipe:
             reference: The reference genome, if any.
 
         Returns:
-            The dataset as :meth:`Dataset.open` returns it with default settings.
+            The dataset as :meth:`Dataset.open` returns it with default settings
+            (``splice_info`` applied: it is part of the recipe).
         """
         from ._open import OpenRequest
 
         return OpenRequest(
-            path=self.path, reference=reference, svar3=self.svar3
+            path=self.path,
+            reference=reference,
+            region_names=self.region_names,
+            splice_info=self.splice_info,
+            svar=self.svar,
+            svar2=self.svar2,
+            svar3=self.svar3,
         ).resolve()
 
 

@@ -234,8 +234,5 @@ def test_from_svar3_loaders(stores, src):
     for g, w in zip(got, want):
         np.testing.assert_array_equal(g, w)
     assert sum(1 for _ in ds.to_dataloader(batch_size=5, mode="buffered")) > 0
-    # Until loader producers rebuild from the recipe, double_buffered refuses a
-    # write-free dataset instead of failing in the producer.
-    with pytest.raises(NotImplementedError, match="from_svar3"):
-        for _ in ds.to_dataloader(batch_size=5, mode="double_buffered"):
-            pass
+    # mode="double_buffered" and multi-worker loaders start processes: they are
+    # checked byte-for-byte, under a timeout, in test_from_svar3_loaders.py.
