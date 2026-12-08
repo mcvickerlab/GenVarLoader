@@ -253,23 +253,6 @@ class Dataset:
         ).resolve()
 
     @staticmethod
-    @overload
-    def from_svar3(
-        svar3: "str | Path | genoray.SparseVar3",
-        regions: str | Path | pl.DataFrame,
-        reference: None = ...,
-        samples: list[str] | None = None,
-        *,
-        max_jitter: int = 0,
-        region_names: str | None = None,
-        splice_info: str | tuple[str, str] | None = None,
-        jitter: int = 0,
-        rng: int | np.random.Generator | None = False,
-        deterministic: bool = True,
-        rc_neg: bool = True,
-    ) -> RaggedDataset[MaybeRSEQ, None]: ...
-    @staticmethod
-    @overload
     def from_svar3(
         svar3: "str | Path | genoray.SparseVar3",
         regions: str | Path | pl.DataFrame,
@@ -283,22 +266,7 @@ class Dataset:
         rng: int | np.random.Generator | None = False,
         deterministic: bool = True,
         rc_neg: bool = True,
-    ) -> RaggedDataset[RaggedSeqs, None]: ...
-    @staticmethod
-    def from_svar3(
-        svar3: "str | Path | genoray.SparseVar3",
-        regions: str | Path | pl.DataFrame,
-        reference: str | Path | Reference | None = None,
-        samples: list[str] | None = None,
-        *,
-        max_jitter: int = 0,
-        region_names: str | None = None,
-        splice_info: str | tuple[str, str] | None = None,
-        jitter: int = 0,
-        rng: int | np.random.Generator | None = False,
-        deterministic: bool = True,
-        rc_neg: bool = True,
-    ) -> RaggedDataset[MaybeRSEQ, None]:
+    ) -> RaggedDataset[RaggedSeqs, None]:
         """Open an SVAR3 (``.svar3``) store directly over BED regions, without :func:`gvl.write <genvarloader.write>`.
 
         Nothing is written: the store is queried at read time, so opening is
@@ -316,7 +284,8 @@ class Dataset:
                 ``chr`` prefix; regions on a contig the store lacks yield the
                 reference sequence.
             reference: Path to a reference genome or a :class:`Reference`.
-                Needed for haplotypes.
+                Required: haplotypes are built from it, and variants read each
+                deletion's anchor base and the REF allele from it.
             samples: Samples to include, in this order. Defaults to every store
                 sample, in store order.
             max_jitter: Maximum jitter, as :func:`gvl.write <genvarloader.write>`'s
@@ -917,7 +886,8 @@ class Dataset:
                 ``with_seqs("variant-windows", window_opt)`` still works with a ``DeprecationWarning``.
 
         Raises:
-            ValueError: If the dataset cannot produce the requested kind, or a
+            ValueError: If the dataset cannot produce the requested kind (an
+                SVAR3-backed dataset opened without ``reference=`` produces none), or a
                 :class:`HapOpt <genvarloader.HapOpt>` with ``device``, ``deferred`` or
                 ``translate`` is given for a dataset that is not SVAR3-backed, or
                 ``translate=True`` without a splice map or ragged output length.
@@ -957,6 +927,14 @@ class Dataset:
                 )
 
         # Validate the requested kind against storage state.
+        if (
+            kind is not None
+            and isinstance(self._seqs, Svar3Haps)
+            and self._seqs.reference is None
+        ):
+            from ._svar3_haps import NO_REFERENCE_MSG
+
+            raise ValueError(NO_REFERENCE_MSG)
         if kind is None:
             tracks_active = self._tracks is not None and bool(
                 self._tracks.active_tracks
@@ -1383,8 +1361,8 @@ class Dataset:
                 from ._svar3_haps import Svar3Haps
 
                 if isinstance(self._seqs, Svar3Haps):
-                    # .svar3 supports haplotype output only (see _svar3_haps).
-                    return ["reference", "haplotypes"]
+                    # The outputs _svar3_haps supports.
+                    return ["reference", "haplotypes", "variants"]
                 return [
                     "reference",
                     "haplotypes",

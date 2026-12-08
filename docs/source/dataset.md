@@ -40,7 +40,24 @@ ds = gvl.Dataset.from_svar3(
 
 Nothing is written to disk and opening does not scan the cohort, so it stays fast for very large cohorts. Reads are byte-identical to writing the same store and regions with `gvl.write` and opening the result. The regions are parsed exactly as `gvl.write` parses `bed`; extra columns are kept, so `region_names=` and `splice_info=` work as in `Dataset.open`. `samples=` selects and orders samples (by default every store sample, in store order; note that `gvl.write` sorts samples instead). As with `Dataset.open`, a `jitter` above `max_jitter` (or a negative `jitter` or `max_jitter`) raises `ValueError`. BED contig names match the store's with or without a `chr` prefix, and regions on a contig the store lacks return the reference sequence.
 
-The dataset has no tracks, and its `path` is the store path. It supports the same outputs as a written `.svar3` dataset. It works with every `to_dataloader()` mode: `mode=None` with any `num_workers` and either the fork or the spawn start method, `mode="buffered"`, and `mode="double_buffered"`. A loader process (the `double_buffered` producer, a spawned worker) reopens the store itself rather than sharing the parent's handle. Deferred and device builds (`HapOpt(deferred=True / device=...)`, `to_dataloader(device=...)`) need `mode=None`; with `mode="buffered"` or `"double_buffered"` they raise `ValueError`.
+`reference=` is required: haplotypes are built from it, and `variants` output reads each deletion's anchor base and the `ref` allele from it. Omitting it raises `TypeError`, and `reference=None` raises `ValueError`. The dataset has no tracks, and its `path` is the store path. It supports the same outputs as a written `.svar3` dataset: haplotypes and `variants` (see below). It works with every `to_dataloader()` mode: `mode=None` with any `num_workers` and either the fork or the spawn start method, `mode="buffered"`, and `mode="double_buffered"`. A loader process (the `double_buffered` producer, a spawned worker) reopens the store itself rather than sharing the parent's handle. Deferred and device builds (`HapOpt(deferred=True / device=...)`, `to_dataloader(device=...)`) need `mode=None`; with `mode="buffered"` or `"double_buffered"` they raise `ValueError`.
+
+## Variants from an SVAR3 store
+
+`with_seqs("variants")` works on a `.svar3` dataset, written or opened with `from_svar3`, in ragged and flat (`with_output_format("flat")`) output, with every `to_dataloader()` mode:
+
+```python
+ds = gvl.Dataset.from_svar3("cohort.svar3", "rois.bed", reference="ref.fa")
+rv = ds.with_seqs("variants").with_settings(var_fields=["alt", "ilen", "start", "ref"])[0, 0]
+```
+
+`available_var_fields` is `["alt", "ilen", "start", "ref"]`. Each `(region, sample, ploid)` returns exactly the calls its haplotype is built from, so the records and the haplotype always agree. Output matches a `.svar`-backed dataset of the same data, with these documented differences:
+
+- **Calls that do not overlap the jitter-padded region are not returned.** A `.svar` dataset stores calls from the first site that overlaps the padded region in *any* haplotype. When a deletion on one haplotype reaches into the region, a `.svar` dataset can also return another haplotype's calls that lie wholly before the region. A `.svar3` dataset does not. Haplotypes are byte-identical either way.
+- **REF alleles are not stored in SVAR3.** `var_fields=["ref"]` reads them from the reference FASTA (`reference[start : start + 1 + max(-ilen, 0)]`), which is why `reference=` is required. A pure deletion's `alt` is its anchor base, also read from the reference, as on `.svar`.
+- **INFO/FORMAT fields** (`AF`, `dosage`, and so on) are not available as `var_fields` on `.svar3` yet, and requesting one raises `ValueError`.
+
+`dummy_variant`, `unphased_union=True`, flank tokens (`flank_length`), variant windows and `var_filter="exonic"` raise `ValueError` on `.svar3` in this version.
 
 ## Obtaining ragged, variable, or fixed length data
 
@@ -173,7 +190,11 @@ For a **`.svar2`-backed** dataset, `available_var_fields` is narrower:
 `["alt", "ilen", "start"]` plus whichever scalar-numeric INFO/FORMAT fields the `.svar2` store was
 written with (via `genoray.SparseVar2.from_vcf(info_fields=[...], format_fields=[...])`) —
 **`"ref"` and `"dosage"` are not valid `var_fields` for `.svar2` and requesting either raises**.
-A requested store field shows up on both output kinds:
+
+For a **`.svar3`-backed** dataset, `available_var_fields` is `["alt", "ilen", "start", "ref"]`;
+`ref` is read from the reference FASTA (see [Variants from an SVAR3 store](#variants-from-an-svar3-store)).
+
+A requested `.svar2` store field shows up on both output kinds:
 
 ```python
 ds = gvl.Dataset.open("ds.gvl", reference="ref.fa", var_fields=["AF"])

@@ -419,13 +419,16 @@ def test_svar3_unsupported_modes_raise(written, src):
     _, ref = src
     _, p3 = written
     ds = gvl.Dataset.open(p3, reference=ref)
-    with pytest.raises(NotImplementedError, match="SVAR3"):
+    with pytest.raises(ValueError, match="not supported for SVAR3"):
         ds.with_seqs("annotated")[0, 0]
-    with pytest.raises(NotImplementedError, match="SVAR3"):
-        ds.with_seqs("variants")[0, 0]
-    with pytest.raises(NotImplementedError, match="SVAR3"):
+    window_opt = gvl.VarWindowOpt(
+        flank_length=2, token_alphabet=b"ACGT", unknown_token=4
+    )
+    with pytest.raises(ValueError, match="not supported for SVAR3"):
+        ds.with_output_format("flat").with_seqs(window_opt)[0, 0]
+    with pytest.raises(ValueError, match="not supported for SVAR3"):
         gvl.Dataset.open(p3, reference=ref, min_af=0.1).with_seqs("haplotypes")[0, 0]
-    with pytest.raises(NotImplementedError, match="SVAR3"):
+    with pytest.raises(ValueError, match="not supported for SVAR3"):
         gvl.Dataset.open(p3, reference=ref, var_fields=["alt", "ilen", "start", "AF"])
 
 
@@ -444,7 +447,7 @@ def test_svar3_tracks_raise(stores, src, tmp_path):
     path = tmp_path / "trk.gvl"
     gvl.write(path, _BED, variants=svar3, tracks=gvl.BigWigs("bw", bws))
     ds = gvl.Dataset.open(path, reference=ref)
-    with pytest.raises(NotImplementedError, match="SVAR3"):
+    with pytest.raises(ValueError, match="not supported for SVAR3"):
         ds.with_seqs("haplotypes").with_tracks("bw")[0, 0]
 
 
@@ -626,7 +629,7 @@ def test_svar3_exonic_filter_raises(spliced_written, src):
         splice_info=("transcript_id", "exon_number"),
         var_filter="exonic",
     )
-    with pytest.raises(NotImplementedError, match="SVAR3"):
+    with pytest.raises(ValueError, match="not supported for SVAR3"):
         ds.with_seqs("haplotypes")[0, 0]
 
 
@@ -699,14 +702,14 @@ def test_svar3_haplotype_lengths_respect_unsupported_guard(written, src):
     _, ref = src
     _, p3 = written
     ds = gvl.Dataset.open(p3, reference=ref, min_af=0.1)
-    with pytest.raises(NotImplementedError, match="SVAR3"):
+    with pytest.raises(ValueError, match="not supported for SVAR3"):
         ds.haplotype_lengths()
     from genvarloader._dataset._svar3_haps import Svar3Haps
 
     seqs = ds._seqs
     assert isinstance(seqs, Svar3Haps)
     regions = np.load(p3 / "regions.npy")[:2]
-    with pytest.raises(NotImplementedError, match="SVAR3"):
+    with pytest.raises(ValueError, match="not supported for SVAR3"):
         seqs.haplotype_lengths_for_plan(np.arange(2), regions)
 
 
@@ -722,7 +725,7 @@ def test_svar3_repr_lists_supported_kinds(written, src):
     _, ref = src
     _, p3 = written
     ds = gvl.Dataset.open(p3, reference=ref).with_seqs("haplotypes")
-    assert "Sequence type: reference [haplotypes]\n" in str(ds)
+    assert "Sequence type: reference [haplotypes] variants\n" in str(ds)
 
 
 def test_svar3_concat_not_supported(written, tmp_path):

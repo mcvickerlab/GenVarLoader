@@ -35,7 +35,7 @@ spliced_written = _parity.spliced_written
 _SPLICE = ("transcript_id", "exon_number")
 
 
-def _from(svar3, bed=_BED, ref=None, **kw):
+def _from(svar3, *, ref, bed=_BED, **kw):
     return gvl.Dataset.from_svar3(svar3, bed, reference=ref, **kw)
 
 
@@ -73,9 +73,11 @@ def test_from_svar3_structure(stores, src):
     assert ds.max_jitter == _MAX_JITTER
     assert ds.n_regions == _BED.height
     assert ds.sequence_type == "haplotypes"
-    # No reference: the dataset opens, reads need one (as with Dataset.open).
-    no_ref = _from(svar3)
-    assert no_ref.sequence_type == "variants"
+    # No reference: from_svar3 requires one (every output reads it).
+    with pytest.raises(TypeError, match="reference"):
+        gvl.Dataset.from_svar3(svar3, _BED)  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="reference="):
+        gvl.Dataset.from_svar3(svar3, _BED, reference=None)  # type: ignore[arg-type]
 
 
 def test_from_svar3_accepts_sparsevar3_and_bed_path(written, stores, src, tmp_path):
@@ -292,7 +294,9 @@ def test_from_svar3_duplicate_samples_fast():
     from genvarloader._dataset._from_svar3 import Svar3OpenRequest
 
     samples = [f"S{i}" for i in range(200_000)] + ["S123"]
-    req = Svar3OpenRequest(svar3="unused", regions=_BED, samples=samples)
+    req = Svar3OpenRequest(
+        svar3="unused", regions=_BED, reference="unused.fa", samples=samples
+    )
     t0 = time.perf_counter()
     with pytest.raises(ValueError, match="S123"):
         req._samples(samples[:-1])

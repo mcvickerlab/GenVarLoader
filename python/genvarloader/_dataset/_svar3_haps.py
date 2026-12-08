@@ -18,15 +18,19 @@ Supported: ``with_seqs("haplotypes")`` / ``"reference"`` with any output length,
 jitter, ``deterministic`` and ``rc_neg``, and spliced haplotypes
 (``splice_info``). With ``with_seqs(HapOpt(deferred=True))`` (or a
 ``HapOpt(device=...)``) haplotypes come back as a :class:`HapPayload` planned by the
-same Rust core (``plan_svar3_haplotype_segments``) instead of bytes. Everything else (annotated haps, variants and variant
-windows, haplotype-realigned tracks, ``min_af``/``max_af``, ``var_fields``, the
-exonic filter) raises ``NotImplementedError``.
+same Rust core (``plan_svar3_haplotype_segments``) instead of bytes.
+``with_seqs("variants")`` returns each cell's calls (``alt``, ``ilen``, ``start``,
+``ref``; see ``_svar3_variants.py``), the same calls the haplotype walk applies.
+Every output needs a reference: a deletion's ALT anchor base and the ``ref``
+field are read from it. Everything else (annotated haps, variant windows,
+haplotype-realigned tracks, ``min_af``/``max_af``, stored INFO/FORMAT
+``var_fields``, the exonic filter) raises ``ValueError``.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn, cast
 
@@ -56,12 +60,23 @@ from ._protocol import TrackRealigner
 from ._rag_variants import RaggedVariants
 from ._reference import Reference
 from ._svar3_link import Svar3Link, _resolve_svar3, _verify_svar3_fingerprint
+from ._svar3_variants import svar3_variant_payload, svar3_variants_flat
 
 if TYPE_CHECKING:
     from ._splice import SplicePlan
 
 
 _DEFAULT_VAR_FIELDS = ["alt", "ilen", "start"]
+_BUILTIN_VAR_FIELDS = ["alt", "ilen", "start", "ref"]
+"""Variant fields every SVAR3 dataset can emit (``ref`` is read from the reference)."""
+
+
+NO_REFERENCE_MSG = (
+    "SVAR3 (.svar3) datasets need reference= at Dataset.open: haplotypes are"
+    " built from it, and variants read each deletion's anchor base and the REF"
+    " allele from it."
+)
+"""Error for any sequence output of an SVAR3 dataset opened without a reference."""
 
 
 def _unpickle_svar3_haps(cls: type["Svar3Haps"], state: dict) -> "Svar3Haps":
@@ -70,9 +85,7 @@ def _unpickle_svar3_haps(cls: type["Svar3Haps"], state: dict) -> "Svar3Haps":
 
 
 def _unsupported(what: str) -> NoReturn:
-    raise NotImplementedError(
-        f"{what} is not supported for SVAR3 (.svar3) datasets yet."
-    )
+    raise ValueError(f"{what} is not supported for SVAR3 (.svar3) datasets yet.")
 
 
 @dataclass(kw_only=True, slots=True)
@@ -115,7 +128,7 @@ class Svar3Haps(Haps[_H]):
         # SVAR3 cannot count variants without querying; mirror SVAR2's zero-stride
         # placeholder (shape is what callers read).
         self.n_variants = np.broadcast_to(np.zeros((), np.int32), (R, S, self.ploidy))
-        self.available_var_fields = list(_DEFAULT_VAR_FIELDS)
+        self.available_var_fields = list(_BUILTIN_VAR_FIELDS)
         self._ds_to_store = [self.contig_map.get(c) for c in self.ds_contigs]
 
     def __reduce__(self):
@@ -145,8 +158,8 @@ class Svar3Haps(Haps[_H]):
 
     @property
     def has_ref_alleles(self) -> bool:
-        """SVAR3 reads do not surface REF allele bytes."""
-        return False
+        """Whether REF alleles can be emitted: they are read from the reference."""
+        return self.reference is not None
 
     @property
     def has_dosages(self) -> bool:
@@ -159,6 +172,11 @@ class Svar3Haps(Haps[_H]):
         Raises:
             KeyError: For ``alt``/``ref`` (no scalar dtype) or an unknown field.
         """
+        if field in ("alt", "ref"):
+            raise KeyError(
+                f"{field!r} is a variable-length allele field with no scalar dtype;"
+                " size it from its byte payload instead."
+            )
         if field == "start":
             return np.dtype(POS_TYPE)
         if field == "ilen":
@@ -168,18 +186,32 @@ class Svar3Haps(Haps[_H]):
     def measure_variant_payload(
         self, idx: NDArray[np.integer], regions: NDArray[np.integer]
     ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
-        """Not supported: SVAR3 has no variants output yet."""
-        _unsupported("with_seqs('variants') / 'variant-windows'")
+        """Per-query record count, REF span and ALT bytes, summed over ploidy.
+
+        See :func:`~._svar3_variants.svar3_variant_payload`.
+        """
+        return svar3_variant_payload(self, np.asarray(idx, np.intp), regions)
 
     def ref_allele_bytes(
         self, idx: NDArray[np.integer], regions: NDArray[np.integer]
     ) -> NDArray[np.int64]:
-        """Not supported: SVAR3 has no variants output yet."""
-        _unsupported("REF allele output")
+        """Per-query ``ref`` field bytes, summed over ploidy.
+
+        A call's REF is ``reference[start : start + 1 + max(-ilen, 0)]``, so this
+        is :meth:`measure_variant_payload`'s REF span.
+        """
+        return self.measure_variant_payload(idx, regions)[1]
 
     def prepare_var_fields(self, var_fields: list[str]) -> "Svar3Haps":
-        """Not supported: SVAR3 has no variants output yet."""
-        _unsupported("var_fields")
+        """Record ``var_fields``; the store is read on demand, so nothing is loaded.
+
+        Raises:
+            ValueError: ``var_fields`` names a field other than ``alt``, ``ilen``,
+                ``start`` and ``ref``.
+        """
+        if extra := [f for f in var_fields if f not in _BUILTIN_VAR_FIELDS]:
+            _unsupported(f"var_fields={extra}")
+        return replace(self, var_fields=list(var_fields))
 
     def check_track_realign_support(
         self,
@@ -191,7 +223,7 @@ class Svar3Haps(Haps[_H]):
         """Always raises: SVAR3 has no haplotype-realigned tracks yet.
 
         Raises:
-            NotImplementedError: Always.
+            ValueError: Always.
         """
         _unsupported("Haplotypes with tracks")
 
@@ -211,7 +243,7 @@ class Svar3Haps(Haps[_H]):
         """Always raises: SVAR3 has no haplotype-realigned tracks yet.
 
         Raises:
-            NotImplementedError: Always.
+            ValueError: Always.
         """
         _unsupported("Haplotypes with tracks")
 
@@ -249,17 +281,17 @@ class Svar3Haps(Haps[_H]):
             min_af: Must be None (checked on read).
             max_af: Must be None (checked on read).
             max_jitter: The dataset's write-time max_jitter.
-            var_fields: Must be None or a subset of ``alt``/``ilen``/``start``.
+            var_fields: None or a subset of ``alt``/``ilen``/``start``/``ref``.
 
         Returns:
             The reconstructor.
 
         Raises:
-            NotImplementedError: ``var_fields`` asks for a store field.
-            ValueError: The store's content changed since ``gvl.write``, or the
-                metadata disagrees with ``svar3_meta.json``.
+            ValueError: ``var_fields`` asks for a store field, the store's
+                content changed since ``gvl.write``, or the metadata disagrees
+                with ``svar3_meta.json``.
         """
-        if var_fields is not None and set(var_fields) - set(_DEFAULT_VAR_FIELDS):
+        if var_fields is not None and set(var_fields) - set(_BUILTIN_VAR_FIELDS):
             _unsupported(f"var_fields={var_fields}")
 
         with open(path / "genotypes" / "svar3_meta.json") as f:
@@ -302,6 +334,7 @@ class Svar3Haps(Haps[_H]):
             max_af=max_af,
             max_jitter=max_jitter,
             missing_contigs_hint="Re-run `gvl.write` against this store.",
+            var_fields=var_fields,
         )
 
     @classmethod
@@ -324,6 +357,7 @@ class Svar3Haps(Haps[_H]):
         max_af: float | None = None,
         max_jitter: int = 0,
         missing_contigs_hint: str = "",
+        var_fields: list[str] | None = None,
     ) -> "Svar3Haps":
         """Build the reconstructor from an open store and its computed metadata.
 
@@ -350,6 +384,7 @@ class Svar3Haps(Haps[_H]):
             max_af: Must be None (checked on read).
             max_jitter: The dataset's max_jitter.
             missing_contigs_hint: Appended to the missing-contigs error.
+            var_fields: The variant fields to emit; defaults to ``alt``/``ilen``/``start``.
 
         Returns:
             The reconstructor.
@@ -392,6 +427,7 @@ class Svar3Haps(Haps[_H]):
             if windows is None
             else np.ascontiguousarray(windows, np.int32),
             ploidy=ploidy,
+            var_fields=list(_DEFAULT_VAR_FIELDS if var_fields is None else var_fields),
         )
 
     # ---- reconstructor entry ----
@@ -410,12 +446,12 @@ class Svar3Haps(Haps[_H]):
         to_rc: "NDArray[np.bool_] | None" = None,
     ) -> _H:
         if self.reference is None:
-            raise ValueError(
-                "SVAR3 (.svar3) datasets need reference= at Dataset.open or"
-                " Dataset.from_svar3 (only haplotype output is supported)."
-            )
-        if issubclass(self.kind, (RaggedVariants, _FlatVariantWindows)):
-            _unsupported("with_seqs('variants') / 'variant-windows'")
+            raise ValueError(NO_REFERENCE_MSG)
+        if issubclass(self.kind, _FlatVariantWindows):
+            _unsupported("with_seqs('variant-windows')")
+        if issubclass(self.kind, RaggedVariants):
+            variants = svar3_variants_flat(self, np.asarray(idx, np.intp), regions)
+            return cast(_H, variants if flat else variants.to_ragged())
         if issubclass(self.kind, RaggedAnnotatedHaps):
             _unsupported("with_seqs('annotated')")
         if self.hap_deferred:
@@ -548,7 +584,7 @@ class Svar3Haps(Haps[_H]):
         """Per-haplotype length deltas. Backs ``Dataset.haplotype_lengths``.
 
         Raises:
-            NotImplementedError: ``min_af``/``max_af`` or the exonic filter is
+            ValueError: ``min_af``/``max_af`` or the exonic filter is
                 set, or a ``keep`` mask is given.
         """
         self._guard_unsupported()
@@ -562,7 +598,7 @@ class Svar3Haps(Haps[_H]):
         """Per-query haplotype lengths (reference span plus deltas).
 
         Raises:
-            NotImplementedError: ``min_af``/``max_af`` or the exonic filter is set.
+            ValueError: ``min_af``/``max_af`` or the exonic filter is set.
         """
         self._guard_unsupported()
         regions = np.asarray(regions, np.int32)
@@ -600,7 +636,7 @@ class Svar3Haps(Haps[_H]):
         (:meth:`_reconstruct_spliced`), so ``splice_plan`` must be None.
 
         Raises:
-            NotImplementedError: A ``splice_plan`` is given.
+            ValueError: A ``splice_plan`` is given.
         """
         self._guard_unsupported()
         if splice_plan is not None:

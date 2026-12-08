@@ -130,20 +130,22 @@ gvl.write(path="cohort.gvl", bed="tiling_windows.bed", variants="cohort.svar3")
 
 A `.svar3`-backed dataset supports:
 
-- `with_seqs("haplotypes")`, plain and spliced, with every `output_length` mode, jitter, `rc_neg`, and sample subsets, given a `reference`.
-- Output byte-identical to a `.svar`-backed dataset of the same data.
+- `with_seqs("haplotypes")`, plain and spliced, with every `output_length` mode, jitter, `rc_neg`, and sample subsets, given a `reference`. Output is byte-identical to a `.svar`-backed dataset of the same data.
+- `with_seqs("variants")`, ragged or flat (`with_output_format("flat")`), with `var_fields` drawn from `alt`, `ilen`, `start` and `ref`, `rc_neg`, jitter, sample subsets, and every `to_dataloader()` mode. Output matches a `.svar`-backed dataset except for the differences listed in [dataset.md](dataset.md#variants-from-an-svar3-store).
 
-A `.svar3` dataset needs `reference=` at open time. Without one, opening still succeeds and logs a no-reference warning, but indexing raises `ValueError` ("SVAR3 (.svar3) datasets need reference= at Dataset.open or Dataset.from_svar3"). If the dataset also holds tracks, the default haplotype view with tracks raises, so call `with_seqs("reference")` or `with_seqs(None)` before `with_tracks(...)`.
+A `.svar3` dataset needs `reference=` at open time. Haplotypes are built from it, and `variants` output reads each deletion's anchor base and the `ref` allele from it. Without one, opening still succeeds, so a tracks-only view works, but `with_seqs("variants")` and indexing raise `ValueError` naming `reference=`. If the dataset also holds tracks, the default haplotype view with tracks raises, so call `with_seqs("reference")` or `with_seqs(None)` before `with_tracks(...)`.
 
-These raise `NotImplementedError` in this version:
+These raise `ValueError` in this version:
 
 - `with_seqs("annotated")`
-- `with_seqs("variants")` and variant windows
+- Variant windows (`with_seqs("variant-windows")`)
 - Haplotype-realigned tracks (`with_seqs("haplotypes").with_tracks(...)`). Tracks with `with_seqs("reference")` or without sequences still work.
-- Any non-default `var_fields`
+- INFO/FORMAT `var_fields` (anything beyond `alt`, `ilen`, `start`, `ref`)
+- `dummy_variant`, `unphased_union=True` and flank tokens (`flank_length`) with `variants` output
 - `min_af` / `max_af` filtering
 - Splicing with `var_filter="exonic"`
-- `gvl.concat`
+
+`gvl.concat` raises `NotImplementedError` for `.svar3` datasets.
 
 `extend_to_length=False` raises `ValueError` for a `.svar3` source. `Dataset.n_variants()` returns zeros, as it does for `.svar2`.
 

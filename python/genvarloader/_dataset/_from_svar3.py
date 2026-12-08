@@ -43,7 +43,7 @@ class Svar3OpenRequest:
 
     svar3: "str | Path | genoray.SparseVar3"
     regions: str | Path | pl.DataFrame
-    reference: str | Path | Reference | None = None
+    reference: str | Path | Reference
     samples: list[str] | None = None
     max_jitter: int = 0
     region_names: str | None = None
@@ -57,8 +57,8 @@ class Svar3OpenRequest:
         """Resolve the request into a :class:`Dataset`.
 
         Raises:
-            ValueError: If ``max_jitter`` is negative, or ``jitter`` is negative
-                or above ``max_jitter``.
+            ValueError: If ``reference`` is None, ``max_jitter`` is negative, or
+                ``jitter`` is negative or above ``max_jitter``.
         """
         from ..genvarloader import Svar3Store
 
@@ -154,7 +154,12 @@ class Svar3OpenRequest:
             raise ValueError(f"Samples {missing} not found in the .svar3 store.")
         return samples
 
-    def _resolve_reference(self, contigs: list[str]) -> Reference | None:
+    def _resolve_reference(self, contigs: list[str]) -> Reference:
+        if self.reference is None:
+            raise ValueError(
+                "Dataset.from_svar3 needs reference=: haplotypes are built from it,"
+                " and variants read each deletion's anchor base and REF allele from it."
+            )
         if isinstance(self.reference, (str, Path)):
             return Reference.from_path(self.reference, contigs)
         return self.reference
@@ -164,7 +169,7 @@ class Svar3OpenRequest:
         path: Path,
         store: Svar3Store,
         metadata: Metadata,
-        reference: Reference | None,
+        reference: Reference,
         bed: pl.DataFrame,
         regions: NDArray[np.int32],
     ) -> Svar3Haps:
@@ -185,9 +190,4 @@ class Svar3OpenRequest:
             windows=None,
             max_jitter=metadata.max_jitter,
         )
-        if reference is None:
-            logger.warning(
-                "No reference: an SVAR3 dataset without a reference can not"
-                " reconstruct haplotypes. Pass reference= to Dataset.from_svar3."
-            )
         return seqs
