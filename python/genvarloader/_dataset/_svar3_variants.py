@@ -38,6 +38,9 @@ from ._flat_variants import (
     _FlatVariants,
     _FlatVariantWindows,
     _FlatWindow,
+    _gather_alleles,
+    VarWindowOpt,
+    _WINDOW_FIELD_NAMES,
 )
 
 if TYPE_CHECKING:
@@ -161,7 +164,7 @@ def svar3_variants_flat(
 
 def svar3_variant_windows_flat(
     haps: "Svar3Haps", idx: NDArray[np.integer], regions: NDArray[np.integer]
-) -> _FlatVariantWindows:
+) -> "_FlatVariantWindows | WindowPayload":
     """The ``(b, P, ~v)`` allele windows of each query, as :class:`_FlatVariantWindows`.
 
     Mirrors the windows branch of SVAR1's ``get_variants_flat``: the gathered
@@ -181,19 +184,18 @@ def svar3_variant_windows_flat(
 
     Returns:
         The windows, shaped ``(b, P, ~v, ~tokens)`` (``P`` is 1 under
-        ``unphased_union``).
+        ``unphased_union``). With ``VarWindowOpt(deferred=True / device=...)``,
+        a CPU ``kind="windows"`` ``WindowPayload`` carrying the inputs of the
+        window build instead.
 
     Raises:
-        ValueError: ``min_af``/``max_af`` is set, or deferred/device output is
-            requested (not supported on SVAR3 yet).
+        ValueError: ``min_af``/``max_af`` is set.
     """
-    from ._svar3_haps import _BUILTIN_VAR_FIELDS, _unsupported
+    from ._svar3_haps import _BUILTIN_VAR_FIELDS
 
     haps._guard_unsupported(variants=True)
     opt = haps.window_opt
     assert opt is not None and haps.token_lut is not None
-    if opt.on_device:
-        _unsupported("VarWindowOpt(deferred=True / device=...)")
     ref = haps.reference
     assert ref is not None, "SVAR3 variant windows need a reference"
 
@@ -207,6 +209,18 @@ def svar3_variant_windows_flat(
         want_ref=opt.ref == "allele" or "ref" in haps.var_fields,
     )
     L = opt.flank_length
+    shape: tuple[int | None, ...] = (b, g.eff_P, None)
+    fields: dict[str, Any] = {
+        "start": _Flat.from_offsets(g.pos[g.rec].astype(POS_TYPE), shape, g.row_offsets)
+    }
+    if "ilen" in haps.var_fields:
+        fields["ilen"] = _Flat.from_offsets(g.ilen[g.rec], shape, g.row_offsets)
+    for f in stored:
+        fields[f] = _Flat.from_offsets(g.fields[f][g.rec], shape, g.row_offsets)
+    if opt.on_device:
+        # deferred=True (or a device): hand back the per-call inputs as a CPU
+        # WindowPayload instead of assembling the windows here.
+        return _svar3_windows_payload(haps, opt, g, fields)
     bufs = _assemble_variant_buffers_rust(
         1,  # windows mode
         g.rec,
@@ -229,14 +243,6 @@ def svar3_variant_windows_flat(
         ref.pad_char,
         opt.flank_source == "haplotype",  # hap_flanks
     )
-    shape: tuple[int | None, ...] = (b, g.eff_P, None)
-    fields: dict[str, Any] = {
-        "start": _Flat.from_offsets(g.pos[g.rec].astype(POS_TYPE), shape, g.row_offsets)
-    }
-    if "ilen" in haps.var_fields:
-        fields["ilen"] = _Flat.from_offsets(g.ilen[g.rec], shape, g.row_offsets)
-    for f in stored:
-        fields[f] = _Flat.from_offsets(g.fields[f][g.rec], shape, g.row_offsets)
     win = _FlatVariantWindows(fields)
     wshape = (b, g.eff_P, None, None)
     for name, (data, seq_off) in bufs.items():
@@ -250,6 +256,77 @@ def svar3_variant_windows_flat(
             haps.dummy_variant, unk=haps.unknown_token, flank_length=L
         )
     return win
+
+
+def _svar3_windows_payload(
+    haps: "Svar3Haps",
+    opt: VarWindowOpt,
+    recs: "_Svar3Records",
+    fields: dict[str, Any],
+) -> "WindowPayload":
+    """Build the ``kind="windows"`` ``WindowPayload`` at the variant-windows seam.
+
+    The SVAR3 counterpart of ``_flat_variants._windows_payload``: the same
+    payload, built from the gathered records instead of SVAR1's static arrays.
+    The ALT (and, for ``ref="allele"``, REF) bytes are gathered by record into
+    contiguous per-call buffers.
+
+    Args:
+        haps: The SVAR3 reconstructor, with a reference and token LUT.
+        opt: The active window options.
+        recs: The gathered records of the batch.
+        fields: Scalar window fields (``start``, ``ilen``, stored fields), before
+            any dummy fill.
+
+    Returns:
+        The payload, whose ``row_offsets`` are the records' (before dummy fill).
+    """
+    from .._gpu._payload import WindowPayload
+
+    ref = haps.reference
+    assert haps.token_lut is not None and haps.unknown_token is not None
+    assert ref is not None
+    wfields = dict(fields)
+    if haps.dummy_variant is not None:
+        wfields = (
+            _FlatVariantWindows(wfields)
+            .fill_empty_groups(
+                haps.dummy_variant,
+                unk=haps.unknown_token,
+                flank_length=opt.flank_length,
+            )
+            .fields
+        )
+    # CPU attribute order (_WINDOW_FIELD_NAMES): ref_window, alt_window, ref, alt.
+    wanted = {
+        "ref_window" if opt.ref == "window" else "ref",
+        "alt_window" if opt.alt == "window" else "alt",
+    }
+    outputs = tuple(n for n in _WINDOW_FIELD_NAMES if n in wanted)
+    alt_bytes, alt_offsets = _gather_alleles(recs.rec, recs.alt, recs.alt_offsets)
+    ref_bytes = ref_offsets = None
+    if opt.ref == "allele":
+        assert recs.ref is not None and recs.ref_offsets is not None
+        ref_bytes, ref_offsets = _gather_alleles(recs.rec, recs.ref, recs.ref_offsets)
+    return WindowPayload.from_arrays(
+        kind="windows",
+        outputs=outputs,
+        flank_length=opt.flank_length,
+        lut=haps.token_lut,
+        pad_char=ref.pad_char,
+        unknown_token=haps.unknown_token,
+        contig_lengths=np.diff(np.asarray(ref.offsets, np.int64)),
+        v_contigs=recs.v_contigs,
+        starts=recs.pos[recs.rec],
+        ilens=recs.ilen[recs.rec],
+        row_offsets=recs.row_offsets,
+        fields=wfields,
+        alt_bytes=alt_bytes,
+        alt_offsets=alt_offsets,
+        ref_bytes=ref_bytes,
+        ref_offsets=ref_offsets,
+        dummy=haps.dummy_variant,
+    )
 
 
 @dataclass

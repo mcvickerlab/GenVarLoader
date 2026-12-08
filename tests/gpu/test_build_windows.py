@@ -277,9 +277,11 @@ def _opt(ref_mode, alt_mode, L, **kw):
         ("allele", "allele"),
     ],
 )
+@pytest.mark.parametrize("which", ["ds", "ds3"])
 def test_dataset_parity(
-    ds, gpu_ref, device, ref_mode, alt_mode, dummy, unphased_union, L
+    which, request, gpu_ref, device, ref_mode, alt_mode, dummy, unphased_union, L
 ):
+    ds = request.getfixturevalue(which)
     settings = dict(dummy_variant=dummy, unphased_union=unphased_union)
     opt = _opt(ref_mode, alt_mode, L)
     cpu = ds.with_seqs(opt).with_settings(**settings)[:, :]

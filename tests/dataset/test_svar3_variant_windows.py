@@ -139,6 +139,52 @@ def test_svar3_windows_exonic_matches_variants(written, stores, src):
     assert len(win.fields["start"].data) < len(unfiltered.fields["start"].data)
 
 
+@pytest.mark.parametrize(
+    "ref_mode,alt_mode",
+    [
+        ("window", "window"),
+        ("allele", "window"),
+        ("window", "allele"),
+        ("allele", "allele"),
+    ],
+)
+@pytest.mark.parametrize("union", [False, True])
+@pytest.mark.parametrize("dummy", [None, gvl.DummyVariant()], ids=["nodummy", "dummy"])
+def test_svar3_windows_deferred_payload_matches_svar1(
+    ref_mode, alt_mode, union, dummy, written, stores, src
+):
+    """The deferred ``WindowPayload`` of SVAR3 equals SVAR1's, array for array."""
+    _, ref = src
+    opt = _opt(ref_mode, alt_mode, deferred=True)
+    kw: dict = {"unphased_union": union, "dummy_variant": dummy}
+    ds1 = _windows_ds(_svar1(written, ref), opt, **kw)
+    ds3 = _windows_ds(_svar3("from_svar3", written, stores, ref), opt, **kw)
+    got, want = ds3[:, :], ds1[:, :]
+    assert type(got) is type(want)
+    assert len(want.starts) > 0, "fixture has no calls"
+    assert got.outputs == want.outputs
+    for name in (
+        "starts",
+        "ilens",
+        "row_offsets",
+        "alt_bytes",
+        "alt_offsets",
+        "ref_bytes",
+        "ref_offsets",
+        "v_contigs",
+        "contig_lengths",
+        "is_dummy",
+    ):
+        a, b = getattr(got, name), getattr(want, name)
+        assert (a is None) == (b is None), name
+        if a is not None:
+            assert np.array_equal(a, b), name
+    assert list(got.fields) == list(want.fields)
+    for k, f in want.fields.items():
+        assert got.fields[k].shape == f.shape, k
+        assert np.array_equal(np.asarray(got.fields[k].data), np.asarray(f.data)), k
+
+
 def _loader_main(mode: str, svar3: str, ref: str) -> None:
     """Run in a fresh interpreter by the test; raises on any mismatch."""
     ds = _windows_ds(

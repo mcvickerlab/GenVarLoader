@@ -104,6 +104,28 @@ def test_dataloader_device_workers(ds, device):
         _assert_windows_equal(batch, eager[r, s], device)
 
 
+def test_svar3_dataloader_device_windows(ds3, device):
+    opt = _opt("allele", "window", 4)
+    eager = ds3.with_seqs(opt)
+    dev = ds3.with_seqs(replace(opt, device=device))
+    dl = dev.to_dataloader(batch_size=2, num_workers=2, transform=_check_payload)
+    assert isinstance(dl, DeviceDataLoader)
+    assert len(dl) == len(dl.loader) == -(-len(ds3) // 2)
+    assert len(dl.dataset) == len(ds3)  # forwarded to the wrapped loader
+    n = 0
+    for i, batch in enumerate(dl):
+        r, s = _batch_indices(ds3, i, 2)
+        _assert_windows_equal(batch, eager[r, s], device)
+        n += 1
+    assert n == len(dl) > 1
+
+    # device= on an eager dataset is equivalent.
+    dl = eager.to_dataloader(batch_size=2, num_workers=2, device=device)
+    for i, batch in enumerate(dl):
+        r, s = _batch_indices(ds3, i, 2)
+        _assert_windows_equal(batch, eager[r, s], device)
+
+
 def test_dataloader_device_flank_tokens(ds, device):
     eager = _flank_ds(ds)
     dev = _flank_ds(ds, device=device)

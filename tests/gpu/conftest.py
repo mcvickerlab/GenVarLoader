@@ -54,3 +54,29 @@ def fasta(tmp_path: Path) -> Path:
 @pytest.fixture
 def ref(fasta: Path) -> Reference:
     return Reference.from_path(fasta)
+
+
+@pytest.fixture(scope="session")
+def phased_svar3_store(synthetic_case, tmp_path_factory) -> Path:
+    """An SVAR3 store over the same variants as ``phased_svar_gvl``."""
+    from genoray import SparseVar3
+
+    out = tmp_path_factory.mktemp("gpu_svar3") / "store.svar3"
+    SparseVar3.from_vcf(
+        out,
+        synthetic_case.vcf_path,
+        reference=synthetic_case.ref_path,
+        tile_size=16,
+        overwrite=True,
+    )
+    return out
+
+
+@pytest.fixture
+def ds3(phased_svar3_store, synthetic_case, reference):
+    """The SVAR3 counterpart of the ``ds`` fixtures (flat output, same regions)."""
+    import genvarloader as gvl
+
+    return gvl.Dataset.from_svar3(
+        phased_svar3_store, synthetic_case.bed_path, reference=reference, max_jitter=2
+    ).with_output_format("flat")

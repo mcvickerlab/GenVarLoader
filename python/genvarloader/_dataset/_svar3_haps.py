@@ -23,11 +23,14 @@ same Rust core (``plan_svar3_haplotype_segments``) instead of bytes.
 ``ref``, and any INFO/FORMAT field the store was converted with; see
 ``_svar3_variants.py``), the same calls the haplotype walk applies, with
 ``var_filter="exonic"``, ``dummy_variant``, ``unphased_union`` and
-reference-source flank tokens (``VariantsOpt(flank_length=...)``).
+flank tokens (``VariantsOpt(flank_length=...)``, reference or haplotype source).
+``with_seqs(VarWindowOpt(...))`` returns the same calls as flat variant windows,
+built on the CPU or, with ``deferred=True`` / ``device=``, as a ``WindowPayload``
+(``_svar3_variants.py``). Haplotype-source flanks see only the row's own calls.
 Every output needs a reference: a deletion's ALT anchor base and the ``ref``
-field are read from it. Everything else (annotated haps, variant windows,
-haplotype-source flank tokens, haplotype-realigned tracks, the exonic filter on
-haplotypes) raises ``ValueError``; so do the deprecated ``min_af``/``max_af``,
+field are read from it. Everything else (annotated haps, spliced variant
+windows, haplotype-source flanks with ``unphased_union`` or a deferred/device
+build, haplotype-realigned tracks, the exonic filter on haplotypes) raises ``ValueError``; so do the deprecated ``min_af``/``max_af``,
 which SVAR3 never supports.
 """
 
