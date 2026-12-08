@@ -131,17 +131,20 @@ gvl.write(path="cohort.gvl", bed="tiling_windows.bed", variants="cohort.svar3")
 A `.svar3`-backed dataset supports:
 
 - `with_seqs("haplotypes")`, plain and spliced, with every `output_length` mode, jitter, `rc_neg`, and sample subsets, given a `reference`. Output is byte-identical to a `.svar`-backed dataset of the same data.
-- `with_seqs("variants")`, ragged or flat (`with_output_format("flat")`), with `var_fields` drawn from `alt`, `ilen`, `start`, `ref` and the store's INFO/FORMAT fields, `rc_neg`, jitter, sample subsets, and every `to_dataloader()` mode. Output matches a `.svar`-backed dataset except for the differences listed in [dataset.md](dataset.md#variants-from-an-svar3-store). `variants` output also supports `var_filter="exonic"` (plain or spliced), `dummy_variant`, `unphased_union=True` and reference flank tokens (`gvl.VariantsOpt(flank_length=...)`).
+- `with_seqs("variants")`, ragged or flat (`with_output_format("flat")`), with `var_fields` drawn from `alt`, `ilen`, `start`, `ref` and the store's INFO/FORMAT fields, `rc_neg`, jitter, sample subsets, and every `to_dataloader()` mode. Output matches a `.svar`-backed dataset except for the differences listed in [dataset.md](dataset.md#variants-from-an-svar3-store). `variants` output also supports `var_filter="exonic"` (plain or spliced), `dummy_variant`, `unphased_union=True`, and flank tokens (`gvl.VariantsOpt(flank_length=...)`, reference or haplotype source).
+- `with_seqs(gvl.VarWindowOpt(...))` (variant windows), flat output, on the CPU or with `deferred=True` / `device=` (reference-source flanks only on a device), with the same extras as `variants` output including `var_filter="exonic"`. Spliced variant windows raise `ValueError`.
+
+Two differences from `.svar` apply to `variants` output and variant windows alike, besides those in [dataset.md](dataset.md#variants-from-an-svar3-store): `var_filter="exonic"` filters them on `.svar3` (a `.svar` dataset ignores it there), and haplotype flanks (`flank_source="haplotype"`) see only the row's own calls (after `var_filter`).
 
 A `.svar3` dataset needs `reference=` at open time. Haplotypes are built from it, and `variants` output reads each deletion's anchor base and the `ref` allele from it. Without one, opening still succeeds, so a tracks-only view works, but `with_seqs("variants")` and indexing raise `ValueError` naming `reference=`. If the dataset also holds tracks, the default haplotype view with tracks raises, so call `with_seqs("reference")` or `with_seqs(None)` before `with_tracks(...)`.
 
 These raise `ValueError` in this version:
 
 - `with_seqs("annotated")`
-- Variant windows (`with_seqs("variant-windows")`)
+- Spliced variant windows
 - Haplotype-realigned tracks (`with_seqs("haplotypes").with_tracks(...)`). Tracks with `with_seqs("reference")` or without sequences still work.
 - A `var_fields` name not in `ds.available_var_fields`. INFO/FORMAT fields exist only if the store was converted with them (`SparseVar3.from_vcf(..., info_fields=[...], format_fields=[...])`).
-- Haplotype flanks (`gvl.VariantsOpt(flank_source="haplotype")`)
+- Haplotype flanks (`flank_source="haplotype"`) with `unphased_union=True`, or with `deferred=True` / `device=`
 - `var_filter="exonic"` with haplotype output
 - `min_af` / `max_af` filtering (deprecated on every backend; filter the VCF/BCF before conversion instead)
 

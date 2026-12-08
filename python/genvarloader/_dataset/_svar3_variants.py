@@ -21,6 +21,7 @@ Reverse-complementing for ``rc_neg`` stays in ``_query.py``, as for SVAR1.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -31,7 +32,16 @@ from .._flat import _Flat
 from .._threads import should_parallelize
 from .._utils import lengths_to_offsets
 from ..genvarloader import svar3_variant_sizes, svar3_variants
-from ._flat_variants import _assemble_variant_buffers_rust, _FlatAlleles, _FlatVariants
+from ._flat_variants import (
+    _assemble_variant_buffers_rust,
+    _FlatAlleles,
+    _FlatVariants,
+    _FlatVariantWindows,
+    _FlatWindow,
+    _gather_alleles,
+    VarWindowOpt,
+    _WINDOW_FIELD_NAMES,
+)
 
 if TYPE_CHECKING:
     from .._gpu._payload import WindowPayload
@@ -64,24 +74,325 @@ def svar3_variants_flat(
         flank tokens (``VariantsOpt(deferred=True / device=...)``).
 
     Raises:
-        ValueError: ``min_af``/``max_af`` is set, or haplotype-source flank
-            tokens are requested (not supported on SVAR3 yet).
+        ValueError: ``min_af``/``max_af`` is set.
     """
-    from ._svar3_haps import _BUILTIN_VAR_FIELDS, _unsupported
+    from ._svar3_haps import _BUILTIN_VAR_FIELDS
 
     haps._guard_unsupported(variants=True)
     want_flank = bool(haps.flank_length) and haps.token_lut is not None
-    if want_flank and haps.flank_source == "haplotype":
-        _unsupported("VariantsOpt(flank_source='haplotype')")
     ref = haps.reference
     assert ref is not None, "SVAR3 variants need a reference"
 
+    b = len(idx)
+    regions = np.asarray(regions, np.int32)
+    want_ref = "ref" in haps.var_fields
+    stored = [f for f in haps.var_fields if f not in _BUILTIN_VAR_FIELDS]
+    g = _gather_svar3_records(haps, idx, regions, want_ref=want_ref)
+    rec, row_offsets, eff_P = g.rec, g.row_offsets, g.eff_P
+    all_pos, all_ilen = g.pos, g.ilen
+
+    L = int(haps.flank_length or 0)
+    flank_deferred = want_flank and haps.flank_on_device
+    build_flank = want_flank and not flank_deferred
+    v_contigs = g.v_contigs if want_flank else np.zeros(len(rec), np.int32)
+    bufs = _assemble_variant_buffers_rust(
+        0,  # variants mode
+        rec,
+        row_offsets,
+        g.alt,
+        g.alt_offsets,
+        g.ref,
+        g.ref_offsets,
+        want_ref,  # want_ref_bytes
+        build_flank,  # want_flank
+        0,  # ref_mode (unused in variants mode)
+        0,  # alt_mode (unused)
+        L,
+        haps.token_lut,
+        v_contigs,
+        all_pos,
+        all_ilen,
+        np.ascontiguousarray(ref.reference, np.uint8)
+        if build_flank
+        else np.zeros(0, np.uint8),
+        np.ascontiguousarray(ref.offsets, np.int64)
+        if build_flank
+        else np.zeros(1, np.int64),
+        ref.pad_char,
+        want_flank and haps.flank_source == "haplotype",  # hap_flanks
+    )
+
+    shape: tuple[int | None, ...] = (b, eff_P, None)
+    alt_data, alt_seq_off = bufs["alt"]
+    fields: dict[str, Any] = {
+        "alt": _FlatAlleles(
+            np.asarray(alt_data, np.uint8),
+            np.asarray(alt_seq_off, np.int64),
+            row_offsets,
+            shape,
+        ),
+        "start": _Flat.from_offsets(all_pos[rec].astype(POS_TYPE), shape, row_offsets),
+    }
+    if want_ref:
+        ref_data, ref_seq_off = bufs["ref"]
+        fields["ref"] = _FlatAlleles(
+            np.asarray(ref_data, np.uint8),
+            np.asarray(ref_seq_off, np.int64),
+            row_offsets,
+            shape,
+        )
+    if "ilen" in haps.var_fields:
+        fields["ilen"] = _Flat.from_offsets(all_ilen[rec], shape, row_offsets)
+    for f in stored:
+        vals = g.fields[f][rec]
+        fields[f] = _Flat.from_offsets(vals, shape, row_offsets)
+    flat = _FlatVariants(fields)
+    if "flank_tokens" in bufs:
+        tok, off = bufs["flank_tokens"]
+        flat.flank_tokens = _Flat.from_offsets(
+            tok, (b, eff_P, None, 2 * L), np.asarray(off, np.int64)
+        )
+    # Empty-group dummy fill (scalars, alleles and flank tokens), as SVAR1.
+    if haps.dummy_variant is not None:
+        flat = flat.fill_empty_groups(haps.dummy_variant, unk=haps.unknown_token)
+    if flank_deferred:
+        return _flank_payload(
+            haps, flat, rec, row_offsets, v_contigs, all_pos, all_ilen
+        )
+    return flat
+
+
+def svar3_variant_windows_flat(
+    haps: "Svar3Haps", idx: NDArray[np.integer], regions: NDArray[np.integer]
+) -> "_FlatVariantWindows | WindowPayload":
+    """The ``(b, P, ~v)`` allele windows of each query, as :class:`_FlatVariantWindows`.
+
+    Mirrors the windows branch of SVAR1's ``get_variants_flat``: the gathered
+    records (:func:`_gather_svar3_records`, including the exonic filter and the
+    unphased-union fold) go through the shared allele/flank kernel in windows
+    mode, with reference-source flanks. The scalar fields are ``start``,
+    ``ilen`` when requested, then the requested stored INFO/FORMAT fields; the
+    alleles themselves are only emitted as window/token buffers.
+
+    Args:
+        haps: The SVAR3 reconstructor. Must have a reference and a
+            :class:`~genvarloader.VarWindowOpt`.
+        idx: Flat ``(region, sample)`` dataset indices of the queries.
+        regions: ``(b, 3+)`` query regions ``(contig, start, end, ...)``. The
+            read window comes from the region index; ``start``/``end`` bound
+            only the exonic filter.
+
+    Returns:
+        The windows, shaped ``(b, P, ~v, ~tokens)`` (``P`` is 1 under
+        ``unphased_union``). With ``VarWindowOpt(deferred=True / device=...)``,
+        a CPU ``kind="windows"`` ``WindowPayload`` carrying the inputs of the
+        window build instead.
+
+    Raises:
+        ValueError: ``min_af``/``max_af`` is set.
+    """
+    from ._svar3_haps import _BUILTIN_VAR_FIELDS
+
+    haps._guard_unsupported(variants=True)
+    opt = haps.window_opt
+    assert opt is not None and haps.token_lut is not None
+    ref = haps.reference
+    assert ref is not None, "SVAR3 variant windows need a reference"
+
+    b = len(idx)
+    regions = np.asarray(regions, np.int32)
+    stored = [f for f in haps.var_fields if f not in _BUILTIN_VAR_FIELDS]
+    g = _gather_svar3_records(
+        haps,
+        idx,
+        regions,
+        want_ref=opt.ref == "allele",
+    )
+    L = opt.flank_length
+    shape: tuple[int | None, ...] = (b, g.eff_P, None)
+    fields: dict[str, Any] = {
+        "start": _Flat.from_offsets(g.pos[g.rec].astype(POS_TYPE), shape, g.row_offsets)
+    }
+    if "ilen" in haps.var_fields:
+        fields["ilen"] = _Flat.from_offsets(g.ilen[g.rec], shape, g.row_offsets)
+    for f in stored:
+        fields[f] = _Flat.from_offsets(g.fields[f][g.rec], shape, g.row_offsets)
+    if opt.on_device:
+        # deferred=True (or a device): hand back the per-call inputs as a CPU
+        # WindowPayload instead of assembling the windows here.
+        return _svar3_windows_payload(haps, opt, g, fields)
+    bufs = _assemble_variant_buffers_rust(
+        1,  # windows mode
+        g.rec,
+        g.row_offsets,
+        g.alt,
+        g.alt_offsets,
+        g.ref if opt.ref == "allele" else None,
+        g.ref_offsets if opt.ref == "allele" else None,
+        False,  # want_ref_bytes (windows mode emits tokens, not raw bytes)
+        False,  # want_flank
+        1 if opt.ref == "window" else 2,
+        1 if opt.alt == "window" else 2,
+        L,
+        haps.token_lut,
+        g.v_contigs,
+        g.pos,
+        g.ilen,
+        np.ascontiguousarray(ref.reference, np.uint8),
+        np.ascontiguousarray(ref.offsets, np.int64),
+        ref.pad_char,
+        opt.flank_source == "haplotype",  # hap_flanks
+    )
+    win = _FlatVariantWindows(fields)
+    wshape = (b, g.eff_P, None, None)
+    for name, (data, seq_off) in bufs.items():
+        setattr(
+            win,
+            name,
+            _FlatWindow(data, np.asarray(seq_off, np.int64), g.row_offsets, wshape),
+        )
+    if haps.dummy_variant is not None:
+        win = win.fill_empty_groups(
+            haps.dummy_variant, unk=haps.unknown_token, flank_length=L
+        )
+    return win
+
+
+def _svar3_windows_payload(
+    haps: "Svar3Haps",
+    opt: VarWindowOpt,
+    recs: "_Svar3Records",
+    fields: dict[str, Any],
+) -> "WindowPayload":
+    """Build the ``kind="windows"`` ``WindowPayload`` at the variant-windows seam.
+
+    The SVAR3 counterpart of ``_flat_variants._windows_payload``: the same
+    payload, built from the gathered records instead of SVAR1's static arrays.
+    The ALT (and, for ``ref="allele"``, REF) bytes are gathered by record into
+    contiguous per-call buffers.
+
+    Args:
+        haps: The SVAR3 reconstructor, with a reference and token LUT.
+        opt: The active window options.
+        recs: The gathered records of the batch.
+        fields: Scalar window fields (``start``, ``ilen``, stored fields), before
+            any dummy fill.
+
+    Returns:
+        The payload, whose ``row_offsets`` are the records' (before dummy fill).
+    """
+    from .._gpu._payload import WindowPayload
+
+    ref = haps.reference
+    assert haps.token_lut is not None and haps.unknown_token is not None
+    assert ref is not None
+    wfields = dict(fields)
+    if haps.dummy_variant is not None:
+        wfields = (
+            _FlatVariantWindows(wfields)
+            .fill_empty_groups(
+                haps.dummy_variant,
+                unk=haps.unknown_token,
+                flank_length=opt.flank_length,
+            )
+            .fields
+        )
+    # CPU attribute order (_WINDOW_FIELD_NAMES): ref_window, alt_window, ref, alt.
+    wanted = {
+        "ref_window" if opt.ref == "window" else "ref",
+        "alt_window" if opt.alt == "window" else "alt",
+    }
+    outputs = tuple(n for n in _WINDOW_FIELD_NAMES if n in wanted)
+    alt_bytes, alt_offsets = _gather_alleles(recs.rec, recs.alt, recs.alt_offsets)
+    ref_bytes = ref_offsets = None
+    if opt.ref == "allele":
+        assert recs.ref is not None and recs.ref_offsets is not None
+        ref_bytes, ref_offsets = _gather_alleles(recs.rec, recs.ref, recs.ref_offsets)
+    return WindowPayload.from_arrays(
+        kind="windows",
+        outputs=outputs,
+        flank_length=opt.flank_length,
+        lut=haps.token_lut,
+        pad_char=ref.pad_char,
+        unknown_token=haps.unknown_token,
+        contig_lengths=np.diff(np.asarray(ref.offsets, np.int64)),
+        v_contigs=recs.v_contigs,
+        starts=recs.pos[recs.rec],
+        ilens=recs.ilen[recs.rec],
+        row_offsets=recs.row_offsets,
+        fields=wfields,
+        alt_bytes=alt_bytes,
+        alt_offsets=alt_offsets,
+        ref_bytes=ref_bytes,
+        ref_offsets=ref_offsets,
+        dummy=haps.dummy_variant,
+    )
+
+
+@dataclass
+class _Svar3Records:
+    """The gathered, filtered calls of a batch, in batch order.
+
+    Attributes:
+        rec: Record index of each output call, in row order (after the exonic
+            filter and the unphased-union fold).
+        row_offsets: ``(b * eff_P + 1,)`` offsets of each row's calls in ``rec``.
+        eff_P: Rows per query: the ploidy, or 1 under ``unphased_union``.
+        pos: Start of every gathered record (indexed by ``rec``).
+        ilen: Indel length of every gathered record (indexed by ``rec``).
+        alt: Flat ALT bytes of every record (a deletion carries its anchor base).
+        alt_offsets: ``(n + 1,)`` byte offsets of each record's ALT.
+        ref: Flat REF bytes of every record, or ``None`` when not gathered.
+        ref_offsets: ``(n + 1,)`` byte offsets of each record's REF, or ``None``.
+        fields: Stored INFO/FORMAT values of every record, by field name.
+        v_contigs: Real dataset contig index of each output call, ``len(rec)``.
+    """
+
+    rec: NDArray[np.int32]
+    row_offsets: NDArray[np.int64]
+    eff_P: int
+    pos: NDArray[np.int32]
+    ilen: NDArray[np.int32]
+    alt: NDArray[np.uint8]
+    alt_offsets: NDArray[np.int64]
+    ref: NDArray[np.uint8] | None
+    ref_offsets: NDArray[np.int64] | None
+    fields: dict[str, NDArray]
+    v_contigs: NDArray[np.int32]
+
+
+def _gather_svar3_records(
+    haps: "Svar3Haps",
+    idx: NDArray[np.integer],
+    regions: NDArray[np.integer],
+    *,
+    want_ref: bool,
+) -> _Svar3Records:
+    """Decode and gather the calls of each query into batch order.
+
+    One ``svar3_variants`` call per contig group; the groups' cells are then
+    gathered back to batch order (cell ``q * P + p``). Then the exonic filter
+    (a mask over the gathered records) and the unphased-union fold, as SVAR1's
+    ``get_variants_flat``.
+
+    Args:
+        haps: The SVAR3 reconstructor. Must have a reference.
+        idx: Flat ``(region, sample)`` dataset indices of the queries.
+        regions: ``(b, 3+)`` int32 query regions ``(contig, start, end, ...)``.
+        want_ref: Also materialize REF allele bytes from the reference.
+
+    Returns:
+        The gathered records.
+    """
+    from ._svar3_haps import _BUILTIN_VAR_FIELDS
+
+    ref = haps.reference
+    assert ref is not None, "SVAR3 variants need a reference"
+    stored = [f for f in haps.var_fields if f not in _BUILTIN_VAR_FIELDS]
     P = haps.ploidy
     b = len(idx)
     regions = np.asarray(regions, np.int32)
     r_q, cell_haps = haps._cells(idx)
-    want_ref = "ref" in haps.var_fields
-    stored = [f for f in haps.var_fields if f not in _BUILTIN_VAR_FIELDS]
 
     rows: list[NDArray[np.intp]] = []
     cell_lens: list[NDArray[np.int64]] = []
@@ -142,80 +453,24 @@ def svar3_variants_flat(
         row_offsets = np.ascontiguousarray(row_offsets[::P])
         eff_P = 1
 
-    L = int(haps.flank_length or 0)
-    flank_deferred = want_flank and haps.flank_on_device
-    build_flank = want_flank and not flank_deferred
-    v_contigs = (
-        np.repeat(np.repeat(regions[:, 0], eff_P), np.diff(row_offsets)).astype(
-            np.int32
-        )
-        if want_flank
-        else np.zeros(len(rec), np.int32)
+    v_contigs = np.repeat(np.repeat(regions[:, 0], eff_P), np.diff(row_offsets)).astype(
+        np.int32
     )
-    bufs = _assemble_variant_buffers_rust(
-        0,  # variants mode
-        rec,
-        row_offsets,
-        _cat(alt, np.uint8),
-        lengths_to_offsets(_cat(alt_lens, np.int64), np.int64),
-        _cat(ref_bytes, np.uint8) if want_ref else None,
-        lengths_to_offsets(_cat(ref_lens, np.int64), np.int64) if want_ref else None,
-        want_ref,  # want_ref_bytes
-        build_flank,  # want_flank
-        0,  # ref_mode (unused in variants mode)
-        0,  # alt_mode (unused)
-        L,
-        haps.token_lut,
-        v_contigs,
-        all_pos,
-        all_ilen,
-        np.ascontiguousarray(ref.reference, np.uint8)
-        if build_flank
-        else np.zeros(0, np.uint8),
-        np.ascontiguousarray(ref.offsets, np.int64)
-        if build_flank
-        else np.zeros(1, np.int64),
-        ref.pad_char,
+    return _Svar3Records(
+        rec=rec,
+        row_offsets=row_offsets,
+        eff_P=eff_P,
+        pos=all_pos,
+        ilen=all_ilen,
+        alt=_cat(alt, np.uint8),
+        alt_offsets=lengths_to_offsets(_cat(alt_lens, np.int64), np.int64),
+        ref=_cat(ref_bytes, np.uint8) if want_ref else None,
+        ref_offsets=lengths_to_offsets(_cat(ref_lens, np.int64), np.int64)
+        if want_ref
+        else None,
+        fields={f: _cat(field_vals[f], haps.var_field_dtype(f)) for f in stored},
+        v_contigs=v_contigs,
     )
-
-    shape: tuple[int | None, ...] = (b, eff_P, None)
-    alt_data, alt_seq_off = bufs["alt"]
-    fields: dict[str, Any] = {
-        "alt": _FlatAlleles(
-            np.asarray(alt_data, np.uint8),
-            np.asarray(alt_seq_off, np.int64),
-            row_offsets,
-            shape,
-        ),
-        "start": _Flat.from_offsets(all_pos[rec].astype(POS_TYPE), shape, row_offsets),
-    }
-    if want_ref:
-        ref_data, ref_seq_off = bufs["ref"]
-        fields["ref"] = _FlatAlleles(
-            np.asarray(ref_data, np.uint8),
-            np.asarray(ref_seq_off, np.int64),
-            row_offsets,
-            shape,
-        )
-    if "ilen" in haps.var_fields:
-        fields["ilen"] = _Flat.from_offsets(all_ilen[rec], shape, row_offsets)
-    for f in stored:
-        vals = _cat(field_vals[f], haps.var_field_dtype(f))[rec]
-        fields[f] = _Flat.from_offsets(vals, shape, row_offsets)
-    flat = _FlatVariants(fields)
-    if "flank_tokens" in bufs:
-        tok, off = bufs["flank_tokens"]
-        flat.flank_tokens = _Flat.from_offsets(
-            tok, (b, eff_P, None, 2 * L), np.asarray(off, np.int64)
-        )
-    # Empty-group dummy fill (scalars, alleles and flank tokens), as SVAR1.
-    if haps.dummy_variant is not None:
-        flat = flat.fill_empty_groups(haps.dummy_variant, unk=haps.unknown_token)
-    if flank_deferred:
-        return _flank_payload(
-            haps, flat, rec, row_offsets, v_contigs, all_pos, all_ilen
-        )
-    return flat
 
 
 def _exonic_keep(

@@ -421,11 +421,6 @@ def test_svar3_unsupported_modes_raise(written, src):
     ds = gvl.Dataset.open(p3, reference=ref)
     with pytest.raises(ValueError, match="not supported for SVAR3"):
         ds.with_seqs("annotated")[0, 0]
-    window_opt = gvl.VarWindowOpt(
-        flank_length=2, token_alphabet=b"ACGT", unknown_token=4
-    )
-    with pytest.raises(ValueError, match="not supported for SVAR3"):
-        ds.with_output_format("flat").with_seqs(window_opt)[0, 0]
     with pytest.warns(DeprecationWarning, match="min_af/max_af"):
         with pytest.raises(ValueError, match="not supported for SVAR3"):
             gvl.Dataset.open(p3, reference=ref, min_af=0.1)
@@ -727,7 +722,7 @@ def test_svar3_repr_lists_supported_kinds(written, src):
     _, ref = src
     _, p3 = written
     ds = gvl.Dataset.open(p3, reference=ref).with_seqs("haplotypes")
-    assert "Sequence type: reference [haplotypes] variants\n" in str(ds)
+    assert "Sequence type: reference [haplotypes] variants variant-windows\n" in str(ds)
 
 
 def test_svar3_concat_not_supported(written, tmp_path):

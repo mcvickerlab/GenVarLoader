@@ -23,11 +23,14 @@ same Rust core (``plan_svar3_haplotype_segments``) instead of bytes.
 ``ref``, and any INFO/FORMAT field the store was converted with; see
 ``_svar3_variants.py``), the same calls the haplotype walk applies, with
 ``var_filter="exonic"``, ``dummy_variant``, ``unphased_union`` and
-reference-source flank tokens (``VariantsOpt(flank_length=...)``).
+flank tokens (``VariantsOpt(flank_length=...)``, reference or haplotype source).
+``with_seqs(VarWindowOpt(...))`` returns the same calls as flat variant windows,
+built on the CPU or, with ``deferred=True`` / ``device=``, as a ``WindowPayload``
+(``_svar3_variants.py``). Haplotype-source flanks see only the row's own calls (after ``var_filter``).
 Every output needs a reference: a deletion's ALT anchor base and the ``ref``
-field are read from it. Everything else (annotated haps, variant windows,
-haplotype-source flank tokens, haplotype-realigned tracks, the exonic filter on
-haplotypes) raises ``ValueError``; so do the deprecated ``min_af``/``max_af``,
+field are read from it. Everything else (annotated haps, spliced variant
+windows, haplotype-source flanks with ``unphased_union`` or a deferred/device
+build, haplotype-realigned tracks, the exonic filter on haplotypes) raises ``ValueError``; so do the deprecated ``min_af``/``max_af``,
 which SVAR3 never supports.
 """
 
@@ -64,7 +67,11 @@ from ._protocol import TrackRealigner
 from ._rag_variants import RaggedVariants
 from ._reference import Reference
 from ._svar3_link import Svar3Link, _resolve_svar3, _verify_svar3_fingerprint
-from ._svar3_variants import svar3_variant_payload, svar3_variants_flat
+from ._svar3_variants import (
+    svar3_variant_payload,
+    svar3_variant_windows_flat,
+    svar3_variants_flat,
+)
 
 if TYPE_CHECKING:
     from ._splice import SplicePlan
@@ -520,7 +527,14 @@ class Svar3Haps(Haps[_H]):
         if self.reference is None:
             raise ValueError(NO_REFERENCE_MSG)
         if issubclass(self.kind, _FlatVariantWindows):
-            _unsupported("with_seqs('variant-windows')")
+            if not flat:
+                raise ValueError(
+                    "with_seqs('variant-windows') requires the flat output format;"
+                    " call with_output_format('flat')."
+                )
+            return cast(
+                _H, svar3_variant_windows_flat(self, np.asarray(idx, np.intp), regions)
+            )
         if issubclass(self.kind, RaggedVariants):
             if (
                 not flat
