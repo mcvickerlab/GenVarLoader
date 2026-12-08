@@ -224,6 +224,30 @@ def test_svar3_variant_payload_upper_bounds(written, stores, src, fields):
             assert est[r, ds.samples.index(s)] >= actual, (which, r, s)
 
 
+def test_svar3_ref_sizing_walks_store_once(written, stores, src, monkeypatch):
+    """Charging the ``ref`` field reuses the payload walk instead of repeating it."""
+    from genvarloader._dataset import _svar3_haps
+
+    _, ref = src
+    calls = 0
+    inner = _svar3_haps.svar3_variant_payload
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return inner(*args, **kwargs)
+
+    monkeypatch.setattr(_svar3_haps, "svar3_variant_payload", counting)
+    n_calls = {}
+    for fields in ("no_ref", "ref"):
+        ds = _variants(_svar3("from_svar3", written, stores, ref), _FIELDS[fields])
+        calls = 0
+        ds._output_bytes_per_instance()
+        n_calls[fields] = calls
+    assert n_calls["no_ref"] > 0
+    assert n_calls["ref"] == n_calls["no_ref"]
+
+
 def _loader_main(mode: str, svar3: str, ref: str) -> None:
     """Run in a fresh interpreter by :func:`_run_loader`; raises on any mismatch."""
     ds = _variants(
@@ -993,3 +1017,58 @@ def test_svar3_variants_haplotype_flanks_raise(written, stores, src):
     )
     with pytest.raises(ValueError, match="not supported for SVAR3"):
         ds[0, 0]
+
+
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_variants_deferred_flanks_require_flat(written, stores, src, which):
+    """Deferred/device flank tokens need flat output, as on SVAR1."""
+    _, ref = src
+    ds = (
+        _svar3(which, written, stores, ref)
+        .with_seqs(gvl.VariantsOpt(**_TOK, deferred=True))
+        .with_settings(var_fields=_FIELDS["ref"])
+    )
+    with pytest.raises(ValueError, match="flat"):
+        ds[0, 0]
+    with pytest.raises(ValueError, match="flat"):
+        ds[:, :]
+
+
+@pytest.mark.parametrize("rc_neg", [True, False], ids=["rc", "no_rc"])
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_variants_spliced_match_svar1(src, stores, tmp_path, which, rc_neg):
+    """Spliced, non-exonic: SVAR3 transcripts equal SVAR1's, record for record."""
+    from genoray import SparseVar
+
+    from tests.dataset.test_svar3_dataset import _SPLICE_BED
+
+    _, ref = src
+    svar1, svar3 = stores
+    p1, p3 = tmp_path / "s1.gvl", tmp_path / "s3.gvl"
+    gvl.write(p1, _SPLICE_BED, variants=SparseVar(svar1), max_jitter=_MAX_JITTER)
+    gvl.write(p3, _SPLICE_BED, variants=svar3, max_jitter=_MAX_JITTER)
+    fields = _FIELDS["ref"]
+    splice = ("transcript_id", "exon_number")
+
+    ds1 = gvl.Dataset.open(p1, reference=ref, splice_info=splice)
+    if which == "written":
+        ds3 = gvl.Dataset.open(p3, reference=ref, splice_info=splice)
+    else:
+        # Same max_jitter as the written datasets: the decode window is the
+        # exon padded by max_jitter, so it decides which edge calls are kept.
+        ds3 = gvl.Dataset.from_svar3(
+            svar3,
+            _SPLICE_BED,
+            reference=ref,
+            splice_info=splice,
+            max_jitter=_MAX_JITTER,
+        )
+    ds1 = _variants(ds1, fields, rc_neg=rc_neg)
+    ds3 = _variants(ds3, fields, rc_neg=rc_neg)
+    # Spliced variants are ragged-only on every backend.
+    want = _to_lists(ds1[:, :])
+    got = _to_lists(ds3[:, :])
+    assert any(any(row) for row in want[1]["alt"]), "fixture has no calls"
+    assert got[0] == want[0]
+    for k in want[0]:
+        assert got[1][k] == want[1][k], k

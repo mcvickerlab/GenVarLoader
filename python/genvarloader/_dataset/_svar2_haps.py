@@ -1173,7 +1173,10 @@ class Svar2Haps(Haps[_H]):
         return n_vars_total, ref_span_sum, alt_bytes_sum
 
     def ref_allele_bytes(
-        self, idx: NDArray[np.integer], regions: NDArray[np.integer]
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        payload: "tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]] | None" = None,
     ) -> NDArray[np.int64]:
         """Per-instance bytes of the ``ref`` field: ``reference[pos : pos + 1 + max(-ilen, 0)]`` summed.
 
@@ -1183,11 +1186,15 @@ class Svar2Haps(Haps[_H]):
         Args:
             idx: Flat ``(region, sample)`` query indices for the block.
             regions: ``(n_regions, 3)`` array of ``(contig_id, start, end)``.
+            payload: A precomputed :meth:`measure_variant_payload` result for the
+                same query; its REF span is returned without re-reading the store.
 
         Returns:
             ``(len(idx),)`` int64 REF byte total per instance.
         """
-        return self.measure_variant_payload(idx, regions)[1]
+        if payload is None:
+            payload = self.measure_variant_payload(idx, regions)
+        return payload[1]
 
     def prepare_var_fields(self, var_fields: list[str]) -> "Svar2Haps":
         """Record ``var_fields``; SVAR2 has no storage to pre-load.

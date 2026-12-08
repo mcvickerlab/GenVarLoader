@@ -412,6 +412,11 @@ def _take_cells(
     rec = np.arange(int(row_offsets[-1]), dtype=np.int64) + np.repeat(
         starts - row_offsets[:-1], counts
     )
+    if len(rec) and int(rec.max()) > np.iinfo(np.int32).max:
+        raise ValueError(
+            f"SVAR3 variants: record index {int(rec.max())} exceeds the int32 limit"
+            f" ({np.iinfo(np.int32).max}); query fewer regions/samples per batch."
+        )
     return rec.astype(np.int32), row_offsets
 
 

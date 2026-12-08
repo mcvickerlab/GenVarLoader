@@ -241,14 +241,20 @@ class Svar3Haps(Haps[_H]):
         return svar3_variant_payload(self, np.asarray(idx, np.intp), regions)
 
     def ref_allele_bytes(
-        self, idx: NDArray[np.integer], regions: NDArray[np.integer]
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        payload: "tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]] | None" = None,
     ) -> NDArray[np.int64]:
         """Per-query ``ref`` field bytes, summed over ploidy.
 
         A call's REF is ``reference[start : start + 1 + max(-ilen, 0)]``, so this
-        is :meth:`measure_variant_payload`'s REF span.
+        is :meth:`measure_variant_payload`'s REF span. Pass that method's result
+        as ``payload`` to reuse it instead of walking the store again.
         """
-        return self.measure_variant_payload(idx, regions)[1]
+        if payload is None:
+            payload = self.measure_variant_payload(idx, regions)
+        return payload[1]
 
     def prepare_var_fields(self, var_fields: list[str]) -> "Svar3Haps":
         """Record ``var_fields``; the store is read on demand, so nothing is loaded.
@@ -516,6 +522,16 @@ class Svar3Haps(Haps[_H]):
         if issubclass(self.kind, _FlatVariantWindows):
             _unsupported("with_seqs('variant-windows')")
         if issubclass(self.kind, RaggedVariants):
+            if (
+                not flat
+                and self.flank_on_device
+                and bool(self.flank_length)
+                and self.token_lut is not None
+            ):
+                raise ValueError(
+                    "VariantsOpt(deferred=True / device=...) requires the flat output"
+                    " format; call with_output_format('flat')."
+                )
             variants = svar3_variants_flat(self, np.asarray(idx, np.intp), regions)
             return cast(_H, variants if flat else variants.to_ragged())
         if issubclass(self.kind, RaggedAnnotatedHaps):

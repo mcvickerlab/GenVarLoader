@@ -438,7 +438,10 @@ class Haps(Reconstructor[_H], ABC):
 
     @abstractmethod
     def ref_allele_bytes(
-        self, idx: NDArray[np.integer], regions: NDArray[np.integer]
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        payload: "tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]] | None" = None,
     ) -> NDArray[np.int64]:
         """Per-instance sum of bare REF allele byte lengths.
 
@@ -449,6 +452,10 @@ class Haps(Reconstructor[_H], ABC):
         Args:
             idx: Flat ``(region, sample)`` query indices for the block.
             regions: ``(len(idx), 3)`` array of ``(contig_id, start, end)``.
+            payload: The :meth:`measure_variant_payload` result for the same
+                ``idx``/``regions``, if the caller already has it. Backends whose
+                REF bytes come from the reference (SVAR2/SVAR3) reuse its REF
+                span instead of walking the store a second time; SVAR1 ignores it.
 
         Returns:
             Shape ``(len(idx),)`` int64, summed over ploidy.
@@ -1285,7 +1292,10 @@ class Svar1Haps(Haps[_H]):
         return n_vars_total, ref_span_sum, alt_bytes_sum
 
     def ref_allele_bytes(
-        self, idx: NDArray[np.integer], regions: NDArray[np.integer]
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        payload: "tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]] | None" = None,
     ) -> NDArray[np.int64]:
         """Per-instance sum of bare REF allele byte lengths.
 
@@ -1297,11 +1307,14 @@ class Svar1Haps(Haps[_H]):
             idx: Flat ``(region, sample)`` query indices for the block.
             regions: ``(len(idx), 3)`` array of ``(contig_id, start, end)``.
                 Unused here; accepted to match the role's signature.
+            payload: Ignored -- SVAR1 stores REF alleles, whose byte lengths are
+                not the ``ref="window"`` span; accepted to match the role's
+                signature.
 
         Returns:
             Shape ``(len(idx),)`` int64, summed over ploidy.
         """
-        del regions  # SVAR1 genotypes are already grouped by region
+        del regions, payload  # SVAR1 genotypes are already grouped by region
         return (
             self._allele_bytes_sum(idx, "ref").reshape(-1, self.stored_ploidy).sum(-1)
         )

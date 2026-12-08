@@ -1770,15 +1770,14 @@ class Dataset:
             # NB: regions_arr is NOT widened by self.jitter (unlike the
             # reference/track branches). The SVAR1 measure ignores it outright
             # -- its genotypes are already grouped by region -- and the
-            # Svar2Haps read-bound decode guards jitter>0 (raises
-            # NotImplementedError, "right-clip"; see _svar2_haps.py and its
-            # jitter_guard tests), so it only ever runs at jitter=0, where the
+            # Svar2Haps read-bound decode guards jitter>0 (raises ValueError,
+            # "right-clip"; see _svar2_haps.py and its jitter_guard tests), so it
+            # only ever runs at jitter=0, where the
             # raw region is the exact decode window. If that guard is lifted,
             # widen by self.jitter here to keep est an upper bound.
             regions_arr = self._full_regions[r_idx]
-            n_vars_total, _ref_span_unused, alt_bytes = (
-                haps_obj.measure_variant_payload(ds_idx, regions_arr)
-            )
+            payload = haps_obj.measure_variant_payload(ds_idx, regions_arr)
+            n_vars_total, _, alt_bytes = payload
 
             # "start" is unconditionally emitted by the flat/ragged variant
             # builders regardless of var_fields (see get_variants_flat's
@@ -1802,7 +1801,11 @@ class Dataset:
                     # Bare REF allele bytes -- distinct from the ref="window"
                     # genome span. Only reachable on a backend that stores REF;
                     # with_seqs/with_var_fields rejects "ref" otherwise.
-                    total += haps_obj.ref_allele_bytes(ds_idx, regions_arr)
+                    # `payload` is passed so SVAR2/SVAR3 (REF from the reference)
+                    # reuse its REF span rather than walking the store twice.
+                    total += haps_obj.ref_allele_bytes(
+                        ds_idx, regions_arr, payload=payload
+                    )
                 else:
                     # INFO column: numeric, known dtype -- from the on-disk
                     # schema on SVAR1, from the store manifest on SVAR2.
@@ -1907,15 +1910,16 @@ class Dataset:
             # NB: regions_arr is NOT widened by self.jitter -- see the
             # "variants" branch above for why.
             regions_arr = self._full_regions[r_idx]
-            n_vars_total, ref_span, alt_alleles = haps_obj.measure_variant_payload(
-                ds_idx, regions_arr
-            )
+            payload = haps_obj.measure_variant_payload(ds_idx, regions_arr)
+            n_vars_total, ref_span, alt_alleles = payload
             if opt.ref == "allele":
                 # ref="allele" emits the bare stored REF allele, not the
                 # ref="window" reference-genome span measure_variant_payload
                 # returns. with_seqs('variant-windows', ...) already rejects
                 # ref="allele" on a backend without REF bytes, so this is safe.
-                ref_span = haps_obj.ref_allele_bytes(ds_idx, regions_arr)
+                ref_span = haps_obj.ref_allele_bytes(
+                    ds_idx, regions_arr, payload=payload
+                )
             # token count per present window slot: window slots add 2L flank
             # tokens per variant; bare allele slots do not.
             ref_tokens = (

@@ -62,8 +62,9 @@ def _apply_schema(ds, schema: dict):
     if schema.get("var_filter") is not None:
         settings_kwargs["var_filter"] = schema["var_filter"]
     var_fields = schema.get("var_fields")
-    # Replay only a change: backends without variants output (SVAR3) reject any
-    # var_fields, including their own default.
+    # Replay only a change from the reconstructor's current var_fields: a no-op
+    # replay would just re-validate fields the backend already holds. (SVAR3 now
+    # accepts var_fields from its available_var_fields like the other backends.)
     if var_fields is not None and list(var_fields) != list(
         getattr(ds._seqs, "var_fields", None) or []
     ):
