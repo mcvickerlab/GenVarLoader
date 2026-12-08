@@ -1407,7 +1407,7 @@ class Dataset:
 
                 if isinstance(self._seqs, Svar3Haps):
                     # The outputs _svar3_haps supports.
-                    return ["reference", "haplotypes", "variants"]
+                    return ["reference", "haplotypes", "variants", "variant-windows"]
                 return [
                     "reference",
                     "haplotypes",

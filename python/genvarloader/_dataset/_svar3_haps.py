@@ -64,7 +64,11 @@ from ._protocol import TrackRealigner
 from ._rag_variants import RaggedVariants
 from ._reference import Reference
 from ._svar3_link import Svar3Link, _resolve_svar3, _verify_svar3_fingerprint
-from ._svar3_variants import svar3_variant_payload, svar3_variants_flat
+from ._svar3_variants import (
+    svar3_variant_payload,
+    svar3_variant_windows_flat,
+    svar3_variants_flat,
+)
 
 if TYPE_CHECKING:
     from ._splice import SplicePlan
@@ -520,7 +524,9 @@ class Svar3Haps(Haps[_H]):
         if self.reference is None:
             raise ValueError(NO_REFERENCE_MSG)
         if issubclass(self.kind, _FlatVariantWindows):
-            _unsupported("with_seqs('variant-windows')")
+            return cast(
+                _H, svar3_variant_windows_flat(self, np.asarray(idx, np.intp), regions)
+            )
         if issubclass(self.kind, RaggedVariants):
             if (
                 not flat
