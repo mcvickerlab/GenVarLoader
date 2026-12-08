@@ -37,6 +37,8 @@ def test_hapopt_valid_combos():
 
 def test_hapopt_device_normalized_to_str():
     torch = pytest.importorskip("torch")
+    # A device needs the whole 'gpu' extra; CI's py31x envs have torch only.
+    pytest.importorskip("triton")
     opt = gvl.HapOpt(device=torch.device("cpu"))
     assert opt.device == "cpu" and isinstance(opt.device, str)
 
