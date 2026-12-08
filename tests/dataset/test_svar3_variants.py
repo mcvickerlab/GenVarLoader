@@ -23,6 +23,7 @@ import polars as pl
 import pytest
 
 import genvarloader as gvl
+from genvarloader._dataset._flat_variants import _FlatVariants
 from genvarloader._dataset._rag_variants import RaggedVariants
 from tests.dataset import test_svar3_dataset as _parity
 from tests.dataset.test_svar3_dataset import _BED, _MAX_JITTER, _REF
@@ -720,3 +721,275 @@ def test_svar3_var_fields_match_svar1(fld, which):
         assert any(any(p) for c in want.values() for p in c)
         for key in want:
             assert _nan_safe(got[key]) == _nan_safe(want[key]), key
+
+
+# ---- exonic filter, dummy variant, unphased union, flank tokens ----
+
+
+def _in_row(rec: tuple, names: list[str], start: int, end: int) -> bool:
+    """D3: the call starts in the row and its REF span ends inside it."""
+    r = dict(zip(names, rec))
+    return r["start"] >= start and r["start"] + max(-r["ilen"], 0) + 1 <= end
+
+
+def _exonic(recs: Records, names: list[str], bed: pl.DataFrame) -> Records:
+    """``recs`` keeping only the calls inside their row of ``bed``, per D3."""
+    starts, ends = bed["chromStart"].to_list(), bed["chromEnd"].to_list()
+    return {
+        (r, s): [[x for x in p if _in_row(x, names, starts[r], ends[r])] for p in c]
+        for (r, s), c in recs.items()
+    }
+
+
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_variants_exonic_unspliced(written, stores, src, which):
+    """Unspliced: each row keeps the calls inside its ``[start, end)`` (D3).
+
+    SVAR1's variants output ignores ``var_filter`` (a documented difference),
+    so the oracle is SVAR1's unfiltered output filtered here by the D3 rule.
+    """
+    _, ref = src
+    fields = _FIELDS["ref"]
+    n1, all1 = _records(_variants(_svar1(written, ref), fields, rc_neg=False), False)
+    want = _exonic(all1, n1, _BED)
+    # The filter drops something here, else the test proves nothing.
+    assert want != all1
+    ds3 = _svar3(which, written, stores, ref).with_settings(var_filter="exonic")
+    for flat in (False, True):
+        n3, got = _records(_variants(ds3, fields, rc_neg=False, flat=flat), flat)
+        assert n3 == n1
+        assert got == want
+
+
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_variants_exonic_spliced(src, stores, tmp_path, which):
+    """Spliced: each exon keeps its own calls (D3), concatenated in exon order."""
+    from genoray import SparseVar
+
+    from tests.dataset.test_svar3_dataset import _SPLICE_BED
+
+    _, ref = src
+    svar1, svar3 = stores
+    p1, p3 = tmp_path / "s1.gvl", tmp_path / "s3.gvl"
+    gvl.write(p1, _SPLICE_BED, variants=SparseVar(svar1), max_jitter=_MAX_JITTER)
+    gvl.write(p3, _SPLICE_BED, variants=svar3, max_jitter=_MAX_JITTER)
+    fields = _FIELDS["ref"]
+    splice = ("transcript_id", "exon_number")
+
+    # Oracle: SVAR1 per exon (unspliced), filtered by D3, then concatenated.
+    n1, per_exon = _records(
+        _variants(gvl.Dataset.open(p1, reference=ref), fields, rc_neg=False), False
+    )
+    per_exon_kept = _exonic(per_exon, n1, _SPLICE_BED)
+    assert per_exon_kept != per_exon
+    bed = _SPLICE_BED.with_row_index()
+    tids = ["Ta", "Tb", "Tc", "Td"]
+    samples = ["S0", "S1", "S2"]
+    want = {}
+    for t, tid in enumerate(tids):
+        rows = bed.filter(pl.col("transcript_id") == tid).sort("exon_number")["index"]
+        for s in samples:
+            want[(t, s)] = [
+                [rec for r in rows for rec in per_exon_kept[(int(r), s)][p]]
+                for p in range(_PLOIDY)
+            ]
+
+    if which == "written":
+        ds3 = gvl.Dataset.open(p3, reference=ref, splice_info=splice)
+    else:
+        ds3 = gvl.Dataset.from_svar3(
+            svar3, _SPLICE_BED, reference=ref, splice_info=splice
+        )
+    ds3 = _variants(ds3.with_settings(var_filter="exonic"), fields, rc_neg=False)
+    names, cols = _to_lists(ds3[:, :])
+    assert names == n1
+    got = {
+        (t, s): _cell(names, cols, t * len(samples) + i)
+        for t in range(len(tids))
+        for i, s in enumerate(samples)
+    }
+    assert got == want
+    # Every kept record lies inside one of its transcript's exons.
+    for (t, _s), cell in got.items():
+        ex = bed.filter(pl.col("transcript_id") == tids[t])
+        spans = list(zip(ex["chromStart"].to_list(), ex["chromEnd"].to_list()))
+        for rec in (rec for p in cell for rec in p):
+            assert any(_in_row(rec, names, a, b) for a, b in spans), (t, rec)
+
+
+@pytest.mark.parametrize("flat", [False, True], ids=["ragged", "flat"])
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_dummy_variant_fills_empty(written, stores, src, which, flat):
+    """Empty cells (all of chr3) get exactly one dummy, as SVAR1 does."""
+    _, ref = src
+    fields = _FIELDS["ref"]
+    dummy = gvl.DummyVariant()
+    ds1 = _variants(_svar1(written, ref), fields, flat=flat).with_settings(
+        dummy_variant=dummy
+    )
+    ds3 = _variants(_svar3(which, written, stores, ref), fields, flat=flat)
+    ds3 = ds3.with_settings(dummy_variant=dummy)
+    n1, want = _records(ds1, flat)
+    n3, got = _records(ds3, flat)
+    assert n3 == n1
+    assert got == want
+    d = dict(zip(["alt", "start", "ref", "ilen"], (b"N", -1, b"N", 0)))
+    want_dummy = [tuple(d[k] for k in n1)]
+    chr3 = [r for r in range(len(_BED)) if _BED["chrom"][r] == "chr3"]
+    assert chr3
+    n_dummy = 0
+    for (r, _s), cell in got.items():
+        for p in cell:
+            assert p, "no empty group may remain"
+            if r in chr3:
+                assert p == want_dummy
+            n_dummy += p == want_dummy
+    assert n_dummy >= len(chr3) * 3 * _PLOIDY
+
+
+_DUMMY_BED = pl.DataFrame(
+    {"chrom": ["chr1", "chr1"], "chromStart": [0, 55], "chromEnd": [40, 67]}
+)
+
+
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_dummy_variant_stored_fields(fld, which, tmp_path):
+    """A dummy's stored fields are NaN (float) / 0 (int) unless set, as SVAR1's INFO fill."""
+    if which == "written":
+        p = tmp_path / "dummy.gvl"
+        gvl.write(p, _DUMMY_BED, variants=fld["svar3"])
+        ds = gvl.Dataset.open(p, reference=fld["ref"])
+    else:
+        ds = gvl.Dataset.from_svar3(fld["svar3"], _DUMMY_BED, reference=fld["ref"])
+    ds = _variants(ds, [*_BUILTINS, "AF", "DP", "DS"], rc_neg=False).with_settings(
+        dummy_variant=gvl.DummyVariant(info={"DS": 0.5})
+    )
+    for flat in (False, True):
+        view = ds.with_output_format("flat") if flat else ds
+        names, recs = _records(view, flat)
+        assert names == ["alt", "start", "ilen", "AF", "DP", "DS"]
+        # Region 1 (55..67) has no calls: every group is one dummy.
+        for s in _FLD_SAMPLES:
+            for p in recs[(1, s)]:
+                assert _nan_safe(p) == [(b"N", -1, 0, "nan", 0, 0.5)], (s, p)
+        # Region 0 has calls in every group, so no dummy.
+        for s in _FLD_SAMPLES:
+            assert all(rec[1] >= 0 for p in recs[(0, s)] for rec in p), s
+    assert _field_data(ds, "DP").dtype == np.uint16
+
+
+def _union_records(ds) -> tuple[list[str], dict]:
+    """``(region, sample) -> records`` of a ploidy-1 union view."""
+    names, cols = _to_lists(ds[:, :])
+    out = {}
+    for i, key in enumerate(product(range(ds.n_regions), ds.samples)):
+        out[key] = list(zip(*(cols[k][i] for k in names)))
+    return names, out
+
+
+@pytest.mark.parametrize("flat", [False, True], ids=["ragged", "flat"])
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_variants_unphased_union_matches_svar1(written, stores, src, which, flat):
+    """Ploidy folded to 1: ploid 0's calls then ploid 1's, no dedup (as SVAR1)."""
+    _, ref = src
+    fields = _FIELDS["ref"]
+    base3 = _variants(_svar3(which, written, stores, ref), fields, flat=flat)
+    u1 = _variants(_svar1(written, ref), fields, flat=flat).with_settings(
+        unphased_union=True
+    )
+    u3 = base3.with_settings(unphased_union=True)
+    assert u3.ploidy == 1
+    assert u3[:, :].shape[:3] == (len(_BED), 3, 1)
+    n1, want = _union_records(u1)
+    n3, got = _union_records(u3)
+    assert n3 == n1
+    assert got == want
+    # The fold is the phased output's ploids concatenated in order.
+    nb, phased = _records(base3, flat)
+    assert nb == n3
+    for key, cell in phased.items():
+        assert got[key] == [rec for p in cell for rec in p], key
+    # A hom call appears once per ploid (no dedup).
+    assert any(len(set(v)) < len(v) for v in got.values())
+    # Composes with the dummy fill: an empty union row gets one dummy.
+    dummy = gvl.DummyVariant()
+    d1 = _union_records(u1.with_settings(dummy_variant=dummy))
+    d3 = _union_records(u3.with_settings(dummy_variant=dummy))
+    assert d3 == d1
+
+
+_TOK = {"flank_length": 4, "token_alphabet": "ACGT", "unknown_token": 4}
+
+
+def _flank_view(ds, rc_neg: bool, **kw):
+    return (
+        ds.with_seqs(gvl.VariantsOpt(**_TOK, **kw))
+        .with_settings(var_fields=_FIELDS["ref"], rc_neg=rc_neg)
+        .with_output_format("flat")
+    )
+
+
+def _same_flanks(a, b) -> None:
+    assert a.flank_tokens is not None and b.flank_tokens is not None
+    assert b.flank_tokens.shape == a.flank_tokens.shape
+    np.testing.assert_array_equal(b.flank_tokens.offsets, a.flank_tokens.offsets)
+    np.testing.assert_array_equal(b.flank_tokens.data, a.flank_tokens.data)
+
+
+@pytest.mark.parametrize("rc_neg", [True, False], ids=["rc", "no_rc"])
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_variants_reference_flanks_match_svar1(
+    written, stores, src, which, rc_neg
+):
+    _, ref = src
+    ds1 = _flank_view(_svar1(written, ref), rc_neg)
+    ds3 = _flank_view(_svar3(which, written, stores, ref), rc_neg)
+    a, b = ds1[:, :], ds3[:, :]
+    _same_flanks(a, b)
+    assert len(a.flank_tokens.data) > 0
+    assert _to_lists(b) == _to_lists(a)
+    # With the dummy and the union: empty rows get 2L unknown tokens.
+    for kw in (
+        {"dummy_variant": gvl.DummyVariant()},
+        {"unphased_union": True},
+        {"unphased_union": True, "dummy_variant": gvl.DummyVariant()},
+    ):
+        _same_flanks(ds1.with_settings(**kw)[:, :], ds3.with_settings(**kw)[:, :])
+    # A single cell and an interleaved-contig batch.
+    order = np.array([15, 0, 11, 3], np.intp)
+    _same_flanks(ds1[0, 0], ds3[0, 0])
+    _same_flanks(ds1[order, :], ds3[order, :])
+
+
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_variants_deferred_flank_payload_matches_svar1(
+    written, stores, src, which
+):
+    """``VariantsOpt(deferred=True)``: the CPU payload equals SVAR1's."""
+    from genvarloader._gpu._payload import WindowPayload
+
+    _, ref = src
+    for kw in ({}, {"dummy_variant": gvl.DummyVariant()}):
+        ds1 = _flank_view(_svar1(written, ref), True, deferred=True)
+        ds3 = _flank_view(_svar3(which, written, stores, ref), True, deferred=True)
+        if kw:
+            ds1, ds3 = ds1.with_settings(**kw), ds3.with_settings(**kw)
+        a, b = ds1[:, :], ds3[:, :]
+        assert isinstance(a, WindowPayload) and isinstance(b, WindowPayload)
+        for k in ("v_contigs", "starts", "ilens", "is_dummy", "row_offsets"):
+            np.testing.assert_array_equal(getattr(b, k), getattr(a, k), err_msg=k)
+        np.testing.assert_array_equal(b.contig_lengths, a.contig_lengths)
+        np.testing.assert_array_equal(
+            b.out_offsets["flank_tokens"], a.out_offsets["flank_tokens"]
+        )
+        assert (b.flank_length, b.unknown_token) == (a.flank_length, a.unknown_token)
+        assert _to_lists(_FlatVariants(b.fields)) == _to_lists(_FlatVariants(a.fields))
+
+
+def test_svar3_variants_haplotype_flanks_raise(written, stores, src):
+    _, ref = src
+    ds = _flank_view(
+        _svar3("from_svar3", written, stores, ref), True, flank_source="haplotype"
+    )
+    with pytest.raises(ValueError, match="not supported for SVAR3"):
+        ds[0, 0]

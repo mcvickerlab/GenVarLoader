@@ -1024,7 +1024,8 @@ def test_svar2_min_af_guard_raises_open(tmp_path, bed, svar2_fixture, _src):
     _bcf, ref = _src
     d = tmp_path / "d.gvl"
     gvl.write(d, bed, variants=SparseVar2(svar2_fixture), samples=None, overwrite=True)
-    ds = gvl.Dataset.open(d, reference=ref, min_af=0.05)
+    with pytest.warns(DeprecationWarning, match="min_af/max_af"):
+        ds = gvl.Dataset.open(d, reference=ref, min_af=0.05)
     with pytest.raises(NotImplementedError, match="min_af"):
         ds.with_seqs("haplotypes")[:, :]
 
@@ -1036,7 +1037,8 @@ def test_svar2_min_af_guard_raises_with_settings(tmp_path, bed, svar2_fixture, _
     _bcf, ref = _src
     d = tmp_path / "d.gvl"
     gvl.write(d, bed, variants=SparseVar2(svar2_fixture), samples=None, overwrite=True)
-    ds = gvl.Dataset.open(d, reference=ref).with_settings(min_af=0.05)
+    with pytest.warns(DeprecationWarning, match="min_af/max_af"):
+        ds = gvl.Dataset.open(d, reference=ref).with_settings(min_af=0.05)
     with pytest.raises(NotImplementedError, match="min_af"):
         ds.with_seqs("haplotypes")[:, :]
 

@@ -57,7 +57,9 @@ rv = ds.with_seqs("variants").with_settings(var_fields=["alt", "ilen", "start", 
 - **REF alleles are not stored in SVAR3.** `var_fields=["ref"]` reads them from the reference FASTA (`reference[start : start + 1 + max(-ilen, 0)]`), which is why `reference=` is required. A pure deletion's `alt` is its anchor base, also read from the reference, as on `.svar`.
 - **INFO/FORMAT fields exist only if the store was converted with them** (`info_fields=` / `format_fields=` on `genoray.SparseVar3.from_vcf`). There is no `dosage` builtin: a `.svar` dataset's `dosage` (FORMAT DS) is the `.svar3` field `DS`, when the store was converted with `format_fields=["DS"]`.
 
-`dummy_variant`, `unphased_union=True`, flank tokens (`flank_length`), variant windows and `var_filter="exonic"` raise `ValueError` on `.svar3` in this version.
+- **`var_filter="exonic"` filters `variants` output.** A call is kept when it starts inside the region (or, when spliced, the exon) and its reference span ends inside it: `start >= region_start` and `start + max(-ilen, 0) + 1 <= region_end`. A `.svar` dataset ignores `var_filter` for `variants` output and returns every call.
+
+`dummy_variant`, `unphased_union=True` (identical to `.svar`: ploid rows concatenated in ploid order, no dedup) and reference flank tokens (`gvl.VariantsOpt(flank_length=..., flank_source="reference")`, built on the CPU or deferred to the GPU) work with `.svar3` `variants` output. Variant windows, haplotype flanks (`flank_source="haplotype"`), `var_filter="exonic"` with haplotype output, and `min_af`/`max_af` raise `ValueError` on `.svar3` in this version. `min_af`/`max_af` are deprecated on every backend and will be removed with SVAR1/SVAR2 support.
 
 ## Obtaining ragged, variable, or fixed length data
 

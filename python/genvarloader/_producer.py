@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import traceback
+import warnings
 from multiprocessing.shared_memory import SharedMemory
 from typing import TYPE_CHECKING
 
@@ -74,7 +75,13 @@ def _apply_schema(ds, schema: dict):
 
         settings_kwargs["dummy_variant"] = DummyVariant(**schema["dummy_variant"])
     if settings_kwargs:
-        ds = ds.with_settings(**settings_kwargs)
+        # min_af/max_af are deprecated; the parent already warned when they were
+        # set, so replaying them here must not warn again in the worker.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message="min_af/max_af", category=DeprecationWarning
+            )
+            ds = ds.with_settings(**settings_kwargs)
     if schema.get("output_length") is not None:
         ds = ds.with_len(schema["output_length"])
     regions = schema.get("region_subset_idxs")

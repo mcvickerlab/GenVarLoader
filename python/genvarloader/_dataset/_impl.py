@@ -54,6 +54,10 @@ if TORCH_AVAILABLE:
 
 _py_open = open
 
+AF_DEPRECATED_MSG = (
+    "min_af/max_af are deprecated and will be removed with SVAR1/SVAR2 support"
+)
+
 
 def _check_hap_flanks(seqs: object, kind: str | None) -> None:
     """Reject haplotype flanks under ``unphased_union`` (rows mix haplotypes, so there is no single haplotype context)."""
@@ -205,8 +209,13 @@ class Dataset:
             deterministic: Whether to use randomized or deterministic algorithms. If set to True, this will disable random
                 shifting of longer-than-requested haplotypes.
             rc_neg: Whether to reverse-complement sequences and reverse tracks on negative strands.
-            min_af: The minimum allele frequency to include in the dataset. If dataset is not backed by SVAR genotypes, this will raise an error.
-            max_af: The maximum allele frequency to include in the dataset. If dataset is not backed by SVAR genotypes, this will raise an error.
+            min_af: Deprecated (removed with SVAR1/SVAR2 support). The minimum allele
+                frequency to include in the dataset. If dataset is not backed by SVAR
+                genotypes, this will raise an error. Not supported for SVAR3
+                (``.svar3``) datasets (raises ``ValueError``): filter the VCF/BCF
+                before conversion instead.
+            max_af: Deprecated (removed with SVAR1/SVAR2 support). The maximum allele
+                frequency to include in the dataset. Same caveats as ``min_af``.
             var_fields: The variant fields to include in the dataset. Defaults to the
                 minimum useful set ``["alt", "ilen", "start"]``. Pass additional
                 field names (e.g. ``"ref"``, ``"dosage"``, or any info column
@@ -231,8 +240,17 @@ class Dataset:
                 find it via the stored relative/absolute path or by sibling
                 discovery. The store must hold the same content (samples, ploidy,
                 contigs, site counts) as when the dataset was written.
+
+        Raises:
+            ValueError: ``min_af``/``max_af`` is given for an SVAR3-backed dataset.
+
+        Warns:
+            DeprecationWarning: If ``min_af`` or ``max_af`` is given.
         """
         from ._open import OpenRequest
+
+        if min_af is not None or max_af is not None:
+            warn_deprecated(AF_DEPRECATED_MSG)
 
         return OpenRequest(
             path=Path(path),
@@ -359,10 +377,13 @@ class Dataset:
                 and always apply the highest CCF group. Note that for unphased variants, this will mean not all possible haplotypes
                 can be returned.
             rc_neg: Whether to reverse-complement sequences and reverse tracks on negative strands.
-            min_af: The minimum allele frequency to include in the dataset. If set to :code:`False`, disables this filter.
-                If dataset is not backed by SVAR genotypes, this will raise an error.
-            max_af: The maximum allele frequency to include in the dataset. If set to :code:`False`, disables this filter.
-                If dataset is not backed by SVAR genotypes, this will raise an error.
+            min_af: Deprecated (removed with SVAR1/SVAR2 support). The minimum allele
+                frequency to include in the dataset. If set to :code:`False`, disables
+                this filter. If dataset is not backed by SVAR genotypes, this will raise
+                an error. Not supported for SVAR3 (``.svar3``) datasets (raises
+                ``ValueError``): filter the VCF/BCF before conversion instead.
+            max_af: Deprecated (removed with SVAR1/SVAR2 support). The maximum allele
+                frequency to include in the dataset. Same caveats as ``min_af``.
             var_fields: The variant fields to include in the dataset.
             splice_info: A string or tuple of strings representing the splice information to use.
                 If a string, it will be used as the transcript ID and the exons are expected to be in order.
@@ -414,7 +435,8 @@ class Dataset:
                 there (see the FAQ); ``num_workers=0`` is always safe.
 
         Raises:
-            ValueError: If ``parallel`` is not :code:`True`, :code:`False`, or :code:`"auto"`;
+            ValueError: If ``min_af``/``max_af`` is given for an SVAR3-backed dataset;
+                ``parallel`` is not :code:`True`, :code:`False`, or :code:`"auto"`;
                 ``flank_source="haplotype"`` is set while a deferred/device
                 :class:`VariantsOpt <genvarloader.VariantsOpt>` is active; or a translating
                 :class:`HapOpt <genvarloader.HapOpt>` is active and the new settings drop the
@@ -423,8 +445,10 @@ class Dataset:
         Warns:
             DeprecationWarning: If ``flank_length``, ``token_alphabet``, ``unknown_token`` or
                 ``flank_source`` is given; pass a :class:`VariantsOpt <genvarloader.VariantsOpt>`
-                to :meth:`with_seqs` instead.
+                to :meth:`with_seqs` instead. Also if ``min_af`` or ``max_af`` is given.
         """
+        if min_af is not None or max_af is not None:
+            warn_deprecated(AF_DEPRECATED_MSG)
         deprecated = [
             name
             for name, val in (
@@ -476,6 +500,10 @@ class Dataset:
         if min_af is not None or max_af is not None:
             if not isinstance(self._seqs, Haps):
                 raise ValueError("Dataset has no genotypes to filter.")
+            from ._svar3_haps import Svar3Haps, reject_af
+
+            if isinstance(self._seqs, Svar3Haps):
+                reject_af(min_af, max_af)
 
             if min_af is None:
                 min_af = self._seqs.min_af

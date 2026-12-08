@@ -426,8 +426,9 @@ def test_svar3_unsupported_modes_raise(written, src):
     )
     with pytest.raises(ValueError, match="not supported for SVAR3"):
         ds.with_output_format("flat").with_seqs(window_opt)[0, 0]
-    with pytest.raises(ValueError, match="not supported for SVAR3"):
-        gvl.Dataset.open(p3, reference=ref, min_af=0.1).with_seqs("haplotypes")[0, 0]
+    with pytest.warns(DeprecationWarning, match="min_af/max_af"):
+        with pytest.raises(ValueError, match="not supported for SVAR3"):
+            gvl.Dataset.open(p3, reference=ref, min_af=0.1)
     # This store was converted without INFO fields, so AF is not available.
     with pytest.raises(ValueError, match=r"Missing variant fields: \['AF'\]"):
         gvl.Dataset.open(p3, reference=ref, var_fields=["alt", "ilen", "start", "AF"])
@@ -702,7 +703,7 @@ def test_svar3_write_accepts_sparsevar3_instance(written, stores, tmp_path):
 def test_svar3_haplotype_lengths_respect_unsupported_guard(written, src):
     _, ref = src
     _, p3 = written
-    ds = gvl.Dataset.open(p3, reference=ref, min_af=0.1)
+    ds = gvl.Dataset.open(p3, reference=ref, var_filter="exonic")
     with pytest.raises(ValueError, match="not supported for SVAR3"):
         ds.haplotype_lengths()
     from genvarloader._dataset._svar3_haps import Svar3Haps

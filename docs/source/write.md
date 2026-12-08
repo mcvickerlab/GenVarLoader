@@ -131,7 +131,7 @@ gvl.write(path="cohort.gvl", bed="tiling_windows.bed", variants="cohort.svar3")
 A `.svar3`-backed dataset supports:
 
 - `with_seqs("haplotypes")`, plain and spliced, with every `output_length` mode, jitter, `rc_neg`, and sample subsets, given a `reference`. Output is byte-identical to a `.svar`-backed dataset of the same data.
-- `with_seqs("variants")`, ragged or flat (`with_output_format("flat")`), with `var_fields` drawn from `alt`, `ilen`, `start`, `ref` and the store's INFO/FORMAT fields, `rc_neg`, jitter, sample subsets, and every `to_dataloader()` mode. Output matches a `.svar`-backed dataset except for the differences listed in [dataset.md](dataset.md#variants-from-an-svar3-store).
+- `with_seqs("variants")`, ragged or flat (`with_output_format("flat")`), with `var_fields` drawn from `alt`, `ilen`, `start`, `ref` and the store's INFO/FORMAT fields, `rc_neg`, jitter, sample subsets, and every `to_dataloader()` mode. Output matches a `.svar`-backed dataset except for the differences listed in [dataset.md](dataset.md#variants-from-an-svar3-store). `variants` output also supports `var_filter="exonic"` (plain or spliced), `dummy_variant`, `unphased_union=True` and reference flank tokens (`gvl.VariantsOpt(flank_length=...)`).
 
 A `.svar3` dataset needs `reference=` at open time. Haplotypes are built from it, and `variants` output reads each deletion's anchor base and the `ref` allele from it. Without one, opening still succeeds, so a tracks-only view works, but `with_seqs("variants")` and indexing raise `ValueError` naming `reference=`. If the dataset also holds tracks, the default haplotype view with tracks raises, so call `with_seqs("reference")` or `with_seqs(None)` before `with_tracks(...)`.
 
@@ -141,9 +141,9 @@ These raise `ValueError` in this version:
 - Variant windows (`with_seqs("variant-windows")`)
 - Haplotype-realigned tracks (`with_seqs("haplotypes").with_tracks(...)`). Tracks with `with_seqs("reference")` or without sequences still work.
 - A `var_fields` name not in `ds.available_var_fields`. INFO/FORMAT fields exist only if the store was converted with them (`SparseVar3.from_vcf(..., info_fields=[...], format_fields=[...])`).
-- `dummy_variant`, `unphased_union=True` and flank tokens (`flank_length`) with `variants` output
-- `min_af` / `max_af` filtering
-- Splicing with `var_filter="exonic"`
+- Haplotype flanks (`gvl.VariantsOpt(flank_source="haplotype")`)
+- `var_filter="exonic"` with haplotype output
+- `min_af` / `max_af` filtering (deprecated on every backend; filter the VCF/BCF before conversion instead)
 
 `gvl.concat` raises `NotImplementedError` for `.svar3` datasets.
 

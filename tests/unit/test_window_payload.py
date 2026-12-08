@@ -191,7 +191,8 @@ def test_payload_respects_af_filter(tmp_path, source_bed, filtered_svar, referen
     out = tmp_path / "af.gvl"
     gvl.write(path=out, bed=source_bed, variants=filtered_svar, overwrite=True)
     base = gvl.Dataset.open(out, reference=reference).with_output_format("flat")
-    d = base.with_settings(var_fields=["alt", "ilen", "start", "AF"], min_af=0.3)
+    with pytest.warns(DeprecationWarning, match="min_af/max_af"):
+        d = base.with_settings(var_fields=["alt", "ilen", "start", "AF"], min_af=0.3)
     opt = _opt()
     cpu = d.with_seqs(opt)[:, :]
     pay = d.with_seqs(replace(opt, deferred=True))[:, :]

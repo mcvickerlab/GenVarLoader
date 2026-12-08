@@ -34,40 +34,45 @@ from ..genvarloader import svar3_variant_sizes, svar3_variants
 from ._flat_variants import _assemble_variant_buffers_rust, _FlatAlleles, _FlatVariants
 
 if TYPE_CHECKING:
+    from .._gpu._payload import WindowPayload
     from ._svar3_haps import Svar3Haps
 
 
 def svar3_variants_flat(
     haps: "Svar3Haps", idx: NDArray[np.integer], regions: NDArray[np.integer]
-) -> _FlatVariants:
+) -> "_FlatVariants | WindowPayload":
     """The ``(b, P, ~v)`` variant records of each query, as :class:`_FlatVariants`.
 
     One ``svar3_variants`` call per contig group; the groups' cells are then
     gathered back to batch order (cell ``q * P + p``) by the shared allele
-    assembly kernel.
+    assembly kernel. Then, as SVAR1's ``get_variants_flat``: the exonic filter
+    (a mask over the gathered records, before assembly), the unphased-union
+    fold, the allele/flank-token assembly, and the empty-group dummy fill.
 
     Args:
         haps: The SVAR3 reconstructor. Must have a reference.
         idx: Flat ``(region, sample)`` dataset indices of the queries.
-        regions: ``(b, 3+)`` query regions ``(contig, start, end, ...)``; only the
-            contig column is read (the read window comes from the region index).
+        regions: ``(b, 3+)`` query regions ``(contig, start, end, ...)``. The read
+            window comes from the region index; ``start``/``end`` bound only the
+            exonic filter.
 
     Returns:
         The records, with fields ``alt``, ``start``, then ``ref``, ``ilen`` and
-        the stored INFO/FORMAT fields that are in ``haps.var_fields``.
+        the stored INFO/FORMAT fields that are in ``haps.var_fields``, plus
+        ``flank_tokens`` when flank tokens are requested; ``(b, 1, ~v)`` under
+        ``unphased_union``. A ``WindowPayload`` instead for deferred/device
+        flank tokens (``VariantsOpt(deferred=True / device=...)``).
 
     Raises:
-        ValueError: An option this output does not support on SVAR3 yet is set.
+        ValueError: ``min_af``/``max_af`` is set, or haplotype-source flank
+            tokens are requested (not supported on SVAR3 yet).
     """
     from ._svar3_haps import _BUILTIN_VAR_FIELDS, _unsupported
 
-    haps._guard_unsupported()
-    if haps.unphased_union:
-        _unsupported("with_settings(unphased_union=True) with variants output")
-    if haps.dummy_variant is not None:
-        _unsupported("dummy_variant")
-    if haps.flank_length:
-        _unsupported("VariantsOpt flank tokens")
+    haps._guard_unsupported(variants=True)
+    want_flank = bool(haps.flank_length) and haps.token_lut is not None
+    if want_flank and haps.flank_source == "haplotype":
+        _unsupported("VariantsOpt(flank_source='haplotype')")
     ref = haps.reference
     assert ref is not None, "SVAR3 variants need a reference"
 
@@ -126,6 +131,27 @@ def svar3_variants_flat(
     all_pos = _cat(pos, np.int32)
     all_ilen = _cat(ilen, np.int32)
 
+    if haps.filter == "exonic":
+        rec, row_offsets = _exonic_keep(rec, row_offsets, all_pos, all_ilen, regions, P)
+
+    # Unphased union: fold the C-order (b, P) rows onto b rows by keeping every
+    # P-th offset, exactly as SVAR1 does (get_variants_flat): ploid 0's calls
+    # then ploid 1's, no sort and no dedup.
+    eff_P = P
+    if haps.unphased_union:
+        row_offsets = np.ascontiguousarray(row_offsets[::P])
+        eff_P = 1
+
+    L = int(haps.flank_length or 0)
+    flank_deferred = want_flank and haps.flank_on_device
+    build_flank = want_flank and not flank_deferred
+    v_contigs = (
+        np.repeat(np.repeat(regions[:, 0], eff_P), np.diff(row_offsets)).astype(
+            np.int32
+        )
+        if want_flank
+        else np.zeros(len(rec), np.int32)
+    )
     bufs = _assemble_variant_buffers_rust(
         0,  # variants mode
         rec,
@@ -135,20 +161,24 @@ def svar3_variants_flat(
         _cat(ref_bytes, np.uint8) if want_ref else None,
         lengths_to_offsets(_cat(ref_lens, np.int64), np.int64) if want_ref else None,
         want_ref,  # want_ref_bytes
-        False,  # want_flank
+        build_flank,  # want_flank
         0,  # ref_mode (unused in variants mode)
         0,  # alt_mode (unused)
-        0,  # flank_len
-        None,  # lut
-        np.zeros(len(rec), np.int32),  # v_contigs (flank tokens only)
+        L,
+        haps.token_lut,
+        v_contigs,
         all_pos,
         all_ilen,
-        np.zeros(0, np.uint8),  # reference (flank tokens only)
-        np.zeros(1, np.int64),
-        0,
+        np.ascontiguousarray(ref.reference, np.uint8)
+        if build_flank
+        else np.zeros(0, np.uint8),
+        np.ascontiguousarray(ref.offsets, np.int64)
+        if build_flank
+        else np.zeros(1, np.int64),
+        ref.pad_char,
     )
 
-    shape: tuple[int | None, ...] = (b, P, None)
+    shape: tuple[int | None, ...] = (b, eff_P, None)
     alt_data, alt_seq_off = bufs["alt"]
     fields: dict[str, Any] = {
         "alt": _FlatAlleles(
@@ -172,7 +202,92 @@ def svar3_variants_flat(
     for f in stored:
         vals = _cat(field_vals[f], haps.var_field_dtype(f))[rec]
         fields[f] = _Flat.from_offsets(vals, shape, row_offsets)
-    return _FlatVariants(fields)
+    flat = _FlatVariants(fields)
+    if "flank_tokens" in bufs:
+        tok, off = bufs["flank_tokens"]
+        flat.flank_tokens = _Flat.from_offsets(
+            tok, (b, eff_P, None, 2 * L), np.asarray(off, np.int64)
+        )
+    # Empty-group dummy fill (scalars, alleles and flank tokens), as SVAR1.
+    if haps.dummy_variant is not None:
+        flat = flat.fill_empty_groups(haps.dummy_variant, unk=haps.unknown_token)
+    if flank_deferred:
+        return _flank_payload(
+            haps, flat, rec, row_offsets, v_contigs, all_pos, all_ilen
+        )
+    return flat
+
+
+def _exonic_keep(
+    rec: NDArray[np.int32],
+    row_offsets: NDArray[np.int64],
+    pos: NDArray[np.int32],
+    ilen: NDArray[np.int32],
+    regions: NDArray[np.int32],
+    ploidy: int,
+) -> tuple[NDArray[np.int32], NDArray[np.int64]]:
+    """Keep the records that lie inside their query's ``[start, end)`` row.
+
+    The SVAR2 exonic rule (``var_filter="exonic"``): a call is kept when
+    ``start >= row_start`` and ``start + max(-ilen, 0) + 1 <= row_end``. For a
+    spliced dataset each row is one exon, so a call must lie inside its exon.
+
+    Args:
+        rec: Record index of each output call, in row order.
+        row_offsets: ``(b * ploidy + 1,)`` offsets of each row's records.
+        pos: Start of every record (indexed by ``rec``).
+        ilen: Indel length of every record (indexed by ``rec``).
+        regions: ``(b, 3+)`` query rows ``(contig, start, end, ...)``.
+        ploidy: Rows per query.
+
+    Returns:
+        The kept records and their row offsets.
+    """
+    n_rows = len(row_offsets) - 1
+    row = np.repeat(np.arange(n_rows, dtype=np.intp), np.diff(row_offsets))
+    q = row // ploidy
+    start = pos[rec].astype(np.int64)
+    end = start + np.maximum(-ilen[rec].astype(np.int64), 0) + 1
+    keep = (start >= regions[q, 1]) & (end <= regions[q, 2])
+    counts = np.bincount(row[keep], minlength=n_rows)
+    return np.ascontiguousarray(rec[keep]), lengths_to_offsets(counts, np.int64)
+
+
+def _flank_payload(
+    haps: "Svar3Haps",
+    flat: _FlatVariants,
+    rec: NDArray[np.int32],
+    row_offsets: NDArray[np.int64],
+    v_contigs: NDArray[np.int32],
+    pos: NDArray[np.int32],
+    ilen: NDArray[np.int32],
+) -> "WindowPayload":
+    """The ``kind="variants"`` ``WindowPayload`` of deferred/device flank tokens.
+
+    The SVAR3 counterpart of ``_flat_variants._flank_payload``: the same
+    payload, built from the gathered records instead of SVAR1's static arrays.
+    ``flat`` must already be dummy-filled; ``row_offsets`` must not be.
+    """
+    from .._gpu._payload import WindowPayload
+
+    ref = haps.reference
+    assert haps.token_lut is not None and haps.unknown_token is not None
+    assert ref is not None
+    return WindowPayload.from_arrays(
+        kind="variants",
+        outputs=("flank_tokens",),
+        flank_length=int(haps.flank_length or 0),
+        lut=haps.token_lut,
+        pad_char=ref.pad_char,
+        unknown_token=haps.unknown_token,
+        contig_lengths=np.diff(np.asarray(ref.offsets, np.int64)),
+        v_contigs=v_contigs,
+        starts=pos[rec],
+        ilens=ilen[rec],
+        row_offsets=row_offsets,
+        fields=flat.fields,
+        dummy=haps.dummy_variant,
+    )
 
 
 def svar3_variant_payload(

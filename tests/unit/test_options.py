@@ -257,3 +257,51 @@ def test_deprecations_attributed_to_caller(svar1_ds, cls):
         recs = _deprecation_records(call)
         assert recs, "expected a DeprecationWarning"
         assert all(r.filename == __file__ for r in recs), [r.filename for r in recs]
+
+
+_AF_MSG = "min_af/max_af are deprecated and will be removed with SVAR1/SVAR2 support"
+
+
+def _no_cached_afs(fn):
+    """``fn`` with SVAR1's missing-AF error swallowed: this store has no AFs cached."""
+
+    def call():
+        try:
+            fn()
+        except RuntimeError as e:
+            assert "AFs" in str(e)
+
+    return call
+
+
+@pytest.mark.parametrize("kw", [{"min_af": 0.1}, {"max_af": 0.9}, {"min_af": False}])
+def test_min_max_af_deprecated(svar1_ds, written, src, stores, kw):
+    _, ref = src
+    p1, p3 = written
+    # SVAR1: with_settings and Dataset.open warn once, attributed to the caller
+    # (the warning comes before SVAR1 finds this store has no cached AFs).
+    calls = [lambda: svar1_ds.with_settings(**kw)]
+    if kw.get("min_af") is not False:
+        calls.append(lambda: gvl.Dataset.open(p1, reference=ref, **kw))
+    for call in calls:
+        recs = _deprecation_records(_no_cached_afs(call))
+        assert [str(r.message) for r in recs] == [_AF_MSG]
+        assert recs[0].filename == __file__
+    # SVAR3 rejects them: at open and in with_settings, written or write-free.
+    if kw.get("min_af") is not False:
+        with pytest.warns(DeprecationWarning, match="min_af/max_af"):
+            with pytest.raises(ValueError, match="not supported for SVAR3"):
+                gvl.Dataset.open(p3, reference=ref, **kw)
+    for ds3 in (
+        gvl.Dataset.open(p3, reference=ref),
+        gvl.Dataset.from_svar3(stores[1], _fx._BED, reference=ref),
+    ):
+        with pytest.warns(DeprecationWarning, match="min_af/max_af"):
+            with pytest.raises(ValueError, match="not supported for SVAR3"):
+                ds3.with_settings(**kw)
+
+
+def test_min_max_af_unset_does_not_warn(svar1_ds):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        svar1_ds.with_settings(jitter=0)

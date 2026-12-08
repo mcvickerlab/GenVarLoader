@@ -21,11 +21,14 @@ jitter, ``deterministic`` and ``rc_neg``, and spliced haplotypes
 same Rust core (``plan_svar3_haplotype_segments``) instead of bytes.
 ``with_seqs("variants")`` returns each cell's calls (``alt``, ``ilen``, ``start``,
 ``ref``, and any INFO/FORMAT field the store was converted with; see
-``_svar3_variants.py``), the same calls the haplotype walk applies.
+``_svar3_variants.py``), the same calls the haplotype walk applies, with
+``var_filter="exonic"``, ``dummy_variant``, ``unphased_union`` and
+reference-source flank tokens (``VariantsOpt(flank_length=...)``).
 Every output needs a reference: a deletion's ALT anchor base and the ``ref``
 field are read from it. Everything else (annotated haps, variant windows,
-haplotype-realigned tracks, ``min_af``/``max_af``, the exonic filter) raises
-``ValueError``.
+haplotype-source flank tokens, haplotype-realigned tracks, the exonic filter on
+haplotypes) raises ``ValueError``; so do the deprecated ``min_af``/``max_af``,
+which SVAR3 never supports.
 """
 
 from __future__ import annotations
@@ -108,6 +111,22 @@ def _store_field_keys(store: "Svar3Store") -> dict[str, np.dtype]:
 
 def _unsupported(what: str) -> NoReturn:
     raise ValueError(f"{what} is not supported for SVAR3 (.svar3) datasets yet.")
+
+
+AF_UNSUPPORTED_MSG = (
+    "min_af/max_af are deprecated and not supported for SVAR3 (.svar3) datasets:"
+    " filter the VCF/BCF before conversion instead (e.g. bcftools view -i 'AF>=0.1')."
+)
+
+
+def reject_af(min_af: float | bool | None, max_af: float | bool | None) -> None:
+    """Raise for any ``min_af``/``max_af``: SVAR3 has no allele-frequency filter.
+
+    Raises:
+        ValueError: ``min_af`` or ``max_af`` is not None.
+    """
+    if min_af is not None or max_af is not None:
+        raise ValueError(AF_UNSUPPORTED_MSG)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -321,8 +340,8 @@ class Svar3Haps(Haps[_H]):
             contigs: The dataset's contigs.
             regions: ``(R, 3)`` sorted input regions ``(contig, start, end)``.
             kind: The initial output kind.
-            min_af: Must be None (checked on read).
-            max_af: Must be None (checked on read).
+            min_af: Must be None (deprecated; SVAR3 has no AF filter).
+            max_af: Must be None (deprecated; SVAR3 has no AF filter).
             max_jitter: The dataset's write-time max_jitter.
             var_fields: The variant fields to emit (see :meth:`prepare_var_fields`);
                 None for ``alt``/``ilen``/``start``.
@@ -331,10 +350,12 @@ class Svar3Haps(Haps[_H]):
             The reconstructor.
 
         Raises:
-            ValueError: ``var_fields`` is invalid (see :meth:`prepare_var_fields`),
-                the store's content changed since ``gvl.write``, or the metadata
-                disagrees with ``svar3_meta.json``.
+            ValueError: ``min_af``/``max_af`` is set, ``var_fields`` is invalid
+                (see :meth:`prepare_var_fields`), the store's content changed
+                since ``gvl.write``, or the metadata disagrees with
+                ``svar3_meta.json``.
         """
+        reject_af(min_af, max_af)
         with open(path / "genotypes" / "svar3_meta.json") as f:
             meta = json.load(f)
         if int(meta["ploidy"]) != ploidy:
@@ -421,8 +442,8 @@ class Svar3Haps(Haps[_H]):
             windows: ``(R, 3)`` stored fetch windows, or None to compute them per
                 batch.
             kind: The initial output kind.
-            min_af: Must be None (checked on read).
-            max_af: Must be None (checked on read).
+            min_af: Must be None (deprecated; SVAR3 has no AF filter).
+            max_af: Must be None (deprecated; SVAR3 has no AF filter).
             max_jitter: The dataset's max_jitter.
             missing_contigs_hint: Appended to the missing-contigs error.
             var_fields: The variant fields to emit (see :meth:`prepare_var_fields`);
@@ -432,9 +453,11 @@ class Svar3Haps(Haps[_H]):
             The reconstructor.
 
         Raises:
-            ValueError: A sample is not in the store, ``contig_map`` names a
-                contig the store lacks, or ``var_fields`` is invalid.
+            ValueError: ``min_af``/``max_af`` is set, a sample is not in the
+                store, ``contig_map`` names a contig the store lacks, or
+                ``var_fields`` is invalid.
         """
+        reject_af(min_af, max_af)
         s2i = {s: i for i, s in enumerate(store_samples)}
         if missing := [s for s in samples if s not in s2i]:
             raise ValueError(
@@ -517,11 +540,20 @@ class Svar3Haps(Haps[_H]):
         )
         return cast(_H, haps)
 
-    def _guard_unsupported(self) -> None:
-        if self.min_af is not None or self.max_af is not None:
-            _unsupported("min_af/max_af filtering")
-        if self.filter == "exonic":
-            _unsupported("var_filter='exonic'")
+    def _guard_unsupported(self, variants: bool = False) -> None:
+        """Raise for the settings this read path does not support.
+
+        Args:
+            variants: The caller is the ``"variants"`` output, which applies
+                ``var_filter="exonic"`` itself; haplotype paths do not.
+
+        Raises:
+            ValueError: ``min_af``/``max_af`` is set, or the exonic filter is set
+                on a haplotype path.
+        """
+        reject_af(self.min_af, self.max_af)
+        if self.filter == "exonic" and not variants:
+            _unsupported("var_filter='exonic' with haplotype output")
 
     # ---- lengths ----
 
