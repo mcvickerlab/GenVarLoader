@@ -248,7 +248,7 @@ pip install genvarloader[gpu]
 
 Importing `genvarloader` never imports torch or triton, and `deferred=True` (the CPU payload) needs neither. Asking for a device build without the extra (a `device` on `VarWindowOpt` or `VariantsOpt`, `to_dataloader(device=)`, `GpuReference.from_reference`, or `payload.to_device`) raises an `ImportError` naming `genvarloader[gpu]` right away.
 
-The GPU path pays off for large batches (thousands or more variants per batch) and/or long flanks (large `flank_length`). At around a few hundred variants per batch it can be slower end-to-end than the CPU path, because each batch carries a fixed host-side cost of about 0.25–0.35 ms. See `experiments/bench_gpu_windows/README.md` for measurements.
+The GPU path pays off once batches reach a few thousand variants (about 1.1x end-to-end at ~4k variants with `flank_length=16`, 2.4x with `flank_length=128`), and the gain grows with batch size and flank length (1.6x and 4.3x at ~15k variants). At a few hundred variants per batch it is still somewhat slower end-to-end than the CPU path (about 0.7x at `flank_length=16`, 0.9x at 128), because each batch carries a fixed host-side cost of about 0.14–0.27 ms. See `experiments/bench_gpu_windows/README.md` for measurements.
 
 The flow has two steps: (1) the dataset returns a CPU `WindowPayload` instead of the window output, and (2) `payload.to_device(gpu_ref)` (equivalently `gvl.build_windows(payload, gpu_ref)`) builds the tokens on the device using a `GpuReference`.
 

@@ -6,8 +6,8 @@ Three measurements, each preceded by a byte-parity check against the CPU oracle:
    ``ref="window", alt="window"`` over ``n_var`` variants sampled from the real
    1kg chr21/22 variant table, at flank ``L``. CPU is the Rust FFI
    ``assemble_variant_buffers`` (single-threaded, what ``ds[...]`` calls).
-   ``build_kernel`` times only the Triton kernel launches with every payload
-   array already resident on the device (the spec's "payload already on the
+   ``build_kernel`` times only the (one, fused) Triton kernel launch with every
+   payload array already resident on the device (the spec's "payload already on the
    GPU"), including the Python/Triton host launch cost; ``build_graph`` replays
    the same launches from a CUDA graph (device execution time only);
    ``build_staged`` times the public ``gvl.build_windows`` call, which
@@ -43,14 +43,8 @@ import genvarloader as gvl
 from genvarloader._dataset._flat_flanks import build_token_lut
 from genvarloader._dataset._flat_variants import _assemble_variant_buffers_rust
 from genvarloader._flat import _Flat
-from genvarloader._gpu._build import _MAX_BLOCK, _MIN_BLOCK, _Stager
-from genvarloader._gpu._kernels import (
-    KIND_ALT_WINDOW,
-    KIND_REF_WINDOW,
-    window_tokens_kernel,
-)
+from genvarloader._gpu._build import _launch, _StagePlan
 from genvarloader._gpu._pack import pack_2bit
-from genvarloader._gpu._reference import _nonempty
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -219,59 +213,20 @@ def ffi(c, L, lut, ref):
 def prestaged_launcher(pay: gvl.WindowPayload, gref):
     """Stage ``pay`` on the device once; return a fn that only allocates + launches.
 
-    Mirrors the kernel-launch half of ``genvarloader._gpu._build.build_windows``
-    for ``outputs=("ref_window", "alt_window")`` (uint8 tokens).
+    Uses the library's own staging plan and launch (``genvarloader._gpu._build``),
+    so it measures exactly the kernel half of ``build_windows``: one token
+    allocation and one fused Triton launch for every output.
     """
-    stage = _Stager()
-    k = dict(
-        lut=stage.add(np.ascontiguousarray(pay.lut, np.uint8)),
-        contigs=stage.add(pay.v_contigs),
-        starts=stage.add(pay.starts),
-        ilens=stage.add(pay.ilens),
-        dummy=stage.add(pay.is_dummy.view(np.uint8)),
-        alt=stage.add(pay.alt_bytes),
-        alt_off=stage.add(pay.alt_offsets),
-        **{name: stage.add(pay.out_offsets[name]) for name in pay.outputs},
-    )
-    get = stage.to(gref.device)
-    d = {name: get(key) for name, key in k.items()}
+    plan = _StagePlan(pay)
+    dev = plan.stage.to(gref.device)
     torch.cuda.synchronize()
-    n = len(pay.starts)
-    kargs = gref.kernel_args()
-    plan = []
-    for name, kind in (
-        ("ref_window", KIND_REF_WINDOW),
-        ("alt_window", KIND_ALT_WINDOW),
-    ):
-        host_off = pay.out_offsets[name]
-        max_len = int(np.diff(host_off).max())
-        block = min(max(triton.next_power_of_2(max_len), _MIN_BLOCK), _MAX_BLOCK)
-        plan.append((name, kind, int(host_off[-1]), block))
-    a_data, a_off = _nonempty(d["alt"]), _nonempty(d["alt_off"])
 
     def launch():
-        out = {}
-        for name, kind, total, block in plan:
-            data = torch.empty(total, dtype=torch.uint8, device=gref.device)
-            window_tokens_kernel[(n,)](
-                data,
-                d[name],
-                d["contigs"],
-                d["starts"],
-                d["ilens"],
-                d["dummy"],
-                a_data,
-                a_off,
-                d["lut"],
-                gref.ctg_offsets,
-                gref.pad_char,
-                pay.unknown_token,
-                pay.flank_length,
-                *kargs,
-                KIND=kind,
-                BLOCK=block,
-            )
-            out[name] = (data, d[name])
+        data = _launch(plan, dev, pay, gref)
+        out, lo = {}, 0
+        for name, key, total in zip(pay.outputs, plan.k_out, plan.totals):
+            out[name] = (data[lo : lo + total], dev(key))
+            lo += total
         return out
 
     return launch

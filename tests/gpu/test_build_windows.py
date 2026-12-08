@@ -381,3 +381,104 @@ def test_torch_dtype_old_torch_fallback(monkeypatch):
     assert _build._torch_dtype(np.dtype(np.uint16)) == torch.int16
     assert _build._torch_dtype(np.dtype(np.uint32)) == torch.int32
     assert _build._torch_dtype(np.dtype(np.uint64)) == torch.int64
+
+
+# --- staging: lifetime and reuse safety ----------------------------------------
+
+
+def _windows_case(ref, seed, unk=4, L=16):
+    lut, _ = build_token_lut("ACGT", unk)
+    c = _random_case(ref, seed=seed)
+    cpu = _ffi(c, 1, 1, 1, L, lut, ref)
+    # The payload gets its own copies so tests may clobber them.
+    own = {k: v.copy() for k, v in c.items()}
+    pay = _payload(
+        own, "windows", ("ref_window", "alt_window"), L, lut, unk, ref, False
+    )
+    return c, cpu, pay
+
+
+def _assert_matches(out, c, cpu):
+    for name, (data, off) in cpu.items():
+        w = getattr(out, name)
+        np.testing.assert_array_equal(w.data.cpu().numpy(), data, err_msg=name)
+        np.testing.assert_array_equal(w.seq_offsets.cpu().numpy(), off)
+        np.testing.assert_array_equal(w.var_offsets.cpu().numpy(), c["row_offsets"])
+    np.testing.assert_array_equal(
+        out.fields["start"].data.cpu().numpy(), c["starts"][c["v_idxs"]]
+    )
+
+
+def test_live_outputs_survive_later_builds(device, ref):
+    """Outputs of earlier builds stay correct while later builds reuse staging."""
+    gref = GpuReference.from_reference(ref, device, cache=False)
+    cases = [_windows_case(ref, seed=s) for s in range(6)]
+    outs = [build_windows(pay, gref) for _, _, pay in cases]
+    # Cycle more builds (of different sizes) through any reused staging memory.
+    for _ in range(3):
+        for _, _, pay in reversed(cases):
+            build_windows(pay, gref)
+    for (c, cpu, _), out in zip(cases, outs):
+        _assert_matches(out, c, cpu)
+
+
+def test_host_payload_reusable_after_build(device, ref):
+    """``build_windows`` never reads host payload memory after it returns."""
+    gref = GpuReference.from_reference(ref, device, cache=False)
+    c, cpu, pay = _windows_case(ref, seed=11)
+    out = build_windows(pay, gref)
+    host = [pay.v_contigs, pay.starts, pay.ilens, pay.row_offsets, pay.alt_bytes]
+    host += [*pay.out_offsets.values(), pay.fields["start"].data]
+    for a in host:
+        a[...] = 0
+    _assert_matches(out, c, cpu)
+
+
+def test_shared_host_arrays_share_one_device_tensor(device, ref):
+    """Host arrays that alias each other are staged once, as the CPU output shares them."""
+    gref = GpuReference.from_reference(ref, device, cache=False)
+    c, cpu, pay = _windows_case(ref, seed=12)
+    start = pay.fields["start"]
+    rows = pay.row_offsets
+    pay = replace(
+        pay,
+        fields={
+            "start": _Flat(start.data, rows, start.shape),
+            "start2": _Flat(start.data, rows, start.shape),
+        },
+    )
+    out = build_windows(pay, gref)
+    s1, s2 = out.fields["start"], out.fields["start2"]
+    assert s1.data.data_ptr() == s2.data.data_ptr()
+    assert s1.offsets.data_ptr() == s2.offsets.data_ptr()
+    assert out.ref_window.var_offsets.data_ptr() == s1.offsets.data_ptr()
+    _assert_matches(out, c, cpu)
+
+
+@pytest.mark.parametrize(
+    "dtypes",
+    [
+        (np.uint8, np.int64, np.bool_, np.int32),
+        (np.bool_, np.float32, np.int16, np.float64, np.uint8),
+    ],
+)
+def test_stager_round_trip(device, dtypes):
+    """Mixed dtypes, sizes and shapes come back byte-identical and correctly typed."""
+    from genvarloader._gpu._build import _Stager
+
+    rng = np.random.default_rng(0)
+    arrays = []
+    for i, dt in enumerate(dtypes):
+        shape = (i + 1, 3) if i % 2 else (2 * i + 1,)
+        vals = rng.integers(0, 100, shape)
+        arrays.append((vals % 2 if dt == np.bool_ else vals).astype(dt))
+    arrays.append(np.zeros(0, np.int64))
+    stage = _Stager()
+    keys = [stage.add(a) for a in arrays]
+    dev = stage.to(torch.device(device))
+    for a, k in zip(arrays, keys):
+        t = dev(k)
+        assert tuple(t.shape) == a.shape
+        assert t.device.type == device
+        np.testing.assert_array_equal(t.cpu().numpy(), a)
+        assert t.cpu().numpy().dtype == a.dtype

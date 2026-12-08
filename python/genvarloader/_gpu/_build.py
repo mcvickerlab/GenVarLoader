@@ -2,6 +2,11 @@
 
 Imports torch and triton at module scope; it is only ever imported lazily (from
 :meth:`WindowPayload.to_device`), so ``import genvarloader`` never pulls them in.
+
+The build is dominated by fixed host-side cost at small batch sizes, so it keeps
+per-call Python work to a minimum: one pinned staging buffer packed with a single
+``np.concatenate``, one host-to-device copy, one Triton launch covering every
+requested output, and device views created once per staged array.
 """
 
 from __future__ import annotations
@@ -17,20 +22,40 @@ from numpy.typing import NDArray
 from .._dataset._flat_variants import _FlatVariants, _FlatVariantWindows, _FlatWindow
 from .._flat import _Flat
 from ._kernels import (
-    KIND_ALLELE,
+    HDR_ALT,
+    HDR_ALT_OFF,
+    HDR_CONTIGS,
+    HDR_DUMMY,
+    HDR_ILENS,
+    HDR_LEN,
+    HDR_REF,
+    HDR_REF_OFF,
+    HDR_STARTS,
+    KIND_ALT_ALLELE,
     KIND_ALT_WINDOW,
     KIND_FLANK,
+    KIND_REF_ALLELE,
     KIND_REF_WINDOW,
+    META_COLS,
     window_tokens_kernel,
 )
 from ._payload import WindowPayload
-from ._reference import GpuReference, _nonempty
+from ._reference import GpuReference
 
 __all__ = ["build_windows"]
 
 _MIN_BLOCK = 16
 _MAX_BLOCK = 512
 _ALIGN = 16
+_PAD = np.zeros(_ALIGN, np.uint8)
+_KINDS = {
+    "ref_window": KIND_REF_WINDOW,
+    "alt_window": KIND_ALT_WINDOW,
+    "flank_tokens": KIND_FLANK,
+    "ref": KIND_REF_ALLELE,
+    "alt": KIND_ALT_ALLELE,
+}
+_WINDOW_KINDS = ("ref_window", "alt_window", "flank_tokens")
 
 
 def build_windows(
@@ -41,8 +66,15 @@ def build_windows(
     Every buffer of the result is a torch tensor on ``gpu_ref.device``: token data,
     offsets and every array inside the carried field objects. Tokens, offsets,
     fields and ``.shape`` are byte-identical to the eager CPU path. Host-to-device
-    copies go through one pinned staging buffer (``non_blocking=True``), and every
-    output size is read from the host-side payload, so the build never syncs.
+    copies go through one pinned staging buffer (``non_blocking=True``), every
+    output is written by a single kernel launch, and every output size is read
+    from the host-side payload, so the build never syncs.
+
+    The result's tensors are views into two fresh device allocations owned by the
+    result (the staged payload arrays, and the token data of every output), so
+    they stay valid however many builds follow. Host arrays that are the same
+    object in the payload (e.g. row offsets shared by every field) become the same
+    device tensor, as the CPU path shares the numpy array.
 
     Args:
         payload: A ``WindowPayload`` from ``ds[...]`` with a deferred build.
@@ -56,134 +88,243 @@ def build_windows(
         ValueError: If ``payload`` was built against a different reference
             (contig lengths differ from ``gpu_ref``'s).
     """
-    if not np.array_equal(payload.contig_lengths, gpu_ref.contig_lengths):
+    p_len, g_len = payload.contig_lengths, gpu_ref.contig_lengths
+    if p_len is not g_len and not (
+        p_len.shape == g_len.shape and (p_len == g_len).all()
+    ):
         raise ValueError(
             "The payload's reference contig lengths do not match the GpuReference;"
             " build the GpuReference from the same reference genome as the dataset."
         )
-    device = gpu_ref.device
-    lut = np.ascontiguousarray(payload.lut)
-    tok_dtype = torch.uint8 if lut.dtype == np.uint8 else torch.int32
-    lut = lut.astype(np.uint8 if tok_dtype == torch.uint8 else np.int32, copy=False)
+    plan = _StagePlan(payload)
+    dev = plan.stage.to(gpu_ref.device)
+    data = _launch(plan, dev, payload, gpu_ref)
+    return _assemble(plan, dev, data, payload)
 
-    # Stage every host array in one pinned buffer and copy it over once.
-    stage = _Stager()
-    k_lut = stage.add(lut)
-    k_contigs = stage.add(payload.v_contigs)
-    k_starts = stage.add(payload.starts)
-    k_ilens = stage.add(payload.ilens)
-    k_dummy = stage.add(payload.is_dummy.view(np.uint8))
-    k_rows = stage.add(payload.row_offsets)
-    k_out = {name: stage.add(payload.out_offsets[name]) for name in payload.outputs}
-    k_alt = k_ref = None
-    if payload.alt_bytes is not None and payload.alt_offsets is not None:
-        k_alt = (stage.add(payload.alt_bytes), stage.add(payload.alt_offsets))
-    if payload.ref_bytes is not None and payload.ref_offsets is not None:
-        k_ref = (stage.add(payload.ref_bytes), stage.add(payload.ref_offsets))
-    fields = {k: _stage_obj(stage, v) for k, v in payload.fields.items()}
-    extra = {k: _stage_obj(stage, v) for k, v in payload.variants_extra.items()}
-    dev = stage.to(device)
 
-    n = len(payload.starts)
-    row_offsets = dev(k_rows)
-    tokens: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-    for name in payload.outputs:
-        out_off = dev(k_out[name])
-        host_off = payload.out_offsets[name]
-        total = int(host_off[-1])
-        data = torch.empty(total, dtype=tok_dtype, device=device)
-        tokens[name] = (data, out_off)
-        if n == 0 or total == 0:
-            continue
-        if name == "ref_window":
-            kind, allele = KIND_REF_WINDOW, None
-        elif name == "alt_window":
-            kind, allele = KIND_ALT_WINDOW, k_alt
-        elif name == "flank_tokens":
-            kind, allele = KIND_FLANK, None
-        else:  # bare "ref" / "alt"
-            kind, allele = KIND_ALLELE, k_ref if name == "ref" else k_alt
-        if allele is None:
-            a_data = a_off = out_off  # never read
+class _StagePlan:
+    """Where every payload array sits in the staging buffer, plus launch sizes.
+
+    The int64 meta table goes first (byte 0) and is filled in as every array gets
+    its place: the kernel finds each input through the table's header, so inputs
+    need no device views of their own.
+    """
+
+    __slots__ = (
+        "block",
+        "extra",
+        "fields",
+        "k_lut",
+        "k_out",
+        "k_rows",
+        "n",
+        "stage",
+        "tok_dtype",
+        "total",
+        "totals",
+    )
+
+    def __init__(self, payload: WindowPayload) -> None:
+        lut = payload.lut
+        if lut.dtype == np.uint8:
+            self.tok_dtype = torch.uint8
         else:
-            a_data, a_off = (_nonempty(dev(k)) for k in allele)
-        max_len = int(np.diff(host_off).max())
-        block = min(max(triton.next_power_of_2(max_len), _MIN_BLOCK), _MAX_BLOCK)
-        window_tokens_kernel[(n,)](
+            self.tok_dtype = torch.int32
+            lut = lut.astype(np.int32, copy=False)
+        outputs = payload.outputs
+        self.n = len(payload.starts)
+        self.stage = stage = _Stager()
+        meta = np.zeros(HDR_LEN + META_COLS * len(outputs), np.int64)
+        stage.add(meta)
+        hdr = (
+            (HDR_CONTIGS, payload.v_contigs.astype(np.int32, copy=False)),
+            (HDR_STARTS, payload.starts.astype(np.int32, copy=False)),
+            (HDR_ILENS, payload.ilens.astype(np.int32, copy=False)),
+            (HDR_DUMMY, payload.is_dummy.view(np.uint8)),
+            (HDR_ALT, payload.alt_bytes),
+            (HDR_ALT_OFF, payload.alt_offsets),
+            (HDR_REF, payload.ref_bytes),
+            (HDR_REF_OFF, payload.ref_offsets),
+        )
+        for slot, a in hdr:
+            if a is not None:  # absent alleles keep index 0: never read
+                if slot in (HDR_ALT_OFF, HDR_REF_OFF):
+                    a = a.astype(np.int64, copy=False)
+                meta[slot] = stage.index(stage.add(a))
+        self.k_out = []
+        self.totals = []
+        base = 0
+        span_hint = 1
+        for r, name in enumerate(outputs):
+            off = payload.out_offsets[name].astype(np.int64, copy=False)
+            key = stage.add(off)
+            total = int(off[-1])
+            row = HDR_LEN + META_COLS * r
+            meta[row : row + META_COLS] = (_KINDS[name], base, stage.index(key))
+            self.k_out.append(key)
+            self.totals.append(total)
+            base += total
+            if name in _WINDOW_KINDS:
+                span_hint = 2 * payload.flank_length + 1
+        self.total = base
+        # Lanes loop over longer spans (long indels / alleles), so a typical span
+        # sets the block; no host pass over the offsets is needed.
+        self.block = min(max(triton.next_power_of_2(span_hint), _MIN_BLOCK), _MAX_BLOCK)
+        self.k_lut = stage.add(lut)
+        self.k_rows = stage.add(payload.row_offsets)
+        self.fields = {k: _stage_obj(stage, v) for k, v in payload.fields.items()}
+        self.extra = {
+            k: _stage_obj(stage, v) for k, v in payload.variants_extra.items()
+        }
+
+
+def _launch(
+    plan: _StagePlan, dev: _Staged, payload: WindowPayload, gpu_ref: GpuReference
+) -> torch.Tensor:
+    """Allocate every output's tokens (one tensor) and fill them in one launch."""
+    data = torch.empty(plan.total, dtype=plan.tok_dtype, device=gpu_ref.device)
+    n_out = len(plan.k_out)
+    if plan.n > 0 and plan.total > 0:
+        window_tokens_kernel[(plan.n, n_out)](
             data,
-            out_off,
-            dev(k_contigs),
-            dev(k_starts),
-            dev(k_ilens),
-            dev(k_dummy),
-            a_data,
-            a_off,
-            dev(k_lut),
+            dev.whole(torch.uint8),
+            dev.whole(torch.int32),
+            dev.whole(torch.int64),
+            dev(plan.k_lut),
             gpu_ref.ctg_offsets,
             gpu_ref.pad_char,
             payload.unknown_token,
             payload.flank_length,
             *gpu_ref.kernel_args(),
-            KIND=kind,
-            BLOCK=block,
+            BLOCK=plan.block,
         )
+    return data
 
-    dev_fields = {k: _finish_obj(v, dev) for k, v in fields.items()}
+
+def _assemble(
+    plan: _StagePlan, dev: _Staged, data: torch.Tensor, payload: WindowPayload
+) -> _FlatVariantWindows | _FlatVariants:
+    """Wrap the device buffers in the same output objects as the CPU path."""
+    row_offsets = dev(plan.k_rows)
+    dev_fields = {k: _finish_obj(v, dev) for k, v in plan.fields.items()}
     outer = tuple(payload.shape[:-1])
+    lo = 0
+    tokens = {}
+    for name, key, total in zip(payload.outputs, plan.k_out, plan.totals):
+        tokens[name] = (data[lo : lo + total], dev(key))
+        lo += total
     if payload.kind == "windows":
         windows = {
-            name: _FlatWindow(data, off, row_offsets, (*outer, None, None))
-            for name, (data, off) in tokens.items()
+            name: _FlatWindow(d, off, row_offsets, (*outer, None, None))
+            for name, (d, off) in tokens.items()
         }
         return _FlatVariantWindows(dev_fields, **windows)
 
     out = _FlatVariants(dev_fields)
-    data, _ = tokens["flank_tokens"]
-    out.flank_tokens = _Flat(
-        data, row_offsets, (*outer, None, 2 * payload.flank_length)
-    )
-    for k, v in extra.items():
+    d, _ = tokens["flank_tokens"]
+    out.flank_tokens = _Flat(d, row_offsets, (*outer, None, 2 * payload.flank_length))
+    for k, v in plan.extra.items():
         setattr(out, k, _finish_obj(v, dev))
     return out
 
 
 class _Stager:
-    """Packs host arrays into one (pinned) byte buffer for a single H2D copy."""
+    """Packs host arrays into one (pinned) byte buffer for a single H2D copy.
+
+    Every array starts at a multiple of ``_ALIGN`` bytes. Adding the same array
+    object twice stages it once and returns the same key.
+    """
 
     def __init__(self) -> None:
-        self._arrays: list[NDArray] = []
-        self._offsets: list[int] = []
+        self._parts: list[NDArray[np.uint8]] = []
+        self._slots: list[tuple[int, np.dtype, tuple[int, ...]]] = []
+        # id(array) -> key; `_keep` holds every added array so ids stay unique.
+        self._seen: dict[int, int] = {}
+        self._keep: list[NDArray] = []
         self._size = 0
 
     def add(self, a: NDArray) -> int:
         """Queue ``a`` for the copy and return its key."""
-        a = np.ascontiguousarray(a)
-        self._offsets.append(self._size)
-        self._arrays.append(a)
-        self._size += -(-a.nbytes // _ALIGN) * _ALIGN
-        return len(self._arrays) - 1
+        key = self._seen.get(id(a))
+        if key is not None:
+            return key
+        self._keep.append(a)
+        c = np.ascontiguousarray(a)
+        nbytes = c.nbytes
+        if nbytes:
+            self._parts.append(c.reshape(-1).view(np.uint8))
+        pad = -nbytes % _ALIGN
+        if pad:
+            self._parts.append(_PAD[:pad])
+        key = len(self._slots)
+        self._slots.append((self._size, c.dtype, c.shape))
+        self._size += nbytes + pad
+        self._seen[id(a)] = key
+        return key
 
-    def to(self, device: torch.device):
-        """Copy every queued array to ``device``; returns ``key -> device tensor``."""
+    def index(self, key: int) -> int:
+        """Element index of ``key``'s array in the buffer viewed as its dtype."""
+        off, dt, _ = self._slots[key]
+        return off // dt.itemsize
+
+    def to(self, device: torch.device) -> _Staged:
+        """Copy every queued array to ``device`` (one copy, never syncs)."""
         pin = device.type != "cpu"
-        host = torch.empty(max(self._size, 1), dtype=torch.uint8, pin_memory=pin)
-        host_np = host.numpy()
-        for a, off in zip(self._arrays, self._offsets):
-            host_np[off : off + a.nbytes] = a.reshape(-1).view(np.uint8)
+        size = max(self._size, _ALIGN)
+        # Pinned blocks come from torch's caching host allocator, which reuses a
+        # block only after the copies recorded on it have completed.
+        host = torch.empty(size, dtype=torch.uint8, pin_memory=pin)
+        if self._parts:
+            np.concatenate(self._parts, out=host.numpy()[: self._size])
         buf = host.to(device, non_blocking=True) if pin else host
-        arrays, offsets = self._arrays, self._offsets
-
-        def get(key: int) -> torch.Tensor:
-            # Every tensor is a view into the one staging buffer `buf`: keeping any
-            # single field tensor alive retains the whole batch's staging allocation.
-            a, off = arrays[key], offsets[key]
-            t = buf[off : off + a.nbytes].view(_torch_dtype(a.dtype))
-            return t.reshape(a.shape)
-
-        return get
+        return _Staged(buf, self._slots)
 
 
+class _Staged:
+    """Device views of the arrays packed by a :class:`_Stager`.
+
+    Every tensor is a view into one device buffer: keeping any single field
+    tensor alive retains the whole batch's staging allocation.
+    """
+
+    __slots__ = ("_buf", "_slots", "_typed", "_views")
+
+    def __init__(self, buf: torch.Tensor, slots: list) -> None:
+        self._buf = buf
+        self._slots = slots
+        self._typed: dict[np.dtype, torch.Tensor] = {}
+        self._views: dict[int, torch.Tensor] = {}
+
+    def whole(self, dtype: torch.dtype) -> torch.Tensor:
+        """The whole buffer viewed as ``dtype`` (its size is a multiple of 16)."""
+        return self._buf.view(dtype)
+
+    def __call__(self, key: int) -> torch.Tensor:
+        t = self._views.get(key)
+        if t is not None:
+            return t
+        off, dt, shape = self._slots[key]
+        typed = self._typed.get(dt)
+        if typed is None:
+            typed = self._typed[dt] = self._buf.view(_cached_torch_dtype(dt))
+        i = off // dt.itemsize
+        if len(shape) == 1:
+            t = typed[i : i + shape[0]]
+        else:
+            t = typed[i : i + int(np.prod(shape))].view(shape)
+        self._views[key] = t
+        return t
+
+
+_TORCH_DTYPES: dict[np.dtype, torch.dtype] = {}
 _SIGNED_FALLBACK = {2: "int16", 4: "int32", 8: "int64"}
+
+
+def _cached_torch_dtype(dt: np.dtype) -> torch.dtype:
+    t = _TORCH_DTYPES.get(dt)
+    if t is None:
+        t = _TORCH_DTYPES[dt] = _torch_dtype(dt)
+    return t
 
 
 def _torch_dtype(dt: np.dtype) -> torch.dtype:
@@ -208,15 +349,15 @@ def _stage_obj(stage: _Stager, obj: Any) -> Any:
         return ("arr", stage.add(obj))
     if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
         raise TypeError(f"cannot move field object of type {type(obj)} to a device")
-    keys = {
-        f.name: stage.add(getattr(obj, f.name))
-        for f in dataclasses.fields(obj)
-        if isinstance(getattr(obj, f.name), np.ndarray)
-    }
+    keys = {}
+    for f in dataclasses.fields(obj):
+        v = getattr(obj, f.name)
+        if isinstance(v, np.ndarray):
+            keys[f.name] = stage.add(v)
     return ("obj", obj, keys)
 
 
-def _finish_obj(plan: Any, dev) -> Any:
+def _finish_obj(plan: Any, dev: _Staged) -> Any:
     if plan[0] == "arr":
         return dev(plan[1])
     _, obj, keys = plan

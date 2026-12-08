@@ -152,16 +152,20 @@ class GpuReference:
 
         Empty tensors are swapped for 1-element placeholders so kernels never get a
         null pointer; they are never read because ``n_runs`` (or every lane's mask)
-        excludes them.
+        excludes them. The tuple is cached (it is rebuilt if a tensor attribute is
+        reassigned), since it is needed on every kernel launch.
         """
-        return (
-            _nonempty(self.packed),
-            _nonempty(self.runs_start),
-            _nonempty(self.runs_end),
-            _nonempty(self.runs_byte),
+        src = (self.packed, self.runs_start, self.runs_end, self.runs_byte)
+        cached = self.__dict__.get("_kernel_args")
+        if cached is not None and all(a is b for a, b in zip(cached[0], src)):
+            return cached[1]
+        args = (
+            *(_nonempty(t) for t in src),
             int(self.runs_start.numel()),
             self.n_iter,
         )
+        self.__dict__["_kernel_args"] = (src, args)
+        return args
 
     def fetch(self, contig_idx: int, start: int, end: int) -> torch.Tensor:
         """Fetch ``[start, end)`` of one contig as uint8 bytes on :attr:`device`.
