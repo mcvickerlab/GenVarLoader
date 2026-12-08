@@ -974,6 +974,12 @@ class Dataset:
             from ._svar3_haps import NO_REFERENCE_MSG
 
             raise ValueError(NO_REFERENCE_MSG)
+        if kind == "variants" and getattr(self._seqs, "reference", 0) is None:
+            from ._svar2_haps import NO_REFERENCE_MSG as SVAR2_NO_REFERENCE_MSG
+            from ._svar2_haps import Svar2Haps
+
+            if isinstance(self._seqs, Svar2Haps):
+                raise ValueError(SVAR2_NO_REFERENCE_MSG)
         if kind is None:
             tracks_active = self._tracks is not None and bool(
                 self._tracks.active_tracks

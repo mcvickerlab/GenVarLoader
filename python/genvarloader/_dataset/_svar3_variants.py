@@ -354,6 +354,46 @@ def _ref_alleles(
     return lens, data
 
 
+def anchor_empty_deletions(
+    alt: NDArray[np.uint8],
+    alt_off: NDArray[np.int64],
+    pos: NDArray[np.int32],
+    ilen: NDArray[np.int32],
+    ref_: NDArray[np.uint8],
+) -> tuple[NDArray[np.uint8], NDArray[np.int64]]:
+    """Give every empty-ALT pure deletion its anchor base ``ref_[pos]``.
+
+    SVAR2/SVAR3 do not store a deletion's anchor base (it is recoverable from
+    the reference), so a decoded pure deletion has an empty ALT. Every deletion
+    needs its anchor to be left-aligned and normalized, so the ALT is replaced
+    by the single base at ``pos``.
+
+    Args:
+        alt: Flat ALT bytes of ``n`` variants.
+        alt_off: ``(n + 1,)`` per-variant byte offsets into ``alt``.
+        pos: ``(n,)`` 0-based variant starts, indexing ``ref_``.
+        ilen: ``(n,)`` indel lengths.
+        ref_: Reference bytes of the contig the variants are on.
+
+    Returns:
+        ``(alt, alt_off)`` with the anchor bytes inserted; the inputs are returned
+        unchanged when no ALT is an empty deletion.
+    """
+    lens = np.diff(alt_off)
+    mask = (lens == 0) & (ilen < 0)
+    if not mask.any():
+        return alt, alt_off
+    new_off = lengths_to_offsets(lens + mask, np.int64)
+    new_alt = np.empty(int(new_off[-1]), np.uint8)
+    anchor_at = new_off[:-1][mask]
+    last = len(ref_) - 1
+    new_alt[anchor_at] = ref_[np.minimum(pos[mask].astype(np.int64), last)]
+    keep = np.ones(len(new_alt), np.bool_)
+    keep[anchor_at] = False
+    new_alt[keep] = alt
+    return new_alt, new_off
+
+
 def _take_cells(
     cell_lens: NDArray[np.int64], order: NDArray[np.intp]
 ) -> tuple[NDArray[np.int32], NDArray[np.int64]]:

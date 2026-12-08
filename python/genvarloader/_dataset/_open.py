@@ -224,10 +224,17 @@ class OpenRequest:
                     var_fields=self.var_fields,
                 )
             if reference is None:
-                logger.warning(
-                    "No reference: dataset only has genotypes but no reference was given."
-                    " Resulting dataset can only support :code:`.with_seqs('variants')` to return RaggedVariants."
-                )
+                if svar2_meta.exists() or svar3_meta.exists():
+                    logger.warning(
+                        "No reference: dataset only has genotypes but no reference was given."
+                        " SVAR2/SVAR3 sequence outputs (including variants) need reference=;"
+                        " only tracks can be read."
+                    )
+                else:
+                    logger.warning(
+                        "No reference: dataset only has genotypes but no reference was given."
+                        " Resulting dataset can only support :code:`.with_seqs('variants')` to return RaggedVariants."
+                    )
             return seqs
         if reference is not None:
             return Ref(reference=reference)
