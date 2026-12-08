@@ -17,6 +17,7 @@ from ._dataset._flat_variants import _FlatAlleles as FlatAlleles
 from ._dataset._flat_variants import _FlatVariants as FlatVariants
 from ._dataset._flat_variants import _FlatVariantWindows as FlatVariantWindows
 from ._dataset._impl import ArrayDataset, Dataset, RaggedDataset
+from ._dataset._options import HapOpt, VariantsOpt
 from ._dataset._insertion_fill import (
     Constant,
     FlankSample,
@@ -43,7 +44,15 @@ __version__ = importlib.metadata.version("genvarloader")
 
 # GPU symbols resolve lazily so `import genvarloader` never imports torch/triton
 # (and never initializes CUDA) for them.
-_LAZY_GPU = {"GpuReference", "WindowPayload", "build_windows"}
+_LAZY_GPU = {
+    "DeviceHaps",
+    "GpuReference",
+    "HapPayload",
+    "WindowPayload",
+    "build_haplotypes",
+    "build_windows",
+    "translate_on_device",
+}
 
 
 def __getattr__(name: str):
@@ -67,6 +76,7 @@ __all__ = [
     "Constant",
     "Dataset",
     "DatasetWithSites",
+    "DeviceHaps",
     "DummyVariant",
     "FlankSample",
     "FlatAlleles",
@@ -76,6 +86,8 @@ __all__ = [
     "FlatVariantWindows",
     "FlatVariants",
     "GpuReference",
+    "HapOpt",
+    "HapPayload",
     "InsertionFill",
     "Interpolate",
     "Ragged",
@@ -90,7 +102,9 @@ __all__ = [
     "SitesSchema",
     "Table",
     "VarWindowOpt",
+    "VariantsOpt",
     "WindowPayload",
+    "build_haplotypes",
     "build_windows",
     "concat",
     "data_registry",
@@ -101,6 +115,7 @@ __all__ = [
     "read_bedlike",
     "sites_vcf_to_table",
     "to_nested_tensor",
+    "translate_on_device",
     "update",
     "with_length",
     "write",

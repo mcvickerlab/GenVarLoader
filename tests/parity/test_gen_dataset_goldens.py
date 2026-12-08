@@ -253,6 +253,7 @@ def test_gen_variants(phased_svar_gvl, reference, monkeypatch):
 
 
 @skip_unless_gen
+@pytest.mark.filterwarnings("ignore:min_af/max_af are deprecated:DeprecationWarning")
 def test_gen_variants_af(phased_svar_gvl, reference, monkeypatch):
     """Generates ds_variants_af: variants with AF filter (skips if AF unavailable)."""
     ds_base = gvl.Dataset.open(phased_svar_gvl, reference=reference).with_tracks(False)

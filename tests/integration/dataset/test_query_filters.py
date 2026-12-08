@@ -18,6 +18,11 @@ import genvarloader as gvl
 import numpy as np
 import pytest
 
+# AF filtering is deprecated (removed with SVAR1/SVAR2 support) but still covered.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:min_af/max_af are deprecated:DeprecationWarning"
+)
+
 
 @pytest.fixture(scope="module")
 def svar_ds_path(tmp_path_factory, filtered_svar, source_bed):

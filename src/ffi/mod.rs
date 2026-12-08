@@ -3029,3 +3029,477 @@ pub fn _debug_xorshift64(x: u64) -> u64 {
 pub fn _debug_hash4(a: u64, b: u64, c: u64, d: u64) -> u64 {
     crate::tracks::hash4(a, b, c, d)
 }
+/// `(n, P)` per-haplotype length deltas over `regions[q] = [start, end)` for
+/// the store haplotypes `haps` on `contig` (see `svar3::reconstruct::hap_diffs`;
+/// wraps genoray's `region_ilen_batch`). `parallel` gates rayon (see
+/// `svar3::with_parallelism`).
+#[pyfunction]
+pub fn svar3_hap_diffs<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar3::store::Svar3Store>,
+    contig: &str,
+    regions: PyReadonlyArray2<i32>,
+    haps: PyReadonlyArray2<u32>,
+    parallel: bool,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    let regions_a = regions.as_array();
+    let haps_a = haps.as_array();
+    if regions_a.dim() != (haps_a.nrows(), 2) {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "regions must be (n, 2) with n = haps.shape[0] = {}, got {:?}",
+            haps_a.nrows(),
+            regions_a.dim()
+        )));
+    }
+    let reader = store.reader(contig)?;
+    check_svar3_haps(haps_a, reader.n_haps())?;
+    py.detach(|| {
+        crate::svar3::with_parallelism(parallel, || {
+            crate::svar3::reconstruct::hap_diffs(reader, regions_a, haps_a)
+        })
+    })?
+    .map(|d| d.into_pyarray(py))
+    .map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("svar3_hap_diffs {contig}: {e}")))
+}
+
+/// Raise `ValueError` if any store hap index is out of range.
+fn check_svar3_haps(haps: numpy::ndarray::ArrayView2<u32>, n_haps: u32) -> PyResult<()> {
+    if let Some(&h) = haps.iter().find(|&&h| h >= n_haps) {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "hap {h} out of range for a store with {n_haps} haplotypes"
+        )));
+    }
+    Ok(())
+}
+
+/// Reconstruct unspliced haplotypes from an SVAR3 store (see
+/// `svar3::reconstruct::reconstruct_haplotypes`). `contig=None` means the store
+/// has no such contig, so every haplotype is the reference.
+///
+/// `regions` is `(n, 3)` `(contig index into ref_offsets, read start, read end)`;
+/// `windows` is `(n, 3)` `(fetch_start, walk_end, fetch_end)`;
+/// `out_offsets` is `(n * P + 1)`. `output_length >= 0` asserts every row has
+/// that length; `-1` means ragged. `to_rc` (`n * P`, row `k = q * P + p`)
+/// reverse-complements the marked rows in place, as SVAR1's fused kernel does.
+#[pyfunction]
+#[pyo3(signature = (store, contig, regions, windows, haps, shifts, out_offsets, ref_, ref_offsets, pad_char, output_length, parallel, keep=None, keep_offsets=None, to_rc=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_haplotypes_from_svar3<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar3::store::Svar3Store>,
+    contig: Option<&str>,
+    regions: PyReadonlyArray2<i32>,
+    windows: PyReadonlyArray2<i32>,
+    haps: PyReadonlyArray2<u32>,
+    shifts: PyReadonlyArray2<i32>,
+    out_offsets: PyReadonlyArray1<i64>,
+    ref_: PyReadonlyArray1<u8>,
+    ref_offsets: PyReadonlyArray1<i64>,
+    pad_char: u8,
+    output_length: i64,
+    parallel: bool,
+    keep: Option<PyReadonlyArray1<bool>>,
+    keep_offsets: Option<PyReadonlyArray1<i64>>,
+    to_rc: Option<PyReadonlyArray1<bool>>,
+) -> PyResult<Bound<'py, PyArray1<u8>>> {
+    use pyo3::exceptions::PyValueError;
+    let regions_a = regions.as_array();
+    let windows_a = windows.as_array();
+    let haps_a = haps.as_array();
+    let shifts_a = shifts.as_array();
+    let off_a = out_offsets.as_array();
+    let ref_a = ref_.as_array();
+    let ref_off_a = ref_offsets.as_array();
+    let keep_a = keep.as_ref().map(|k| k.as_array());
+    let keep_off_a = keep_offsets.as_ref().map(|k| k.as_array());
+    let (n, ploidy) = haps_a.dim();
+    check_svar3_recon_inputs(regions_a, windows_a, haps_a, shifts_a, ref_off_a, keep_off_a, keep_a.is_some())?;
+    let row_lens: Vec<i64> = off_a.windows(2).into_iter().map(|w| w[1] - w[0]).collect();
+    if off_a.len() != n * ploidy + 1 || off_a[0] != 0 || row_lens.iter().any(|&l| l < 0) {
+        return Err(PyValueError::new_err(
+            "out_offsets must be (n * P + 1,), start at 0 and be non-decreasing",
+        ));
+    }
+    if output_length >= 0 && row_lens.iter().any(|&l| l != output_length) {
+        return Err(PyValueError::new_err(format!(
+            "output_length={output_length} but out_offsets has rows of another length"
+        )));
+    }
+    let to_rc_a = to_rc.as_ref().map(|r| r.as_array());
+    if let Some(r) = to_rc_a {
+        if r.len() != n * ploidy {
+            return Err(PyValueError::new_err(format!(
+                "to_rc must be (n * P,) = ({},), got ({},)",
+                n * ploidy,
+                r.len()
+            )));
+        }
+    }
+    let reader = svar3_reader(&store, contig, haps_a)?;
+    let mut out = py
+        .detach(|| {
+            crate::svar3::with_parallelism(parallel, || {
+                crate::svar3::reconstruct::reconstruct_haplotypes(
+                    reader, regions_a, windows_a, haps_a, shifts_a, off_a, ref_a, ref_off_a,
+                    pad_char, parallel, keep_a, keep_off_a,
+                )
+            })
+        })?
+        .map_err(|e| svar3_recon_err(e, "reconstruct_haplotypes_from_svar3", contig))?;
+    if let Some(r) = to_rc_a {
+        crate::reverse::rc_flat_rows_inplace(&mut out, off_a, r);
+    }
+    Ok(out.into_pyarray(py))
+}
+
+/// Shape/range checks shared by the SVAR3 reconstruct entries.
+#[allow(clippy::too_many_arguments)]
+fn check_svar3_recon_inputs(
+    regions: numpy::ndarray::ArrayView2<i32>,
+    windows: numpy::ndarray::ArrayView2<i32>,
+    haps: numpy::ndarray::ArrayView2<u32>,
+    shifts: numpy::ndarray::ArrayView2<i32>,
+    ref_offsets: numpy::ndarray::ArrayView1<i64>,
+    keep_offsets: Option<numpy::ndarray::ArrayView1<i64>>,
+    has_keep: bool,
+) -> PyResult<()> {
+    use pyo3::exceptions::PyValueError;
+    let (n, ploidy) = haps.dim();
+    if regions.dim() != (n, 3) || windows.dim() != (n, 3) || shifts.dim() != (n, ploidy) {
+        return Err(PyValueError::new_err(format!(
+            "shape mismatch: haps {:?}, regions {:?}, windows {:?}, shifts {:?}",
+            haps.dim(),
+            regions.dim(),
+            windows.dim(),
+            shifts.dim()
+        )));
+    }
+    let n_ref = ref_offsets.len().saturating_sub(1);
+    if regions.column(0).iter().any(|&c| c < 0 || c as usize >= n_ref) {
+        return Err(PyValueError::new_err(
+            "regions[:, 0] out of range for ref_offsets",
+        ));
+    }
+    if has_keep != keep_offsets.is_some() {
+        return Err(PyValueError::new_err("keep and keep_offsets go together"));
+    }
+    if keep_offsets.is_some_and(|ko| ko.len() != n * ploidy + 1) {
+        return Err(PyValueError::new_err("keep_offsets must be (n * P + 1,)"));
+    }
+    Ok(())
+}
+
+/// The contig's reader (`None` for a contig the store lacks), with `haps` range-checked.
+fn svar3_reader<'a>(
+    store: &'a crate::svar3::store::Svar3Store,
+    contig: Option<&str>,
+    haps: numpy::ndarray::ArrayView2<u32>,
+) -> PyResult<Option<&'a genoray_core::svar3::reader::ContigReader3>> {
+    match contig {
+        Some(c) => {
+            let r = store.reader(c)?;
+            check_svar3_haps(haps, r.n_haps())?;
+            Ok(Some(r))
+        }
+        None => Ok(None),
+    }
+}
+
+fn svar3_recon_err(
+    e: crate::svar3::reconstruct::ReconError,
+    entry: &str,
+    contig: Option<&str>,
+) -> PyErr {
+    use crate::svar3::reconstruct::ReconError;
+    match e {
+        ReconError::Keep(m) | ReconError::Plan(m) => pyo3::exceptions::PyValueError::new_err(m),
+        ReconError::Read(m) => pyo3::exceptions::PyIOError::new_err(format!(
+            "{entry} {}: {m}",
+            contig.unwrap_or("<none>")
+        )),
+    }
+}
+
+/// Flat variant records of every `(row, ploid)` cell of an SVAR3 store (see
+/// `svar3::variants::cell_variants`): exactly the calls the haplotype path
+/// consumes for the cell. `contig=None` means the store has no such contig, so
+/// every cell is empty.
+///
+/// `windows` is `(n, 3)` `(fetch_start, walk_end, fetch_end)`; `haps` is
+/// `(n, P)` store hap indices; `fields` are stored field names (see
+/// `Svar3Store.fields()`); `ref_` / `ref_offsets` (`(2,)`, `[start, end)` of the
+/// contig in `ref_`) are the contig's reference, whose base at `pos` is a pure
+/// deletion's ALT (the anchor). Returns a dict of `cell_offsets` (int64,
+/// `n * P + 1`), `pos`, `ilen` (int32), `alt_offsets` (int64), `alt` (uint8),
+/// and `field:<name>` (uint8 raw little-endian values) per requested field.
+#[pyfunction]
+#[pyo3(signature = (store, contig, windows, haps, fields, ref_, ref_offsets, parallel))]
+#[allow(clippy::too_many_arguments)]
+pub fn svar3_variants<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar3::store::Svar3Store>,
+    contig: Option<&str>,
+    windows: PyReadonlyArray2<i32>,
+    haps: PyReadonlyArray2<u32>,
+    fields: Vec<String>,
+    ref_: PyReadonlyArray1<u8>,
+    ref_offsets: PyReadonlyArray1<i64>,
+    parallel: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    use pyo3::exceptions::{PyIOError, PyValueError};
+    let windows_a = windows.as_array();
+    let haps_a = haps.as_array();
+    check_svar3_windows(windows_a, haps_a)?;
+    let ref_s = ref_.as_slice()?;
+    let ro = ref_offsets.as_slice()?;
+    let contig_ref = match *ro {
+        [s, e] if 0 <= s && s <= e && e as usize <= ref_s.len() => &ref_s[s as usize..e as usize],
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "ref_offsets must be (2,) [start, end) of the contig in ref_ (len {}), got {ro:?}",
+                ref_s.len()
+            )))
+        }
+    };
+    let field_idx = crate::svar3::variants::resolve_fields(&store.meta().fields, &fields)
+        .map_err(PyValueError::new_err)?;
+    let reader = svar3_reader(&store, contig, haps_a)?;
+    let v = py
+        .detach(|| {
+            crate::svar3::with_parallelism(parallel, || {
+                crate::svar3::variants::cell_variants(
+                    reader, windows_a, haps_a, &field_idx, contig_ref, parallel,
+                )
+            })
+        })?
+        .map_err(|e| {
+            PyIOError::new_err(format!("svar3_variants {}: {e}", contig.unwrap_or("<none>")))
+        })?;
+    let d = PyDict::new(py);
+    d.set_item("cell_offsets", v.cell_offsets.into_pyarray(py))?;
+    d.set_item("pos", v.pos.into_pyarray(py))?;
+    d.set_item("ilen", v.ilen.into_pyarray(py))?;
+    d.set_item("alt_offsets", v.alt_offsets.into_pyarray(py))?;
+    d.set_item("alt", v.alt.into_pyarray(py))?;
+    for (name, vals) in fields.iter().zip(v.fields) {
+        d.set_item(format!("field:{name}"), vals.into_pyarray(py))?;
+    }
+    Ok(d)
+}
+
+/// `(n_calls, ref_span, alt_bytes)`, each `(n, P)` int64, of the records
+/// `svar3_variants` returns for the same inputs, without building them (see
+/// `svar3::variants::cell_variant_sizes`). `ref_span` sums `1 + max(-ilen, 0)`;
+/// `alt_bytes` counts a pure deletion's anchor as 1 byte.
+#[pyfunction]
+#[pyo3(signature = (store, contig, windows, haps, parallel))]
+#[allow(clippy::type_complexity)]
+pub fn svar3_variant_sizes<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar3::store::Svar3Store>,
+    contig: Option<&str>,
+    windows: PyReadonlyArray2<i32>,
+    haps: PyReadonlyArray2<u32>,
+    parallel: bool,
+) -> PyResult<(
+    Bound<'py, PyArray2<i64>>,
+    Bound<'py, PyArray2<i64>>,
+    Bound<'py, PyArray2<i64>>,
+)> {
+    let windows_a = windows.as_array();
+    let haps_a = haps.as_array();
+    check_svar3_windows(windows_a, haps_a)?;
+    let reader = svar3_reader(&store, contig, haps_a)?;
+    let s = py
+        .detach(|| {
+            crate::svar3::with_parallelism(parallel, || {
+                crate::svar3::variants::cell_variant_sizes(reader, windows_a, haps_a, parallel)
+            })
+        })?
+        .map_err(|e| {
+            pyo3::exceptions::PyIOError::new_err(format!(
+                "svar3_variant_sizes {}: {e}",
+                contig.unwrap_or("<none>")
+            ))
+        })?;
+    Ok((
+        s.n_calls.into_pyarray(py),
+        s.ref_span.into_pyarray(py),
+        s.alt_bytes.into_pyarray(py),
+    ))
+}
+
+/// Raise `ValueError` unless `windows` is `(n, 3)` with `n = haps.shape[0]`.
+fn check_svar3_windows(
+    windows: numpy::ndarray::ArrayView2<i32>,
+    haps: numpy::ndarray::ArrayView2<u32>,
+) -> PyResult<()> {
+    if windows.dim() != (haps.nrows(), 3) {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "windows must be (n, 3) with n = haps.shape[0] = {}, got {:?}",
+            haps.nrows(),
+            windows.dim()
+        )));
+    }
+    Ok(())
+}
+
+/// Plan unspliced SVAR3 haplotypes as copy segments for a GPU gather (see
+/// `svar3::plan::plan_haplotypes`). Executing the plan reproduces
+/// `reconstruct_haplotypes_from_svar3` byte for byte.
+///
+/// Arguments mean what they do for `reconstruct_haplotypes_from_svar3`
+/// (`contig=None`: every haplotype is the reference), except there is no
+/// `out_offsets`: `output_length >= 0` fixes every row to that length and `-1`
+/// gives each row its haplotype length. `ref_global_offset` (the contig's offset
+/// in the concatenated reference, e.g. `Reference.offsets[ci]`) is added to
+/// every REF `seg_src`.
+///
+/// Returns `{"seg_out": i64[m], "seg_len": i32[m], "seg_kind": u8[m]
+/// (0 = REF, 1 = ALT, 2 = PAD), "seg_src": i64[m], "row_seg_offsets":
+/// i64[n*P+1], "row_len": i64[n*P], "alt_pool": u8[k]}`. Row `k = q * P + p`'s
+/// segments are `row_seg_offsets[k]..row_seg_offsets[k + 1]`, in output order,
+/// tiling `[0, row_len[k])`.
+#[pyfunction]
+#[pyo3(signature = (store, contig, regions, windows, haps, shifts, ref_, ref_offsets, ref_global_offset, pad_char, output_length, parallel))]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_svar3_haplotype_segments<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar3::store::Svar3Store>,
+    contig: Option<&str>,
+    regions: PyReadonlyArray2<i32>,
+    windows: PyReadonlyArray2<i32>,
+    haps: PyReadonlyArray2<u32>,
+    shifts: PyReadonlyArray2<i32>,
+    ref_: PyReadonlyArray1<u8>,
+    ref_offsets: PyReadonlyArray1<i64>,
+    ref_global_offset: i64,
+    pad_char: u8,
+    output_length: i64,
+    parallel: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    use pyo3::exceptions::PyValueError;
+    let regions_a = regions.as_array();
+    let windows_a = windows.as_array();
+    let haps_a = haps.as_array();
+    let shifts_a = shifts.as_array();
+    let ref_a = ref_.as_array();
+    let ref_off_a = ref_offsets.as_array();
+    check_svar3_recon_inputs(
+        regions_a, windows_a, haps_a, shifts_a, ref_off_a, None, false,
+    )?;
+    if output_length < -1 {
+        return Err(PyValueError::new_err(format!(
+            "output_length must be >= 0, or -1 for ragged; got {output_length}"
+        )));
+    }
+    if ref_global_offset < 0 {
+        return Err(PyValueError::new_err(format!(
+            "ref_global_offset must be >= 0; got {ref_global_offset}"
+        )));
+    }
+    if ref_a.as_slice().is_none() {
+        return Err(PyValueError::new_err("ref_ must be C-contiguous"));
+    }
+    let reader = svar3_reader(&store, contig, haps_a)?;
+    let plan = py
+        .detach(|| {
+            // `query_cells` reaches genoray's batch query, which always fans out
+            // over rayon's global pool; keep a serial plan off it (fork safety).
+            crate::svar3::with_parallelism(parallel, || {
+                crate::svar3::plan::plan_haplotypes(
+                    reader,
+                    regions_a,
+                    windows_a,
+                    haps_a,
+                    shifts_a,
+                    ref_a,
+                    ref_off_a,
+                    ref_global_offset,
+                    pad_char,
+                    output_length,
+                    parallel,
+                )
+            })
+        })?
+        .map_err(|e| svar3_recon_err(e, "plan_svar3_haplotype_segments", contig))?;
+    let d = PyDict::new(py);
+    d.set_item("seg_out", plan.seg_out.into_pyarray(py))?;
+    d.set_item("seg_len", plan.seg_len.into_pyarray(py))?;
+    d.set_item("seg_kind", plan.seg_kind.into_pyarray(py))?;
+    d.set_item("seg_src", plan.seg_src.into_pyarray(py))?;
+    d.set_item("row_seg_offsets", plan.row_seg_offsets.into_pyarray(py))?;
+    d.set_item("row_len", plan.row_len.into_pyarray(py))?;
+    d.set_item("alt_pool", plan.alt_pool.into_pyarray(py))?;
+    Ok(d)
+}
+
+/// Reconstruct spliced haplotypes from an SVAR3 store straight into spliced
+/// layout (see `svar3::reconstruct::reconstruct_haplotypes_spliced`).
+///
+/// Same inputs as `reconstruct_haplotypes_from_svar3` for one contig group,
+/// except that the output addresses come from the batch's splice plan instead
+/// of `out_offsets`/`output_length` (spliced output is always ragged):
+/// `qsel` (`n,`) maps local queries to batch query indices; `permutation` and
+/// `permuted_out_offsets` are `SplicePlan.permutation` /
+/// `.permuted_out_offsets`; `out` is the shared spliced buffer
+/// (`permuted_out_offsets[-1]` bytes) that this call fills for its group's
+/// rows only; `to_rc` (permuted order) reverse-complements per exon element.
+/// Mirrors `reconstruct_haplotypes_spliced_fused`.
+#[pyfunction]
+#[pyo3(signature = (store, contig, regions, windows, haps, shifts, qsel, permutation, permuted_out_offsets, out, ref_, ref_offsets, pad_char, parallel, to_rc=None, keep=None, keep_offsets=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_haplotypes_spliced_from_svar3<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar3::store::Svar3Store>,
+    contig: Option<&str>,
+    regions: PyReadonlyArray2<i32>,
+    windows: PyReadonlyArray2<i32>,
+    haps: PyReadonlyArray2<u32>,
+    shifts: PyReadonlyArray2<i32>,
+    qsel: PyReadonlyArray1<i64>,
+    permutation: PyReadonlyArray1<i64>,
+    permuted_out_offsets: PyReadonlyArray1<i64>,
+    mut out: PyReadwriteArray1<u8>,
+    ref_: PyReadonlyArray1<u8>,
+    ref_offsets: PyReadonlyArray1<i64>,
+    pad_char: u8,
+    parallel: bool,
+    to_rc: Option<PyReadonlyArray1<bool>>,
+    keep: Option<PyReadonlyArray1<bool>>,
+    keep_offsets: Option<PyReadonlyArray1<i64>>,
+) -> PyResult<()> {
+    let regions_a = regions.as_array();
+    let windows_a = windows.as_array();
+    let haps_a = haps.as_array();
+    let shifts_a = shifts.as_array();
+    let qsel_a = qsel.as_array();
+    let perm_a = permutation.as_array();
+    let off_a = permuted_out_offsets.as_array();
+    let ref_a = ref_.as_array();
+    let ref_off_a = ref_offsets.as_array();
+    let to_rc_a = to_rc.as_ref().map(|r| r.as_array());
+    let keep_a = keep.as_ref().map(|k| k.as_array());
+    let keep_off_a = keep_offsets.as_ref().map(|k| k.as_array());
+    check_svar3_recon_inputs(regions_a, windows_a, haps_a, shifts_a, ref_off_a, keep_off_a, keep_a.is_some())?;
+    if qsel_a.len() != haps_a.nrows() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "qsel must be ({},), got {}",
+            haps_a.nrows(),
+            qsel_a.len()
+        )));
+    }
+    require_contiguous_1d_mut(&mut out, "out")?;
+    let reader = svar3_reader(&store, contig, haps_a)?;
+    let mut out_a = out.as_array_mut();
+    let out_s = out_a.as_slice_mut().expect("checked contiguous");
+    py.detach(|| {
+        crate::svar3::with_parallelism(parallel, || {
+            crate::svar3::reconstruct::reconstruct_haplotypes_spliced(
+                reader, regions_a, windows_a, haps_a, shifts_a, qsel_a, perm_a, off_a, out_s,
+                to_rc_a, ref_a, ref_off_a, pad_char, parallel, keep_a, keep_off_a,
+            )
+        })
+    })?
+    .map_err(|e| svar3_recon_err(e, "reconstruct_haplotypes_spliced_from_svar3", contig))
+}

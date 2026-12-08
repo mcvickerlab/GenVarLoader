@@ -68,6 +68,8 @@ Utilities for upgrading on-disk datasets written by older GVL versions.
 
 ### Personalized data
 
+Open a written dataset with [`Dataset.open()`](#genvarloader.Dataset.open), or an SVAR3 store directly over BED regions, with no write step, with [`Dataset.from_svar3()`](#genvarloader.Dataset.from_svar3).
+
 ```{eval-rst}
 .. currentmodule:: genvarloader
 
@@ -81,6 +83,12 @@ Utilities for upgrading on-disk datasets written by older GVL versions.
     :members:
 
 .. autoclass:: VarWindowOpt
+    :members:
+
+.. autoclass:: HapOpt
+    :members:
+
+.. autoclass:: VariantsOpt
     :members:
 
 .. autoclass:: RaggedDataset
@@ -192,10 +200,12 @@ Returned in place of the ragged containers when a Dataset uses [`with_output_for
 .. autofunction:: to_nested_tensor
 ```
 
-### GPU variant windows
+### GPU variant windows and haplotypes
 
 Needs the `gpu` extra (`pip install genvarloader[gpu]`). See
-the "GPU variant windows" section of `dataset.md`.
+the "GPU variant windows" and "GPU haplotypes" sections of `dataset.md`.
+`HapPayload`, `DeviceHaps` and `build_haplotypes` serve SVAR3 haplotypes
+(`with_seqs(HapOpt(deferred=True))` / `HapOpt(device=...)`).
 
 ```{eval-rst}
 .. currentmodule:: genvarloader
@@ -209,4 +219,16 @@ the "GPU variant windows" section of `dataset.md`.
     :exclude-members: __init__
 
 .. autofunction:: build_windows
+
+.. autoclass:: HapPayload
+    :members:
+    :exclude-members: __init__
+
+.. autoclass:: DeviceHaps
+    :members:
+    :exclude-members: __init__
+
+.. autofunction:: build_haplotypes
+
+.. autofunction:: translate_on_device
 ```

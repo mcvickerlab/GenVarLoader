@@ -450,7 +450,8 @@ def concat(
     """Merge GVL datasets along the region or sample axis.
 
     All inputs must share one variant source: the same PGEN/VCF variant table, or
-    the same ``.svar``/``.svar2`` store. Merging datasets built from *different*
+    the same ``.svar``/``.svar2`` store (``.svar3``-backed datasets are not
+    supported yet). Merging datasets built from *different*
     variant sources is not supported and raises.
 
     On ``axis="regions"`` the inputs must have identical samples in identical order
@@ -470,6 +471,7 @@ def concat(
 
     Raises:
         ValueError: If any precondition fails; the message names the offending input.
+        NotImplementedError: If any input is a ``.svar3``-backed dataset.
         FileExistsError: If ``path`` exists and ``overwrite`` is False.
     """
     from ._impl import Dataset as _Dataset

@@ -16,7 +16,8 @@ dataset_dir/
 │   ├── variant_idxs.npy   # variant indices; absent when sourced from .svar or .svar2
 │   ├── dosages.npy        # optional, absent when sourced from .svar or .svar2
 │   ├── variants.arrow     # variant table; absent when sourced from .svar or .svar2
-│   └── svar2_ranges/      # present iff source was .svar2 — see "svar2_ranges layout" below
+│   ├── svar2_ranges/      # present iff source was .svar2 — see "svar2_ranges layout" below
+│   └── svar3_meta.json    # present iff source was .svar3 — see "`.svar3` sources" below
 └── intervals/             # or annot_intervals/ when annotated; present iff tracks given
 ```
 
@@ -44,6 +45,7 @@ cohort scale.
 | `version` | `SemanticVersion \| None` | Package version that wrote this dataset. Drives format dispatch. |
 | `svar_link` | `SvarLink \| None` | Back-reference to a source `.svar`, when present. |
 | `svar2_link` | `Svar2Link \| None` | Back-reference to a source `.svar2`, when present. |
+| `svar3_link` | `Svar3Link \| None` | Back-reference to a source `.svar3`, when present. |
 | `variants_fingerprint` | `Fingerprint \| None` | Bounded content fingerprint of `genotypes/variants.arrow` (blake2b over the first 1 MiB + total size). Set only when [`gvl.concat`](api.md#genvarloader.concat) hardlinks `variants.arrow` from a PGEN/VCF-backed input; `None` for datasets written directly by `gvl.write`. `Dataset.open` verifies it against the on-disk file and raises `ValueError` on mismatch (e.g. the source variant index was rewritten out-of-band); absent (`None`) skips the check. |
 
 `SvarLink`:
@@ -78,6 +80,23 @@ cohort scale.
 
 `.svar2` has no `variant_idxs.npy`/`index.arrow` analogue exposed cheaply, so its fingerprint
 keys on file count + total byte size of the store's data files rather than a variant count.
+
+## `.svar3` sources
+
+`Svar3Link` has the same `relative_path` and `absolute_path` fields as `Svar2Link`, and is resolved at open time in the same order: the `svar3=` argument, the relative path, the absolute path, then a single sibling `*.svar3`.
+
+Its `fingerprint` (`Svar3Fingerprint`) describes the store's content, not its file layout:
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `samples` | `list[str]` | Store sample names, in store order. |
+| `ploidy` | `int` | Store ploidy. |
+| `contigs` | `list[str]` | Store contig names. |
+| `n_sites` | `dict[str, int]` | Number of sites on each contig. |
+
+A store re-converted from the same data has the same fingerprint and opens. A store with added samples or sites does not, and `Dataset.open` raises a `ValueError` asking you to re-run `gvl.write`.
+
+`genotypes/svar3_meta.json` holds the store sample order, the ploidy, and the map from dataset contig names to store contig names (the Rust reader does no `chr` normalization). It also records the store's `format_minor` and `features`, which are for diagnostics only and are not checked on open. A `.svar3` dataset has no per-region genotype arrays and no range cache: haplotypes are queried from the store at read time.
 
 ## `genotypes/svar2_ranges/` layout
 
@@ -152,23 +171,26 @@ a mismatch raises `ValueError` and lists both expected and observed values.
 ## `.svar2` pure-deletion ALT bytes
 
 genoray's `.svar2` stores an atomized pure deletion (e.g. VCF `GTA>G`) at the VCF anchor
-position with an empty ALT (`b""`); `.svar` keeps the VCF anchor base (`b"G"`). The variant's
-position, `ilen` and reference span (anchor plus deleted bases) are the same in both stores.
+position with an empty ALT (`b""`); `.svar` keeps the VCF anchor base (`b"G"`). gvl never emits
+the empty ALT: every deletion needs its anchor base to be left-aligned and normalized, so gvl
+reads `reference[start]` and gives the deletion that one base as ALT. The variant's position,
+`ilen` and reference span (anchor plus deleted bases) are the same in both stores.
 
-- Bare ALT bytes differ: `RaggedVariants.alt` (and the flat `FlatVariants.fields["alt"]`) from
+- ALT bytes are the same: `RaggedVariants.alt` (and the flat `FlatVariants.fields["alt"]`) from
   `with_seqs("variants")`, and the `alt` field of `with_seqs("variant-windows")` with
-  `VarWindowOpt(alt="allele")`, are `b""` on `.svar2` and `b"G"` on `.svar`, for pure-deletion
-  records only. On a negative-strand region the `.svar` anchor is reverse-complemented
-  (`b"C"`); the `.svar2` empty ALT stays `b""`.
+  `VarWindowOpt(alt="allele")`, are `b"G"` on both `.svar2` and `.svar`, for pure-deletion
+  records. On a negative-strand region both anchors are reverse-complemented (`b"C"`).
+- `.svar2` variants output needs `reference=` at `Dataset.open`, since the anchor comes from it.
+  Opening without one still works (tracks-only use), but `with_seqs("variants")` and indexing
+  raise `ValueError` naming `reference=`.
 - `start` and `ilen` are the same, so the ride-along `FlatVariants.flank_tokens`
   (`ref[start-L:start] . ref[end:end+L]`, `end = start - min(ilen, 0) + 1`) are byte-identical:
   they read only the reference around that span and never look at the ALT bytes.
 - Flanked windows do not differ. `ref_window` reads `[start-L, end+L)` from the reference, and
-  `alt_window` is `flank5 . ALT . flank3` with the anchor base restored for an empty-ALT
-  deletion, so both are byte-identical between the backends and `alt_window` equals the
+  `alt_window` is `flank5 . ALT . flank3`, so both are byte-identical between the backends and `alt_window` equals the
   reference with that one variant applied.
 - Haplotypes (`with_seqs("haplotypes")` / `"annotated"`) are byte-identical: reconstruction
-  also keeps the anchor (`ref[pos]`) for an empty-ALT deletion.
+  also keeps the anchor (`ref[pos]`).
 
 ## `.svar2` Phase-1 unsupported combinations
 
@@ -178,17 +200,18 @@ A `.svar2`-backed dataset supports all four output modes (`haplotypes`, `variant
 `"variants"` output supports both output formats: ragged `RaggedVariants` and flat
 `FlatVariants` (`with_output_format("flat")`) with the ride-along `flank_tokens`, and both honor
 `dummy_variant`. Flat `FlatVariants` match `.svar` field for field (`alt`, `start`, `ilen` when
-requested, store fields, `flank_tokens`) except the pure-deletion ALT bytes below.
+requested, `ref`, store fields, `flank_tokens`); a pure deletion's ALT is its anchor base on both (below).
 Haplotype and `variants` output also support splicing, `var_filter="exonic"`, and
 automatic reverse-complementation for negative-strand regions. Spliced
 `RaggedVariants` are returned as complete `(transcript, sample, phase, ~variants)`
 cells.
-The following combinations are Phase-1 scope and raise `NotImplementedError` (or, for
+The following combinations are Phase-1 scope and raise an error (`ValueError`, except
+`NotImplementedError` for `annotated` haplotypes and haplotype-realigned tracks, or, for
 `extend_to_length`, at write time) instead of silently mis-computing:
 
 - Splicing with `variant-windows` or haplotype-realigned tracks.
 - `var_filter="exonic"` with `variant-windows` or haplotype-realigned tracks.
-- `min_af` / `max_af` filtering (`.svar` only; see "Should I use `.svar` or `.svar2`" in the FAQ).
+- `min_af` / `max_af` filtering (deprecated; raises `ValueError`, `.svar` only; see "Should I use `.svar` or `.svar2`" in the FAQ).
 - `annotated` haplotypes (`with_seqs("annotated")`).
 - `VarWindowOpt(ref="allele")` (bare-allele REF mode; REF alleles aren't stored in `.svar2`).
 - Reverse-complement with haplotype-realigned tracks.

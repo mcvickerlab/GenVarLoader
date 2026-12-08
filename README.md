@@ -12,11 +12,12 @@
 GenVarLoader provides a fast, memory efficient data structure for training sequence models on genetic variation. For example, this can be used to train a DNA language model on human genetic variation (e.g. [Dalla-Torre et al.](https://www.biorxiv.org/content/10.1101/2023.01.11.523679)) or train sequence to function models with genetic variation (e.g. [Celaj et al.](https://www.biorxiv.org/content/10.1101/2023.09.20.558508v1), [Drusinsky et al.](https://www.biorxiv.org/content/10.1101/2024.07.27.605449v1), [He et al.](https://www.biorxiv.org/content/10.1101/2024.10.15.618510v1), and [Rastogi et al.](https://www.biorxiv.org/content/10.1101/2024.09.23.614632v1)).
 
 - Avoid writing any sequences to disk (can save >2,000x storage vs. writing personalized genomes with bcftools consensus)
+- Open a genoray `.svar3` variant store directly over BED regions with `gvl.Dataset.from_svar3`, with no dataset write step, and read haplotypes or variants from it
 - Generate haplotypes up to 1,000 times faster than reading a FASTA file
 - Generate tracks up to 450 times faster than reading a BigWig
 - **Supports indels** and re-aligns tracks to haplotypes that have them
-- Optionally build variant windows and flank tokens on the GPU from a 2-bit packed reference (`pip install genvarloader[gpu]`)
-- Extensible to new file formats: drop a feature request! Currently supports VCF, PGEN, BigWig, and [genoray](https://github.com/mcvickerlab/genoray)'s sparse `.svar`/`.svar2` variant stores
+- Optionally build variant windows, flank tokens and (for SVAR3 datasets) haplotypes on the GPU from a 2-bit packed reference (`pip install genvarloader[gpu]`)
+- Extensible to new file formats: drop a feature request! Currently supports VCF, PGEN, BigWig, and [genoray](https://github.com/mcvickerlab/genoray)'s sparse `.svar`/`.svar2`/`.svar3` variant stores
 
 Documentation is available [here](https://genvarloader.readthedocs.io/). See our [preprint](https://www.biorxiv.org/content/10.1101/2025.01.15.633240) for benchmarking and implementation details.
 
@@ -26,7 +27,7 @@ Documentation is available [here](https://genvarloader.readthedocs.io/). See our
 pip install genvarloader
 ```
 
-For GPU variant windows, install the optional extra with `pip install genvarloader[gpu]` (adds `torch>=2` and `triton>=3`).
+For GPU variant windows and haplotypes, install the optional extra with `pip install genvarloader[gpu]` (adds `torch>=2` and `triton>=3`).
 
 A PyTorch dependency is **not** included since it may require [special instructions](https://pytorch.org/get-started/locally/). GenVarLoader parallelizes its data-loading hot paths in Rust (rayon) out of the box, with no extra dependencies required; you can tune the worker count with the `GVL_NUM_THREADS` environment variable (see the [FAQ](https://genvarloader.readthedocs.io/en/latest/faq.html)).
 
@@ -35,7 +36,8 @@ A PyTorch dependency is **not** included since it may require [special instructi
 1. Clone the repo.
 2. Assuming you have [Pixi](https://pixi.sh/latest/), install pre-commit hooks `pixi run -e dev pre-commit`. If you forget to do this, your PR will likely fail to pass CI checks.
 3. Activate and use the appropriate Pixi environment for your needs. A decent catch-all is `dev` but you might need a different environment if using a GPU.
-4. If you are developing with osx-arm64 you will need to install plink2 manually from [here](https://www.cog-genomics.org/plink/2.0/) in order to run the tests (needs plink2 to convert VCF -> PGEN).
+4. If you add or remove a public symbol, keep `docs/source/api.md` in sync with `__all__`. This check lists any exported symbol missing from the API reference: `pixi run -e dev python -c "import genvarloader as g; api=open('docs/source/api.md').read(); print('MISSING:', [n for n in g.__all__ if n not in api] or 'none')"`
+5. If you are developing with osx-arm64 you will need to install plink2 manually from [here](https://www.cog-genomics.org/plink/2.0/) in order to run the tests (needs plink2 to convert VCF -> PGEN).
 
 All the tests are designed to use pytest (sans Rust extension code) and live under `tests/`. These tests ensure the code works as intended so they must all pass before any features are merged into `main` and subsequently released. These tests will automatically run on every PR and failing tests will block PRs from being merged.
 

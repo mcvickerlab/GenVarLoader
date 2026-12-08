@@ -282,8 +282,8 @@ def test_dataset_parity(
 ):
     settings = dict(dummy_variant=dummy, unphased_union=unphased_union)
     opt = _opt(ref_mode, alt_mode, L)
-    cpu = ds.with_seqs("variant-windows", opt).with_settings(**settings)[:, :]
-    pay = ds.with_seqs("variant-windows", replace(opt, build="deferred"))
+    cpu = ds.with_seqs(opt).with_settings(**settings)[:, :]
+    pay = ds.with_seqs(replace(opt, deferred=True))
     pay = pay.with_settings(**settings)[:, :]
     out = pay.to_device(gpu_ref)
     assert isinstance(out, _FlatVariantWindows)
@@ -297,11 +297,10 @@ def test_dataset_parity(
     _assert_fields_equal(out.fields, cpu.fields, device)
 
     # Flank tokens on the plain-variants output.
-    fd = ds.with_seqs("variants").with_settings(
-        flank_length=L, token_alphabet="ACGT", unknown_token=4, **settings
-    )
-    fcpu = fd[:, :]
-    fout = fd.with_settings(flank_build="deferred")[:, :].to_device(gpu_ref)
+    fopt = gvl.VariantsOpt(flank_length=L, token_alphabet="ACGT", unknown_token=4)
+    fcpu = ds.with_seqs(fopt).with_settings(**settings)[:, :]
+    fd = ds.with_seqs(replace(fopt, deferred=True)).with_settings(**settings)
+    fout = fd[:, :].to_device(gpu_ref)
     assert isinstance(fout, _FlatVariants)
     assert fout.shape == fcpu.shape
     _assert_obj_equal(fout.flank_tokens, fcpu.flank_tokens, device, "flank_tokens")
@@ -312,8 +311,8 @@ def test_dataset_parity(
 def test_dataset_parity_index_forms(ds, gpu_ref, device, idx):
     d = ds.with_settings(dummy_variant=gvl.DummyVariant())
     opt = _opt("window", "window", 4)
-    cpu = d.with_seqs("variant-windows", opt)[idx]
-    out = d.with_seqs("variant-windows", replace(opt, build="deferred"))[idx]
+    cpu = d.with_seqs(opt)[idx]
+    out = d.with_seqs(replace(opt, deferred=True))[idx]
     out = out.to_device(gpu_ref)
     assert out.shape == cpu.shape
     for name in ("ref_window", "alt_window"):
@@ -322,17 +321,15 @@ def test_dataset_parity_index_forms(ds, gpu_ref, device, idx):
 
 
 def test_reference_mismatch_raises(ds, ref, device):
-    pay = ds.with_seqs(
-        "variant-windows", _opt("window", "window", 4, build="deferred")
-    )[:, :]
+    pay = ds.with_seqs(_opt("window", "window", 4, deferred=True))[:, :]
     other = GpuReference.from_reference(ref, device, cache=False)
     with pytest.raises(ValueError, match="contig"):
         build_windows(pay, other)
 
 
 def test_device_object_numpy_helpers_raise(ds, gpu_ref):
-    opt = _opt("window", "window", 4, build="deferred")
-    out = ds.with_seqs("variant-windows", opt)[:, :].to_device(gpu_ref)
+    opt = _opt("window", "window", 4, deferred=True)
+    out = ds.with_seqs(opt)[:, :].to_device(gpu_ref)
     with pytest.raises(TypeError):
         out.ref_window.to_ragged()
     with pytest.raises(TypeError):
@@ -350,8 +347,10 @@ def test_device_object_numpy_helpers_raise(ds, gpu_ref):
     assert out.reshape((n, 2)).ref_window.shape == (n, 2, None, None)
     assert out.reshape((n * 2, 1)).squeeze().shape == (n * 2, None)
 
-    fd = ds.with_seqs("variants").with_settings(
-        flank_length=4, token_alphabet="ACGT", unknown_token=4, flank_build="deferred"
+    fd = ds.with_seqs(
+        gvl.VariantsOpt(
+            flank_length=4, token_alphabet="ACGT", unknown_token=4, deferred=True
+        )
     )
     fout = fd[:, :].to_device(gpu_ref)
     with pytest.raises(TypeError):

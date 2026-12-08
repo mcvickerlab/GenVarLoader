@@ -135,3 +135,13 @@ def snap_dataset(source_bed, vcf_dir, reference, tmp_path_factory):
         max_jitter=2,
     )
     return gvl.Dataset.open(out, reference=reference)
+
+
+@pytest.fixture(scope="module")
+def svar3_store(vcf_and_ref, tmp_path_factory) -> Path:
+    bcf, ref = vcf_and_ref
+    from genoray import SparseVar3
+
+    out = tmp_path_factory.mktemp("svar3_write") / "store.svar3"
+    SparseVar3.from_vcf(out, bcf, reference=ref, samples=None, overwrite=True)
+    return out

@@ -327,11 +327,17 @@ def _build_reconstructor(
         case Ref() as s, Tracks() as t:
             return SeqsTracks(seqs=s, tracks=t)
         case Haps() as s, Tracks() as t:
+            if s.hap_deferred:
+                raise ValueError(
+                    "Tracks cannot be combined with a deferred/device haplotype build"
+                    " (with_seqs(HapOpt(deferred=True / device=...)))."
+                    " Disable tracks with with_tracks(False) or use with_seqs('haplotypes')."
+                )
             if s.deferred_requested:
-                raise NotImplementedError(
-                    "Tracks cannot be combined with deferred/device window builds"
-                    " (VarWindowOpt(build='deferred' / device=...) or"
-                    " with_settings(flank_build='deferred' / flank_device=...))."
+                raise ValueError(
+                    "Tracks cannot be combined with deferred/device window or"
+                    " flank-token builds (VarWindowOpt(deferred=True / device=...) or"
+                    " VariantsOpt(deferred=True / device=...))."
                     " Disable tracks with with_tracks(False) or use the eager CPU path."
                 )
             is_intervals = issubclass(t.kind, RaggedIntervals)

@@ -87,9 +87,25 @@ def chr_named_dataset(ensembl_svar2_store: Path, tmp_path_factory) -> Path:
     return out
 
 
-def test_svar2_read_normalizes_contig_naming(chr_named_dataset: Path):
+@pytest.fixture(scope="module")
+def chr_reference(tmp_path_factory) -> Path:
+    """The same sequence as the store, named ``chr1`` like the dataset's regions.
+
+    ``variants`` output needs a reference (it supplies each deletion's anchor base).
+    """
+    ref = tmp_path_factory.mktemp("svar2_contig_naming_ref") / "ref.fa"
+    ref.write_text(f">chr1\n{_REF}\n")
+    subprocess.run(["samtools", "faidx", str(ref)], check=True)
+    return ref
+
+
+def test_svar2_read_normalizes_contig_naming(
+    chr_named_dataset: Path, chr_reference: Path
+):
     """A chr-named dataset over an Ensembl-named .svar2 store must be readable."""
-    ds = gvl.Dataset.open(chr_named_dataset).with_seqs("variants")
+    ds = gvl.Dataset.open(chr_named_dataset, reference=chr_reference).with_seqs(
+        "variants"
+    )
 
     # The premise: the dataset and its store really do disagree on spelling.
     assert ds._seqs.ds_contigs == ["chr1"]
@@ -99,13 +115,17 @@ def test_svar2_read_normalizes_contig_naming(chr_named_dataset: Path):
     assert ds[0] is not None
 
 
-def test_svar2_unmapped_contig_names_both_spellings(chr_named_dataset: Path):
+def test_svar2_unmapped_contig_names_both_spellings(
+    chr_named_dataset: Path, chr_reference: Path
+):
     """A dataset contig with no store equivalent raises, naming both spellings.
 
     Resolution is lazy: an unmappable contig is only an error when that contig is
     actually queried, so building the resolution table at open must not itself raise.
     """
-    ds = gvl.Dataset.open(chr_named_dataset).with_seqs("variants")
+    ds = gvl.Dataset.open(chr_named_dataset, reference=chr_reference).with_seqs(
+        "variants"
+    )
 
     # replace() re-runs __post_init__, so the resolution table is rebuilt.
     haps = replace(ds._seqs, ds_contigs=["chrZ"])

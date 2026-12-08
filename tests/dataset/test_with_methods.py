@@ -143,6 +143,14 @@ def test_with_len_ragged_returns_ragged_dataset(base_ds):
     assert new_ds.output_length == "ragged"
 
 
+@pytest.mark.parametrize("length", [20, "ragged", "variable"])
+def test_with_len_preserves_parallel(base_ds, length):
+    """with_len keeps a non-default parallel policy."""
+    ds = base_ds.with_settings(parallel=False)
+    assert ds.parallel is False
+    assert ds.with_len(length).parallel is False
+
+
 def test_with_len_zero_raises(base_ds):
     """Output length of 0 should be rejected."""
     with pytest.raises(ValueError):

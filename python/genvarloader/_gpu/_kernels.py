@@ -10,7 +10,13 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-__all__ = ["_decode", "ref_bytes_kernel", "window_tokens_kernel"]
+__all__ = [
+    "_decode",
+    "hap_gather_kernel",
+    "ref_bytes_kernel",
+    "translate_kernel",
+    "window_tokens_kernel",
+]
 
 # ``window_tokens_kernel`` output kinds (one per output, in its meta row).
 KIND_REF_WINDOW = 0
@@ -222,3 +228,147 @@ def window_tokens_kernel(
         tok = tl.load(lut_ptr + byte.to(tl.int32), mask=live, other=0)
         tok = tl.where(dummy, unk, tok).to(tok_ty)
         tl.store(out_ptr + o0 + j, tok, mask=lane)
+
+
+@triton.jit
+def _upper_bound(x, arr_ptr, lo, hi, n_iter):
+    """Per lane, the first index in ``[lo, hi)`` whose ``arr`` value exceeds ``x``.
+
+    ``arr[lo:hi]`` must be sorted ascending, and ``n_iter`` at least
+    ``(max(hi - lo)).bit_length()`` so the search converges.
+    """
+    for _ in range(n_iter):
+        active = lo < hi
+        mid = (lo + hi) // 2
+        v = tl.load(arr_ptr + mid, mask=active, other=0)
+        go_right = active & (v <= x)
+        lo = tl.where(go_right, mid + 1, lo)
+        hi = tl.where(active & ~go_right, mid, hi)
+    return lo
+
+
+@triton.jit
+def hap_gather_kernel(
+    out_ptr,
+    row_offsets_ptr,
+    n_rows,
+    row_iter,
+    rso_ptr,
+    seg_out_ptr,
+    seg_kind_ptr,
+    seg_src_ptr,
+    seg_iter,
+    alt_ptr,
+    rc_ptr,
+    comp_ptr,
+    lut_ptr,
+    pad_char,
+    total,
+    packed_ptr,
+    runs_start_ptr,
+    runs_end_ptr,
+    runs_byte_ptr,
+    n_runs,
+    n_iter,
+    HAS_LUT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Write haplotype bytes ``out[i]`` for one ``BLOCK``-byte tile of the flat output.
+
+    One program per tile of ``[0, total)``; a tile may span many rows. Per lane
+    ``i``: binary-search ``row_offsets`` (``n_rows + 1`` entries) for the row ``r``
+    holding ``i``, take its in-row position ``j`` (mirrored to ``len - 1 - j`` when
+    ``rc[r]``), and binary-search ``seg_out`` within row ``r``'s segment CSR
+    ``rso[r]:rso[r + 1]`` for the segment ``k`` covering it. The byte is
+    ``ref[seg_src[k] + d]`` (REF, decoded from the packed reference),
+    ``alt[seg_src[k] + d]`` (ALT) or ``pad_char`` (PAD), with
+    ``d = position - seg_out[k]``. ``rc`` rows then go through ``comp`` (the CPU
+    complement table), and the token LUT is applied last when ``HAS_LUT``.
+
+    ``row_iter`` must be at least ``(n_rows + 1).bit_length()`` and ``seg_iter`` at
+    least the largest per-row segment count's ``bit_length()``.
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    i = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    lane = i < total
+
+    zero = tl.zeros_like(i)
+    r = _upper_bound(i, row_offsets_ptr, zero, zero + n_rows + 1, row_iter) - 1
+    r = tl.where(lane, r, 0)
+    r0 = tl.load(row_offsets_ptr + r, mask=lane, other=0)
+    r1 = tl.load(row_offsets_ptr + r + 1, mask=lane, other=0)
+    rc = tl.load(rc_ptr + r, mask=lane, other=0) != 0
+    j = i - r0
+    j = tl.where(rc, r1 - r0 - 1 - j, j)
+
+    s0 = tl.load(rso_ptr + r, mask=lane, other=0)
+    s1 = tl.load(rso_ptr + r + 1, mask=lane, other=0)
+    k = _upper_bound(j, seg_out_ptr, s0, s1, seg_iter) - 1
+    k = tl.where(lane & (k >= s0), k, 0)
+    kind = tl.load(seg_kind_ptr + k, mask=lane, other=2)
+    d = j - tl.load(seg_out_ptr + k, mask=lane, other=0)
+    src = tl.load(seg_src_ptr + k, mask=lane, other=0) + d
+
+    is_ref = lane & (kind == 0)
+    is_alt = lane & (kind == 1)
+    g = tl.where(is_ref, src, 0)
+    ref_b = _decode(
+        g, packed_ptr, runs_start_ptr, runs_end_ptr, runs_byte_ptr, n_runs, n_iter
+    )
+    alt_b = tl.load(alt_ptr + src, mask=is_alt, other=0)
+    byte = tl.where(is_ref, ref_b, tl.where(is_alt, alt_b, pad_char)).to(tl.uint8)
+    comp_b = tl.load(comp_ptr + byte.to(tl.int32), mask=lane & rc, other=0)
+    byte = tl.where(rc, comp_b, byte)
+    if HAS_LUT:
+        tok = tl.load(lut_ptr + byte.to(tl.int32), mask=lane, other=0)
+        tl.store(out_ptr + i, tok.to(out_ptr.dtype.element_ty), mask=lane)
+    else:
+        tl.store(out_ptr + i, byte, mask=lane)
+
+
+@triton.jit
+def _base_code(b):
+    """Map a nucleotide byte to 0..3 (A, C, G, T; case-insensitive), else -1."""
+    u = b.to(tl.int32) & 0xDF  # uppercase ASCII letters; only a/A map to 65, etc.
+    return tl.where(
+        u == 65,
+        0,
+        tl.where(u == 67, 1, tl.where(u == 71, 2, tl.where(u == 84, 3, -1))),
+    )
+
+
+@triton.jit
+def translate_kernel(
+    out_ptr,
+    seqs_ptr,
+    offsets_ptr,
+    aa_offsets_ptr,
+    rows_ptr,
+    lut_ptr,
+    n_rows,
+    n_codons_ub,
+    unk,
+    BLOCK: tl.constexpr,
+):
+    """Translate codon ``j`` of the flat output into ``out_ptr[j]``.
+
+    ``rows_ptr[j]`` is the row owning output codon ``j`` (from a search over
+    ``aa_offsets``), so every codon reads its three bytes from inside its own row.
+    Lanes at or past ``aa_offsets[n_rows]`` (the true codon count) are idle.
+    """
+    pid = tl.program_id(0)
+    j = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    total = tl.load(aa_offsets_ptr + n_rows)
+    lane = (j < n_codons_ub) & (j < total)
+    row = tl.load(rows_ptr + j, mask=lane, other=0)
+    start = tl.load(offsets_ptr + row, mask=lane, other=0)
+    a_start = tl.load(aa_offsets_ptr + row, mask=lane, other=0)
+    pos = start + 3 * (j - a_start)
+    c0 = _base_code(tl.load(seqs_ptr + pos, mask=lane, other=0))
+    c1 = _base_code(tl.load(seqs_ptr + pos + 1, mask=lane, other=0))
+    c2 = _base_code(tl.load(seqs_ptr + pos + 2, mask=lane, other=0))
+    valid = (c0 >= 0) & (c1 >= 0) & (c2 >= 0)
+    idx = tl.where(valid, 16 * c0 + 4 * c1 + c2, 0)
+    aa = tl.load(lut_ptr + idx, mask=lane, other=0)
+    aa = tl.where(valid, aa, unk).to(tl.uint8)
+    tl.store(out_ptr + j, aa, mask=lane)

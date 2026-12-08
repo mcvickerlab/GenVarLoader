@@ -37,6 +37,8 @@ class ConcatInput:
 
 
 def _backend_of(path: Path, meta: Metadata) -> str:
+    if meta.svar3_link is not None or (path / "genotypes" / "svar3_meta.json").exists():
+        return "svar3"
     if meta.svar2_link is not None:
         return "svar2"
     if meta.svar_link is not None:
@@ -100,10 +102,18 @@ def load_inputs(paths: list[Path]) -> list[ConcatInput]:
 
     Returns:
         One :class:`ConcatInput` per path, in the given order.
+
+    Raises:
+        NotImplementedError: An input is a ``.svar3``-backed dataset.
     """
     out = []
     for p in paths:
         meta = Metadata.model_validate_json((p / "metadata.json").read_text())
+        backend = _backend_of(p, meta)
+        if backend == "svar3":
+            raise NotImplementedError(
+                f"gvl.concat is not supported for SVAR3 (.svar3) datasets yet: {p}"
+            )
         bed = pl.read_ipc(p / "input_regions.arrow")
         tracks = sorted(d.name for d in (p / "intervals").glob("*") if d.is_dir())
         annot = sorted(d.name for d in (p / "annot_intervals").glob("*") if d.is_dir())
@@ -114,7 +124,7 @@ def load_inputs(paths: list[Path]) -> list[ConcatInput]:
                 bed=bed,
                 n_regions=meta.n_regions,
                 n_samples=len(meta.samples),
-                backend=_backend_of(p, meta),
+                backend=backend,
                 tracks=tracks,
                 annot_tracks=annot,
                 has_dosages=_has_dosages(p, meta),

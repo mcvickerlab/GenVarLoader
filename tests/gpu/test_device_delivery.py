@@ -55,8 +55,8 @@ def _assert_flank_equal(out, cpu, device):
 
 
 def _flank_ds(ds, **kw):
-    return ds.with_seqs("variants").with_settings(
-        flank_length=4, token_alphabet="ACGT", unknown_token=4, **kw
+    return ds.with_seqs(
+        gvl.VariantsOpt(flank_length=4, token_alphabet="ACGT", unknown_token=4, **kw)
     )
 
 
@@ -73,19 +73,19 @@ def _batch_indices(ds, i, batch_size):
 
 def test_direct_getitem_device(ds, device):
     opt = _opt("window", "window", 4)
-    cpu = ds.with_seqs("variant-windows", opt)[:, :]
-    out = ds.with_seqs("variant-windows", replace(opt, device=device))[:, :]
+    cpu = ds.with_seqs(opt)[:, :]
+    out = ds.with_seqs(replace(opt, device=device))[:, :]
     _assert_windows_equal(out, cpu, device)
 
     fcpu = _flank_ds(ds)[:, :]
-    fout = _flank_ds(ds, flank_device=device)[:, :]
+    fout = _flank_ds(ds, device=device)[:, :]
     _assert_flank_equal(fout, fcpu, device)
 
 
 def test_dataloader_device_workers(ds, device):
     opt = _opt("allele", "window", 4)
-    eager = ds.with_seqs("variant-windows", opt)
-    dev = ds.with_seqs("variant-windows", replace(opt, device=device))
+    eager = ds.with_seqs(opt)
+    dev = ds.with_seqs(replace(opt, device=device))
     dl = dev.to_dataloader(batch_size=2, num_workers=2, transform=_check_payload)
     assert isinstance(dl, DeviceDataLoader)
     assert len(dl) == len(dl.loader) == -(-len(ds) // 2)
@@ -106,7 +106,7 @@ def test_dataloader_device_workers(ds, device):
 
 def test_dataloader_device_flank_tokens(ds, device):
     eager = _flank_ds(ds)
-    dev = _flank_ds(ds, flank_device=device)
+    dev = _flank_ds(ds, device=device)
     dl = dev.to_dataloader(batch_size=2, num_workers=2, transform=_check_payload)
     n = 0
     for i, batch in enumerate(dl):
@@ -124,8 +124,8 @@ def test_dataloader_device_flank_tokens(ds, device):
 
 
 def test_device_dataloader_nested_batches(ds, device):
-    opt = _opt("window", "window", 4, build="deferred")
-    pay = ds.with_seqs("variant-windows", opt)[:2, 0]
+    opt = _opt("window", "window", 4, deferred=True)
+    pay = ds.with_seqs(opt)[:2, 0]
     gref = get_gpu_reference(ds.reference, device)
     Batch = namedtuple("Batch", ["x", "i"])
     batches = [pay, (pay, 1), [1, pay], {"a": pay, "b": "x"}, Batch(pay, 2)]
@@ -154,29 +154,29 @@ class _Wrap(td.Dataset):
 
 
 def test_device_in_worker_raises(ds, device):
-    dev = ds.with_seqs("variant-windows", _opt("window", "window", 4, device=device))
+    dev = ds.with_seqs(_opt("window", "window", 4, device=device))
     dl = td.DataLoader(_Wrap(dev), batch_size=None, num_workers=1)
-    with pytest.raises(RuntimeError, match='build="deferred"'):
+    with pytest.raises(RuntimeError, match=r"deferred=True"):
         next(iter(dl))
-    fdev = _flank_ds(ds, flank_device=device)
+    fdev = _flank_ds(ds, device=device)
     dl = td.DataLoader(_Wrap(fdev), batch_size=None, num_workers=1)
-    with pytest.raises(RuntimeError, match='build="deferred"'):
+    with pytest.raises(RuntimeError, match=r"deferred=True"):
         next(iter(dl))
 
 
 @pytest.mark.parametrize("mode", ["buffered", "double_buffered"])
 def test_buffered_modes_raise(ds, device, mode):
     opt = _opt("window", "window", 4)
-    eager = ds.with_seqs("variant-windows", opt)
-    with pytest.raises(NotImplementedError):
+    eager = ds.with_seqs(opt)
+    with pytest.raises(ValueError, match="mode="):
         eager.to_dataloader(mode=mode, device=device)
     for d in (
-        ds.with_seqs("variant-windows", replace(opt, device=device)),
-        ds.with_seqs("variant-windows", replace(opt, build="deferred")),
-        _flank_ds(ds, flank_device=device),
-        _flank_ds(ds, flank_build="deferred"),
+        ds.with_seqs(replace(opt, device=device)),
+        ds.with_seqs(replace(opt, deferred=True)),
+        _flank_ds(ds, device=device),
+        _flank_ds(ds, deferred=True),
     ):
-        with pytest.raises(NotImplementedError):
+        with pytest.raises(ValueError, match="mode="):
             d.to_dataloader(mode=mode)
 
 
@@ -239,24 +239,25 @@ def test_rc_neg_device_parity(ds, device):
     """Under rc_neg the device build equals the eager CPU output (windows + flank tokens)."""
     d = ds.with_settings(rc_neg=True)
     opt = _opt("allele", "allele", 4)
-    cpu = d.with_seqs("variant-windows", opt)[:, :]
-    out = d.with_seqs("variant-windows", replace(opt, device=device))[:, :]
+    cpu = d.with_seqs(opt)[:, :]
+    out = d.with_seqs(replace(opt, device=device))[:, :]
     _assert_windows_equal(out, cpu, device)
     gref = get_gpu_reference(ds.reference, device)
-    pay = d.with_seqs("variant-windows", replace(opt, build="deferred"))[:, :]
+    pay = d.with_seqs(replace(opt, deferred=True))[:, :]
     _assert_windows_equal(pay.to_device(gref), cpu, device)
     wopt = _opt("window", "window", 4)
-    wcpu = d.with_seqs("variant-windows", wopt)[:, :]
-    wout = d.with_seqs("variant-windows", replace(wopt, device=device))[:, :]
+    wcpu = d.with_seqs(wopt)[:, :]
+    wout = d.with_seqs(replace(wopt, device=device))[:, :]
     _assert_windows_equal(wout, wcpu, device)
 
-    fd = _flank_ds(ds, rc_neg=True)
+    fd = _flank_ds(ds).with_settings(rc_neg=True)
     fcpu = fd[:, :]
     # The fixture has '-' strand regions, so rc_neg must actually change alleles.
-    plain = _flank_ds(ds, rc_neg=False)[:, :]
+    plain = _flank_ds(ds).with_settings(rc_neg=False)[:, :]
     assert not np.array_equal(
         fcpu.fields["alt"].byte_data, plain.fields["alt"].byte_data
     )
-    _assert_flank_equal(fd.with_settings(flank_device=device)[:, :], fcpu, device)
-    fpay = fd.with_settings(flank_build="deferred")[:, :]
+    fdev = _flank_ds(ds, device=device).with_settings(rc_neg=True)
+    _assert_flank_equal(fdev[:, :], fcpu, device)
+    fpay = _flank_ds(ds, deferred=True).with_settings(rc_neg=True)[:, :]
     _assert_flank_equal(fpay.to_device(gref), fcpu, device)
