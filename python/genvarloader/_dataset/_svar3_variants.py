@@ -71,15 +71,12 @@ def svar3_variants_flat(
         flank tokens (``VariantsOpt(deferred=True / device=...)``).
 
     Raises:
-        ValueError: ``min_af``/``max_af`` is set, or haplotype-source flank
-            tokens are requested (not supported on SVAR3 yet).
+        ValueError: ``min_af``/``max_af`` is set.
     """
-    from ._svar3_haps import _BUILTIN_VAR_FIELDS, _unsupported
+    from ._svar3_haps import _BUILTIN_VAR_FIELDS
 
     haps._guard_unsupported(variants=True)
     want_flank = bool(haps.flank_length) and haps.token_lut is not None
-    if want_flank and haps.flank_source == "haplotype":
-        _unsupported("VariantsOpt(flank_source='haplotype')")
     ref = haps.reference
     assert ref is not None, "SVAR3 variants need a reference"
 
@@ -119,6 +116,7 @@ def svar3_variants_flat(
         if build_flank
         else np.zeros(1, np.int64),
         ref.pad_char,
+        want_flank and haps.flank_source == "haplotype",  # hap_flanks
     )
 
     shape: tuple[int | None, ...] = (b, eff_P, None)
@@ -186,16 +184,14 @@ def svar3_variant_windows_flat(
         ``unphased_union``).
 
     Raises:
-        ValueError: ``min_af``/``max_af`` is set, haplotype-source flanks or
-            deferred/device output is requested (not supported on SVAR3 yet).
+        ValueError: ``min_af``/``max_af`` is set, or deferred/device output is
+            requested (not supported on SVAR3 yet).
     """
     from ._svar3_haps import _BUILTIN_VAR_FIELDS, _unsupported
 
     haps._guard_unsupported(variants=True)
     opt = haps.window_opt
     assert opt is not None and haps.token_lut is not None
-    if opt.flank_source == "haplotype":
-        _unsupported("VarWindowOpt(flank_source='haplotype')")
     if opt.on_device:
         _unsupported("VarWindowOpt(deferred=True / device=...)")
     ref = haps.reference
@@ -231,7 +227,7 @@ def svar3_variant_windows_flat(
         np.ascontiguousarray(ref.reference, np.uint8),
         np.ascontiguousarray(ref.offsets, np.int64),
         ref.pad_char,
-        False,  # hap_flanks
+        opt.flank_source == "haplotype",  # hap_flanks
     )
     shape: tuple[int | None, ...] = (b, g.eff_P, None)
     fields: dict[str, Any] = {

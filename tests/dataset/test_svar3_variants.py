@@ -1010,15 +1010,6 @@ def test_svar3_variants_deferred_flank_payload_matches_svar1(
         assert _to_lists(_FlatVariants(b.fields)) == _to_lists(_FlatVariants(a.fields))
 
 
-def test_svar3_variants_haplotype_flanks_raise(written, stores, src):
-    _, ref = src
-    ds = _flank_view(
-        _svar3("from_svar3", written, stores, ref), True, flank_source="haplotype"
-    )
-    with pytest.raises(ValueError, match="not supported for SVAR3"):
-        ds[0, 0]
-
-
 @pytest.mark.parametrize("which", ["written", "from_svar3"])
 def test_svar3_variants_deferred_flanks_require_flat(written, stores, src, which):
     """Deferred/device flank tokens need flat output, as on SVAR1."""
