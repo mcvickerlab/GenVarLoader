@@ -378,6 +378,9 @@ def anchor_empty_deletions(
     Returns:
         ``(alt, alt_off)`` with the anchor bytes inserted; the inputs are returned
         unchanged when no ALT is an empty deletion.
+
+    Raises:
+        ValueError: An empty deletion's ``pos`` is outside ``ref_``.
     """
     lens = np.diff(alt_off)
     mask = (lens == 0) & (ilen < 0)
@@ -386,8 +389,13 @@ def anchor_empty_deletions(
     new_off = lengths_to_offsets(lens + mask, np.int64)
     new_alt = np.empty(int(new_off[-1]), np.uint8)
     anchor_at = new_off[:-1][mask]
-    last = len(ref_) - 1
-    new_alt[anchor_at] = ref_[np.minimum(pos[mask].astype(np.int64), last)]
+    at = pos[mask].astype(np.int64)
+    if (at < 0).any() or (at >= len(ref_)).any():
+        raise ValueError(
+            "A deletion's anchor position is outside the reference contig; is the"
+            " reference the one the variants were called against?"
+        )
+    new_alt[anchor_at] = ref_[at]
     keep = np.ones(len(new_alt), np.bool_)
     keep[anchor_at] = False
     new_alt[keep] = alt

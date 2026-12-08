@@ -386,7 +386,7 @@ def test_svar2_flat_variants_jitter_guard_raises(tmp_path, svar2_fixture, _src):
         overwrite=True,
     )
     ds = gvl.Dataset.open(d, reference=ref)
-    with pytest.raises(NotImplementedError, match="right-clip"):
+    with pytest.raises(ValueError, match="right-clip"):
         _flat_variants(ds)
 
 
@@ -1114,7 +1114,7 @@ def test_svar2_variants_jitter_guard_raises(tmp_path, svar2_fixture, _src):
         overwrite=True,
     )
     ds = gvl.Dataset.open(d, reference=ref)
-    with pytest.raises(NotImplementedError, match="right-clip"):
+    with pytest.raises(ValueError, match="right-clip"):
         ds.with_seqs("variants")[:, :]
 
 
@@ -1540,7 +1540,7 @@ def test_svar2_variant_windows_jitter_guard(tmp_path, svar2_fixture, _src):
         overwrite=True,
     )
     ds = gvl.Dataset.open(d, reference=ref).with_output_format("flat")
-    with pytest.raises(NotImplementedError, match="right-clip"):
+    with pytest.raises(ValueError, match="right-clip"):
         ds.with_seqs("variant-windows", _WIN_OPT)[:, :]
 
 
@@ -1589,3 +1589,105 @@ def test_svar2_variants_require_reference(tmp_path, bed, svar2_fixture):
         )
     with pytest.raises(ValueError, match="reference="):
         ds[:, :]
+
+
+_REF_FIELDS = ["alt", "ilen", "start", "ref"]
+
+
+def _leaves(x):
+    return [x] if isinstance(x, (bytes, int)) else [y for z in x for y in _leaves(z)]
+
+
+def test_svar2_ref_var_field(tmp_path, bed, svar_fixture, svar2_fixture, _src):
+    """``ref`` is advertised and equals ``reference[start : start + 1 + max(-ilen, 0)]``.
+
+    Both flat and ragged output; also equals SVAR1's ``ref`` where it offers one.
+    """
+    _bcf, ref = _src
+    ds1, ds2 = _open_pair(tmp_path, bed, svar_fixture, svar2_fixture, ref)
+    assert "ref" in ds2.available_var_fields
+    seq = _REF.encode()
+
+    f = ds2.with_seqs("variants").with_output_format("flat")
+    f = f.with_settings(var_fields=_REF_FIELDS)[:, :]
+    refs = _alt_rows(f.fields["ref"])
+    starts = np.asarray(f.fields["start"].data).tolist()
+    ilens = np.asarray(f.fields["ilen"].data).tolist()
+    assert len(refs) == len(starts) > 0
+    for r, s, i in zip(refs, starts, ilens, strict=True):
+        assert r == seq[s : s + 1 + max(-i, 0)], (s, i, r)
+
+    rg = ds2.with_seqs("variants").with_settings(var_fields=_REF_FIELDS)[:, :]
+    assert _leaves(rg.ref.to_chars().to_packed().to_ak().to_list()) == refs
+
+    if "ref" in ds1.available_var_fields:
+        f1 = ds1.with_seqs("variants").with_output_format("flat")
+        f1 = f1.with_settings(var_fields=_REF_FIELDS)[:, :]
+        assert refs == _alt_rows(f1.fields["ref"])
+
+
+def test_svar2_ref_var_field_requires_reference(tmp_path, bed, svar2_fixture):
+    """Requesting ``ref`` without a reference raises, naming ``reference=``."""
+    from genoray import SparseVar2
+
+    d = tmp_path / "d.gvl"
+    gvl.write(d, bed, variants=SparseVar2(svar2_fixture), samples=None, overwrite=True)
+    with pytest.raises(ValueError, match="reference="):
+        gvl.Dataset.open(d, var_fields=["alt", "ref"])
+    ds = gvl.Dataset.open(d)
+    with pytest.raises(ValueError, match="reference="):
+        ds.with_settings(var_fields=_REF_FIELDS)
+
+
+def test_svar2_ref_var_field_multicontig(tmp_path, svar2_fixture2, _src2):
+    """Interleaved contigs: each variant's ``ref`` comes from its own contig."""
+    from genoray import SparseVar2
+
+    _bcf, ref = _src2
+    bed = pl.DataFrame(
+        {
+            "chrom": ["chr2", "chr1", "chr2", "chr1"],
+            "chromStart": [0, 0, 10, 5],
+            "chromEnd": [40, 40, 40, 20],
+        }
+    )
+    d = tmp_path / "mc.gvl"
+    gvl.write(d, bed, variants=SparseVar2(svar2_fixture2), samples=None, overwrite=True)
+    ds = gvl.Dataset.open(d, reference=ref)
+    f = ds.with_seqs("variants").with_output_format("flat")
+    f = f.with_settings(var_fields=_REF_FIELDS)[:, :]
+    refs = _alt_rows(f.fields["ref"])
+    starts = np.asarray(f.fields["start"].data).tolist()
+    ilens = np.asarray(f.fields["ilen"].data).tolist()
+    seqs = {"chr1": _REF.encode(), "chr2": _REF2.encode()}
+    n_row = np.diff(np.asarray(f.fields["start"].offsets))
+    assert len(refs) > 0
+    reg_chrom = [seqs[c] for c in ds.regions["chrom"].to_list()]
+    var_region = np.repeat(np.arange(len(n_row)) // (ds.n_samples * f.shape[1]), n_row)
+    for r, s, i, vr in zip(refs, starts, ilens, var_region, strict=True):
+        assert r == reg_chrom[vr][s : s + 1 + max(-i, 0)]
+
+
+def test_svar2_ref_payload_upper_bound(
+    tmp_path, bed, svar_fixture, svar2_fixture, _src
+):
+    """The byte estimate covers the ``ref`` field and the anchored deletion ALT."""
+    _bcf, ref = _src
+    _, ds2 = _open_pair(tmp_path, bed, svar_fixture, svar2_fixture, ref)
+    ds2 = ds2.with_seqs("variants").with_settings(var_fields=_REF_FIELDS)
+    est = ds2._output_bytes_per_instance()
+    f = ds2.with_output_format("flat")[:, :]
+    off = np.asarray(f.fields["start"].offsets)
+    per_var = np.array(
+        [
+            len(a) + len(r) + 8
+            for a, r in zip(
+                _alt_rows(f.fields["alt"]), _alt_rows(f.fields["ref"]), strict=True
+            )
+        ],
+        np.int64,
+    )
+    csum = np.concatenate([[0], np.cumsum(per_var)])
+    row_bytes = csum[off[1:]] - csum[off[:-1]]
+    inst = row_bytes.reshape(-1, f.shape[1]).sum(-1)
+    assert (np.asarray(est).reshape(-1) >= inst).all()

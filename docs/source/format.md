@@ -200,12 +200,13 @@ A `.svar2`-backed dataset supports all four output modes (`haplotypes`, `variant
 `"variants"` output supports both output formats: ragged `RaggedVariants` and flat
 `FlatVariants` (`with_output_format("flat")`) with the ride-along `flank_tokens`, and both honor
 `dummy_variant`. Flat `FlatVariants` match `.svar` field for field (`alt`, `start`, `ilen` when
-requested, store fields, `flank_tokens`) except the pure-deletion ALT bytes below.
+requested, `ref`, store fields, `flank_tokens`); a pure deletion's ALT is its anchor base on both (below).
 Haplotype and `variants` output also support splicing, `var_filter="exonic"`, and
 automatic reverse-complementation for negative-strand regions. Spliced
 `RaggedVariants` are returned as complete `(transcript, sample, phase, ~variants)`
 cells.
-The following combinations are Phase-1 scope and raise `NotImplementedError` (or, for
+The following combinations are Phase-1 scope and raise an error (`ValueError`, except
+`NotImplementedError` for `annotated` haplotypes and haplotype-realigned tracks, or, for
 `extend_to_length`, at write time) instead of silently mis-computing:
 
 - Splicing with `variant-windows` or haplotype-realigned tracks.

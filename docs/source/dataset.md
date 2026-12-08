@@ -188,10 +188,12 @@ For a BCF/PGEN/`.svar`-backed dataset the available fields are the built-ins (`a
 `ref`, `ilen`, `dosage`) plus any per-variant INFO columns or per-call FORMAT fields the source
 carries.
 
-For a **`.svar2`-backed** dataset, `available_var_fields` is narrower:
-`["alt", "ilen", "start"]` plus whichever scalar-numeric INFO/FORMAT fields the `.svar2` store was
-written with (via `genoray.SparseVar2.from_vcf(info_fields=[...], format_fields=[...])`) —
-**`"ref"` and `"dosage"` are not valid `var_fields` for `.svar2` and requesting either raises**.
+For a **`.svar2`-backed** dataset, `available_var_fields` is
+`["alt", "ilen", "start", "ref"]` plus whichever scalar-numeric INFO/FORMAT fields the `.svar2` store was
+written with (via `genoray.SparseVar2.from_vcf(info_fields=[...], format_fields=[...])`). `"ref"` is read
+from the reference (`reference[start : start + 1 + max(-ilen, 0)]`), so it needs `reference=` like all
+`.svar2` variants output (`ValueError` naming `reference=` otherwise). `"dosage"` is not a valid
+`var_fields` entry for `.svar2` and requesting it raises.
 
 For a **`.svar3`-backed** dataset, `available_var_fields` is `["alt", "ilen", "start", "ref"]`
 followed by the store's INFO/FORMAT fields, in store order; `ref` is read from the reference FASTA
