@@ -176,7 +176,7 @@ def write_and_log(out_dir, extra: dict | None = None) -> dict:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "system_info.json"
-    out_path.write_text(json.dumps(info, indent=2, default=str))
+    out_path.write_text(json.dumps(info, indent=2, default=str) + "\n")
 
     print("System info:")
     for k in (

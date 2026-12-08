@@ -193,9 +193,8 @@ def _assert_flat_variants_parity(f1, f2, del_starts: set[int]) -> int:
 
     Every field but ``alt`` is byte-identical (data, offsets, shape, dtype), and so
     are ``flank_tokens``. ``alt`` has identical per-row variant offsets and
-    identical bytes except the documented bare-ALT convention: an svar2 pure
-    deletion has ``alt == b""`` where ``.svar`` keeps the 1-byte VCF anchor.
-    Returns the number of deletions compared under that convention.
+    identical bytes, including the 1-byte anchor of a pure deletion (svar2 reads
+    it from the reference). Returns the number of deletions compared.
     """
     assert isinstance(f1, gvl.FlatVariants)
     assert isinstance(f2, gvl.FlatVariants), type(f2)
@@ -210,7 +209,7 @@ def _assert_flat_variants_parity(f1, f2, del_starts: set[int]) -> int:
     n_del = 0
     for s, r1, r2 in zip(starts, _alt_rows(a1), _alt_rows(a2), strict=True):
         if s in del_starts:
-            assert len(r1) == 1 and r2 == b"", (s, r1, r2)
+            assert len(r1) == 1 and r1 == r2, (s, r1, r2)
             n_del += 1
         else:
             assert r1 == r2, (s, r1, r2)
@@ -387,7 +386,7 @@ def test_svar2_flat_variants_jitter_guard_raises(tmp_path, svar2_fixture, _src):
         overwrite=True,
     )
     ds = gvl.Dataset.open(d, reference=ref)
-    with pytest.raises(NotImplementedError, match="right-clip"):
+    with pytest.raises(ValueError, match="right-clip"):
         _flat_variants(ds)
 
 
@@ -1001,9 +1000,25 @@ def test_svar2_variants_match_svar2_oracle(
 
     _assert_ragged_equal(b.start.to_packed(), oracle.start.to_packed(), "start")
     _assert_ragged_equal(b.ilen.to_packed(), oracle.ilen.to_packed(), "ilen")
-    _assert_ragged_equal(
-        b.alt.to_chars().to_packed(), oracle.alt.to_chars().to_packed(), "alt"
-    )
+    # The oracle is the raw SVAR2 decode, whose pure-deletion ALT is empty; ours
+    # carries the anchor base (reference[start]) instead.
+    seq = _REF.encode()
+
+    def leaves(x):
+        return [x] if isinstance(x, (bytes, int)) else [y for z in x for y in leaves(z)]
+
+    ours = leaves(b.alt.to_chars().to_packed().to_ak().to_list())
+    raw = leaves(oracle.alt.to_chars().to_packed().to_ak().to_list())
+    starts = leaves(b.start.to_packed().to_ak().to_list())
+    assert len(ours) == len(raw) == len(starts)
+    n_del = 0
+    for o, r, st in zip(ours, raw, starts, strict=True):
+        if len(r) == 0:
+            assert o == seq[st : st + 1], (st, o)
+            n_del += 1
+        else:
+            assert o == r, (st, o, r)
+    assert n_del > 0
 
 
 # --------------------------------------------------------------------------
@@ -1014,7 +1029,7 @@ def test_svar2_variants_match_svar2_oracle(
 
 
 def test_svar2_min_af_guard_raises_open(tmp_path, bed, svar2_fixture, _src):
-    """Dataset.open(min_af=...) must reach the NotImplementedError guard.
+    """Dataset.open(min_af=...) must reach the ValueError guard.
 
     Regression for the bug where _build_seqs dropped min_af/max_af for svar2,
     leaving Svar2Haps.min_af=None so the guard never fired.
@@ -1024,8 +1039,9 @@ def test_svar2_min_af_guard_raises_open(tmp_path, bed, svar2_fixture, _src):
     _bcf, ref = _src
     d = tmp_path / "d.gvl"
     gvl.write(d, bed, variants=SparseVar2(svar2_fixture), samples=None, overwrite=True)
-    ds = gvl.Dataset.open(d, reference=ref, min_af=0.05)
-    with pytest.raises(NotImplementedError, match="min_af"):
+    with pytest.warns(DeprecationWarning, match="min_af/max_af"):
+        ds = gvl.Dataset.open(d, reference=ref, min_af=0.05)
+    with pytest.raises(ValueError, match="min_af.*filter the VCF"):
         ds.with_seqs("haplotypes")[:, :]
 
 
@@ -1036,8 +1052,9 @@ def test_svar2_min_af_guard_raises_with_settings(tmp_path, bed, svar2_fixture, _
     _bcf, ref = _src
     d = tmp_path / "d.gvl"
     gvl.write(d, bed, variants=SparseVar2(svar2_fixture), samples=None, overwrite=True)
-    ds = gvl.Dataset.open(d, reference=ref).with_settings(min_af=0.05)
-    with pytest.raises(NotImplementedError, match="min_af"):
+    with pytest.warns(DeprecationWarning, match="min_af/max_af"):
+        ds = gvl.Dataset.open(d, reference=ref).with_settings(min_af=0.05)
+    with pytest.raises(ValueError, match="min_af.*filter the VCF"):
         ds.with_seqs("haplotypes")[:, :]
 
 
@@ -1097,7 +1114,7 @@ def test_svar2_variants_jitter_guard_raises(tmp_path, svar2_fixture, _src):
         overwrite=True,
     )
     ds = gvl.Dataset.open(d, reference=ref)
-    with pytest.raises(NotImplementedError, match="right-clip"):
+    with pytest.raises(ValueError, match="right-clip"):
         ds.with_seqs("variants")[:, :]
 
 
@@ -1280,8 +1297,7 @@ def test_svar2_variant_windows_alt_window_decomposition(
 ):
     """alt_window[j] == ref_window[j][:L] + tokenize(alt_j) + ref_window[j][-L:].
 
-    A pure deletion's bare ALT is empty on svar2, so its alt window carries the
-    anchor base instead, which is the first base of the ref span
+    A pure deletion's ALT is its anchor base, the first base of the ref span
     (``ref_window[j][L]``). Uses only svar2's own outputs; ref_window and
     alt_window are separately pinned to SVAR1."""
     _bcf, ref = _src
@@ -1315,10 +1331,13 @@ def test_svar2_variant_windows_alt_window_decomposition(
         rj = rd[rso[j] : rso[j + 1]]
         aj = ad[aso[j] : aso[j + 1]]
         bj = bd[bso[j] : bso[j + 1]]
-        allele = rj[L : L + 1] if len(bj) == 0 else bj  # re-anchored pure DEL
+        allele = bj
+        if len(rj) > 2 * L + 1:  # deletion: ALT is the anchor base
+            assert np.array_equal(bj, rj[L : L + 1]), f"anchor variant {j}"
         expected = np.concatenate([rj[:L], allele, rj[len(rj) - L :]])
         assert np.array_equal(aj, expected), f"alt_window variant {j} mismatch"
-    assert (np.diff(bso) == 0).any(), "fixture must exercise an empty-ALT pure DEL"
+    assert (np.diff(rso) > 2 * L + 1).any(), "fixture must exercise a pure DEL"
+    assert (np.diff(bso) > 0).all(), "no variant may have an empty ALT"
 
 
 def test_svar2_variant_windows_bare_alt_tokenizes_variants_alt(
@@ -1521,5 +1540,154 @@ def test_svar2_variant_windows_jitter_guard(tmp_path, svar2_fixture, _src):
         overwrite=True,
     )
     ds = gvl.Dataset.open(d, reference=ref).with_output_format("flat")
-    with pytest.raises(NotImplementedError, match="right-clip"):
+    with pytest.raises(ValueError, match="right-clip"):
         ds.with_seqs("variant-windows", _WIN_OPT)[:, :]
+
+
+# --------------------------------------------------------------------------
+# D2: a deletion always carries its anchor base; variants need a reference.
+# --------------------------------------------------------------------------
+
+
+def test_svar2_deletion_alt_is_anchor_base(
+    tmp_path, bed, svar_fixture, svar2_fixture, _src
+):
+    """Every SVAR2 pure-deletion ALT is ``reference[start]`` == SVAR1's anchor ALT."""
+    _bcf, ref = _src
+    ds1, ds2 = _open_pair(tmp_path, bed, svar_fixture, svar2_fixture, ref)
+    f1, f2 = _flat_variants(ds1), _flat_variants(ds2)
+    a1, a2 = _alt_rows(f1.fields["alt"]), _alt_rows(f2.fields["alt"])
+    st = np.asarray(f2.fields["start"].data).tolist()
+    il = np.asarray(f2.fields["ilen"].data).tolist()
+    assert len(a1) == len(a2) == len(st) == len(il)
+    seq = _REF.encode()
+    n_del = 0
+    for x1, x2, s, i in zip(a1, a2, st, il, strict=True):
+        if i < 0 and len(x1) == 1:
+            assert x2 == seq[s : s + 1], (s, i, x2)
+            n_del += 1
+        assert x1 == x2, (s, i, x1, x2)
+    assert n_del > 0
+    # The ragged output carries it too.
+    r = ds2.with_seqs("variants")[:, :]
+    ragged_alts = r.alt.to_chars().to_packed().to_ak().to_list()
+    assert "b''" not in str(ragged_alts)
+
+
+def test_svar2_variants_require_reference(tmp_path, bed, svar2_fixture):
+    """Opening without a reference works; variants output raises naming ``reference=``."""
+    from genoray import SparseVar2
+
+    d = tmp_path / "d.gvl"
+    gvl.write(d, bed, variants=SparseVar2(svar2_fixture), samples=None, overwrite=True)
+    ds = gvl.Dataset.open(d)
+    with pytest.raises(ValueError, match="reference="):
+        ds.with_seqs("variants")
+    with pytest.raises(ValueError, match="reference="):
+        ds.with_seqs(
+            gvl.VariantsOpt(flank_length=2, token_alphabet="ACGT", unknown_token=4)
+        )
+    with pytest.raises(ValueError, match="reference="):
+        ds[:, :]
+
+
+_REF_FIELDS = ["alt", "ilen", "start", "ref"]
+
+
+def _leaves(x):
+    return [x] if isinstance(x, (bytes, int)) else [y for z in x for y in _leaves(z)]
+
+
+def test_svar2_ref_var_field(tmp_path, bed, svar_fixture, svar2_fixture, _src):
+    """``ref`` is advertised and equals ``reference[start : start + 1 + max(-ilen, 0)]``.
+
+    Both flat and ragged output; also equals SVAR1's ``ref`` where it offers one.
+    """
+    _bcf, ref = _src
+    ds1, ds2 = _open_pair(tmp_path, bed, svar_fixture, svar2_fixture, ref)
+    assert "ref" in ds2.available_var_fields
+    seq = _REF.encode()
+
+    f = ds2.with_seqs("variants").with_output_format("flat")
+    f = f.with_settings(var_fields=_REF_FIELDS)[:, :]
+    refs = _alt_rows(f.fields["ref"])
+    starts = np.asarray(f.fields["start"].data).tolist()
+    ilens = np.asarray(f.fields["ilen"].data).tolist()
+    assert len(refs) == len(starts) > 0
+    for r, s, i in zip(refs, starts, ilens, strict=True):
+        assert r == seq[s : s + 1 + max(-i, 0)], (s, i, r)
+
+    rg = ds2.with_seqs("variants").with_settings(var_fields=_REF_FIELDS)[:, :]
+    assert _leaves(rg.ref.to_chars().to_packed().to_ak().to_list()) == refs
+
+    if "ref" in ds1.available_var_fields:
+        f1 = ds1.with_seqs("variants").with_output_format("flat")
+        f1 = f1.with_settings(var_fields=_REF_FIELDS)[:, :]
+        assert refs == _alt_rows(f1.fields["ref"])
+
+
+def test_svar2_ref_var_field_requires_reference(tmp_path, bed, svar2_fixture):
+    """Requesting ``ref`` without a reference raises, naming ``reference=``."""
+    from genoray import SparseVar2
+
+    d = tmp_path / "d.gvl"
+    gvl.write(d, bed, variants=SparseVar2(svar2_fixture), samples=None, overwrite=True)
+    with pytest.raises(ValueError, match="reference="):
+        gvl.Dataset.open(d, var_fields=["alt", "ref"])
+    ds = gvl.Dataset.open(d)
+    with pytest.raises(ValueError, match="reference="):
+        ds.with_settings(var_fields=_REF_FIELDS)
+
+
+def test_svar2_ref_var_field_multicontig(tmp_path, svar2_fixture2, _src2):
+    """Interleaved contigs: each variant's ``ref`` comes from its own contig."""
+    from genoray import SparseVar2
+
+    _bcf, ref = _src2
+    bed = pl.DataFrame(
+        {
+            "chrom": ["chr2", "chr1", "chr2", "chr1"],
+            "chromStart": [0, 0, 10, 5],
+            "chromEnd": [40, 40, 40, 20],
+        }
+    )
+    d = tmp_path / "mc.gvl"
+    gvl.write(d, bed, variants=SparseVar2(svar2_fixture2), samples=None, overwrite=True)
+    ds = gvl.Dataset.open(d, reference=ref)
+    f = ds.with_seqs("variants").with_output_format("flat")
+    f = f.with_settings(var_fields=_REF_FIELDS)[:, :]
+    refs = _alt_rows(f.fields["ref"])
+    starts = np.asarray(f.fields["start"].data).tolist()
+    ilens = np.asarray(f.fields["ilen"].data).tolist()
+    seqs = {"chr1": _REF.encode(), "chr2": _REF2.encode()}
+    n_row = np.diff(np.asarray(f.fields["start"].offsets))
+    assert len(refs) > 0
+    reg_chrom = [seqs[c] for c in ds.regions["chrom"].to_list()]
+    var_region = np.repeat(np.arange(len(n_row)) // (ds.n_samples * f.shape[1]), n_row)
+    for r, s, i, vr in zip(refs, starts, ilens, var_region, strict=True):
+        assert r == reg_chrom[vr][s : s + 1 + max(-i, 0)]
+
+
+def test_svar2_ref_payload_upper_bound(
+    tmp_path, bed, svar_fixture, svar2_fixture, _src
+):
+    """The byte estimate covers the ``ref`` field and the anchored deletion ALT."""
+    _bcf, ref = _src
+    _, ds2 = _open_pair(tmp_path, bed, svar_fixture, svar2_fixture, ref)
+    ds2 = ds2.with_seqs("variants").with_settings(var_fields=_REF_FIELDS)
+    est = ds2._output_bytes_per_instance()
+    f = ds2.with_output_format("flat")[:, :]
+    off = np.asarray(f.fields["start"].offsets)
+    per_var = np.array(
+        [
+            len(a) + len(r) + 8
+            for a, r in zip(
+                _alt_rows(f.fields["alt"]), _alt_rows(f.fields["ref"]), strict=True
+            )
+        ],
+        np.int64,
+    )
+    csum = np.concatenate([[0], np.cumsum(per_var)])
+    row_bytes = csum[off[1:]] - csum[off[:-1]]
+    inst = row_bytes.reshape(-1, f.shape[1]).sum(-1)
+    assert (np.asarray(est).reshape(-1) >= inst).all()

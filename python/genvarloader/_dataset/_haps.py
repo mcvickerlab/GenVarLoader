@@ -307,6 +307,12 @@ class Haps(Reconstructor[_H], ABC):
     """Number of reference flank bases on each side for flank/window tokenization. ``0``/``None`` disables."""
     flank_source: Literal["reference", "haplotype"] = "reference"
     """Source of ride-along ``flank_tokens`` bases: the reference, or the sample's haplotype (other ALTs in the row applied)."""
+    flank_deferred: bool = False
+    """Ride-along ``flank_tokens`` are deferred: ``ds[...]`` returns a CPU ``WindowPayload``
+    (``VariantsOpt(deferred=True)``). Reset by any ``with_seqs`` call without a ``VariantsOpt``."""
+    flank_device: str | None = None
+    """Device to build ride-along ``flank_tokens`` on (``VariantsOpt(device=...)``; implies a
+    deferred CPU payload). Reset by any ``with_seqs`` call without a ``VariantsOpt``."""
     token_lut: NDArray | None = None
     """256-entry byte->token lookup table (see ``build_token_lut``). Set together with ``token_dtype``."""
     token_dtype: np.dtype | None = None
@@ -317,15 +323,49 @@ class Haps(Reconstructor[_H], ABC):
     """The normalized alphabet ``token_lut`` was built from (see
     ``_normalize_token_alphabet``). Set together with ``token_lut``/``token_dtype``/
     ``unknown_token`` so the original alphabet survives alongside the derived LUT
-    (needed to serialize a ``with_settings(token_alphabet=...)`` config for
+    (needed to serialize a ``VariantsOpt(token_alphabet=...)`` config for
     ``mode='double_buffered'`` without lossily inverting the LUT)."""
     window_opt: VarWindowOpt | None = None
-    """Options for variant-windows output mode. Set via ``with_seqs('variant-windows', opt)``."""
+    """Options for variant-windows output mode. Set via ``with_seqs(VarWindowOpt(...))``."""
     unphased_union: bool = False
     """When True, fold the stored ``ploidy`` haplotypes onto a single haploid sequence
     (union of called ALTs per region/sample) for variant/variant-windows output. Phase is
     discarded; suited to unphased somatic calls. Set via ``with_settings(unphased_union=True)``.
     See issue #222."""
+
+    @property
+    def flank_on_device(self) -> bool:
+        """Whether ride-along ``flank_tokens`` are built off the CPU eager path (``flank_deferred`` or a ``flank_device``)."""
+        return self.flank_deferred or self.flank_device is not None
+
+    @property
+    def hap_deferred(self) -> bool:
+        """Whether haplotypes are built off the CPU eager path (a ``HapPayload``).
+
+        Only SVAR3 supports it (``Svar3Haps.hap_opt``); other backends never do.
+        """
+        return False
+
+    @property
+    def deferred_requested(self) -> bool:
+        """Whether this reconstructor's output kind would return a deferred payload.
+
+        True for variant-windows with a deferred/device ``window_opt``, for
+        variants with deferred/device flank tokens (both a ``WindowPayload``), or
+        for haplotypes with a deferred/device haplotype build (a ``HapPayload``).
+        """
+        if self.kind is RaggedSeqs:
+            return self.hap_deferred
+        if issubclass(self.kind, _FlatVariantWindows):
+            return self.window_opt is not None and self.window_opt.on_device
+        if issubclass(self.kind, RaggedVariants):
+            # Flank tokens are only built when a flank length and LUT are set.
+            return (
+                self.flank_on_device
+                and bool(self.flank_length)
+                and self.token_lut is not None
+            )
+        return False
 
     # ---- backend-agnostic query surface ----
     #
@@ -398,7 +438,10 @@ class Haps(Reconstructor[_H], ABC):
 
     @abstractmethod
     def ref_allele_bytes(
-        self, idx: NDArray[np.integer], regions: NDArray[np.integer]
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        payload: "tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]] | None" = None,
     ) -> NDArray[np.int64]:
         """Per-instance sum of bare REF allele byte lengths.
 
@@ -409,6 +452,10 @@ class Haps(Reconstructor[_H], ABC):
         Args:
             idx: Flat ``(region, sample)`` query indices for the block.
             regions: ``(len(idx), 3)`` array of ``(contig_id, start, end)``.
+            payload: The :meth:`measure_variant_payload` result for the same
+                ``idx``/``regions``, if the caller already has it. Backends whose
+                REF bytes come from the reference (SVAR2/SVAR3) reuse its REF
+                span instead of walking the store a second time; SVAR1 ignores it.
 
         Returns:
             Shape ``(len(idx),)`` int64, summed over ploidy.
@@ -938,6 +985,17 @@ class Svar1Haps(Haps[_H]):
                     "with_seqs('variant-windows') requires the flat output format;"
                     " call with_output_format('flat')."
                 )
+            if (
+                not flat
+                and issubclass(self.kind, RaggedVariants)
+                and self.flank_on_device
+                and bool(self.flank_length)
+                and self.token_lut is not None
+            ):
+                raise ValueError(
+                    "VariantsOpt(deferred=True / device=...) requires the flat output"
+                    " format; call with_output_format('flat')."
+                )
             from ._flat_variants import get_variants_flat
 
             # `flat` is not checked here: variants always decode flat (the query
@@ -1234,7 +1292,10 @@ class Svar1Haps(Haps[_H]):
         return n_vars_total, ref_span_sum, alt_bytes_sum
 
     def ref_allele_bytes(
-        self, idx: NDArray[np.integer], regions: NDArray[np.integer]
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        payload: "tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]] | None" = None,
     ) -> NDArray[np.int64]:
         """Per-instance sum of bare REF allele byte lengths.
 
@@ -1246,11 +1307,14 @@ class Svar1Haps(Haps[_H]):
             idx: Flat ``(region, sample)`` query indices for the block.
             regions: ``(len(idx), 3)`` array of ``(contig_id, start, end)``.
                 Unused here; accepted to match the role's signature.
+            payload: Ignored -- SVAR1 stores REF alleles, whose byte lengths are
+                not the ``ref="window"`` span; accepted to match the role's
+                signature.
 
         Returns:
             Shape ``(len(idx),)`` int64, summed over ploidy.
         """
-        del regions  # SVAR1 genotypes are already grouped by region
+        del regions, payload  # SVAR1 genotypes are already grouped by region
         return (
             self._allele_bytes_sum(idx, "ref").reshape(-1, self.stored_ploidy).sum(-1)
         )

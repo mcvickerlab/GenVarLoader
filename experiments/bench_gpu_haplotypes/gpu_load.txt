@@ -1,0 +1,11 @@
+date: 2026-12-07T05:03:23+00:00
+CUDA_VISIBLE_DEVICES=3
+index, name, memory.used [MiB], memory.total [MiB], utilization.gpu [%]
+0, NVIDIA RTX PRO 6000 Blackwell Server Edition, 32377 MiB, 97887 MiB, 95 %
+1, NVIDIA RTX PRO 6000 Blackwell Server Edition, 569 MiB, 97887 MiB, 0 %
+2, NVIDIA RTX PRO 6000 Blackwell Server Edition, 56231 MiB, 97887 MiB, 86 %
+3, NVIDIA RTX PRO 6000 Blackwell Server Edition, 0 MiB, 97887 MiB, 0 %
+4, NVIDIA RTX PRO 6000 Blackwell Server Edition, 0 MiB, 97887 MiB, 0 %
+5, NVIDIA RTX PRO 6000 Blackwell Server Edition, 0 MiB, 97887 MiB, 0 %
+6, NVIDIA RTX PRO 6000 Blackwell Server Edition, 66473 MiB, 97887 MiB, 0 %
+7, NVIDIA RTX PRO 6000 Blackwell Server Edition, 66473 MiB, 97887 MiB, 0 %

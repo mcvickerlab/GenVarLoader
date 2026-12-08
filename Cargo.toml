@@ -20,23 +20,24 @@ numpy = "0.29.0"
 rayon = "1.12.0"
 seqpro-core = "0.1"
 # genoray crates are pulled straight from GitHub (no crates.io publish). Cargo finds
-# each package by name inside the repo — no in-repo path is given or needed. Bump `rev`
-# to pull newer genoray code; both crates must share the same rev (one clone, one repo).
-# Currently tag 5.0.0. Keep this rev in step with the `genoray` Python pin: the Rust
-# code here reads svar2 stores that the Python package writes, so a format change that
-# lands in one and not the other is invisible until it corrupts a read.
+# each package by name inside the repo — no in-repo path is given or needed. Bump `tag`
+# to pull newer genoray code; both crates must share the same tag (one clone, one repo).
+# Currently the 6.2.0 release tag, matching the Python runtime pin (genoray>=6.2.0).
+# The Rust code here reads svar2/svar3 stores that genoray's Python package writes,
+# so check on any bump that the released genoray (runtime pin) still writes stores
+# this tag reads.
 # `default-features = false` selects genoray's query-only core; since 4.0.1 that also
 # excludes `tracing`/`tracing-subscriber`, which are gated behind its `conversion`
 # feature (d-laub/genoray#165).
 # The sparse range cache's empty-cell contract also depends on this pin:
-# `gather_haps_readbound_impl` (genoray:src/query/gather.rs:869 at 5.0.0) must
+# `gather_haps_readbound_impl` (genoray:src/query/gather.rs:869 at 6.2.0) must
 # never dereference an empty range's `start`, since that's what makes writing
 # `(0, 0)` for an absent cell safe rather than a corrupt read. Re-check this on
-# any bump. Re-checked at 5.0.0: every range is consumed as a SLICE bound
+# any bump. Re-checked at d6b4fc6 (gather.rs unchanged through 6.2.0): every range is consumed as a SLICE bound
 # (`d_snp_pos[ss..se]`, `snp_positions[vs..ve]`), so `len == 0` yields an empty
 # slice and the loop body never runs -- the `start` is never dereferenced.
-svar2-codec = { git = "https://github.com/d-laub/genoray.git", rev = "714f8761574b0d4e934d18c694dcaadacd946a2d" }
-genoray_core = { git = "https://github.com/d-laub/genoray.git", rev = "714f8761574b0d4e934d18c694dcaadacd946a2d", package = "genoray", default-features = false }
+svar2-codec = { git = "https://github.com/d-laub/genoray.git", tag = "6.2.0" }
+genoray_core = { git = "https://github.com/d-laub/genoray.git", tag = "6.2.0", package = "genoray", default-features = false }
 
 [features]
 extension-module = ["pyo3/extension-module"]

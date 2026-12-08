@@ -5,14 +5,152 @@
 use ndarray::{s, Array2, ArrayView1, ArrayView2, ArrayViewMut1};
 use rayon::prelude::*;
 
-/// Single-haplotype inner kernel, generic over the variant source.
+/// One ALT allele as the core hands it to a [`HapSink`].
+pub(crate) struct Allele<'s> {
+    /// The full ALT allele bytes (a pure DEL's anchor base, as the caller's
+    /// `provide` supplies it).
+    pub bytes: &'s [u8],
+    /// The call's genomic start (`v_pos`).
+    pub pos: i64,
+    /// The value annotated haplotypes record in `annot_v_idxs`.
+    pub annot_id: i32,
+}
+
+/// Where [`reconstruct_haplotype_core`] sends its output, in output order.
+///
+/// The core decides *what* goes where (the reconstruction rules); a sink only
+/// appends. Each call covers the next `n` output bytes, so the calls tile the
+/// haplotype `[0, length)` in order. Sinks are static type parameters (no `dyn`),
+/// so the CPU path monomorphizes to the same code as before the trait existed.
+///
+/// - [`ByteSink`] writes bytes (and the optional annotation arrays).
+/// - `svar3::plan::SegmentSink` records copy segments for a GPU gather.
+pub(crate) trait HapSink {
+    /// `n` pad bytes. `trailing` is false for the leading pad of a negative
+    /// `ref_start` and true for the right pad after the reference runs out;
+    /// annotated haplotypes record `-1` vs `i32::MAX` reference positions.
+    fn pad(&mut self, n: usize, trailing: bool);
+    /// `n` reference bytes `ref[ref_pos..ref_pos + n]` (contig-local).
+    fn ref_copy(&mut self, ref_pos: i64, n: usize);
+    /// `n` bytes of call `call`'s allele starting at `byte_off` (`byte_off > 0`
+    /// only when a shift consumed the allele prefix).
+    fn allele(&mut self, call: usize, byte_off: usize, n: usize, a: &Allele<'_>);
+}
+
+/// The CPU sink: writes haplotype bytes into `out` and, when given, the
+/// annotation arrays (`annot_v_idxs`: the call's `annot_id` per allele byte,
+/// `-1` for ref/pad; `annot_ref_pos`: the reference position per byte, the
+/// call's `v_pos` for allele bytes, `-1` for the leading pad, `i32::MAX` for the
+/// right pad).
+pub(crate) struct ByteSink<'o, 'r> {
+    out: &'o mut [u8],
+    ref_: &'r [u8],
+    pad_char: u8,
+    /// `None` when neither annotation array is written (the common case), so
+    /// the unannotated path tests one flag per run.
+    annot: Option<Annot<'o>>,
+    at: usize,
+}
+
+/// The annotation outputs of an annotated [`ByteSink`].
+struct Annot<'o> {
+    v_idxs: Option<&'o mut [i32]>,
+    ref_pos: Option<&'o mut [i32]>,
+}
+
+impl<'o, 'r> ByteSink<'o, 'r> {
+    /// `out` and `ref_` must be contiguous. A non-contiguous annotation array is
+    /// ignored (left unwritten), as before the sink refactor.
+    pub(crate) fn new(
+        out: ArrayViewMut1<'o, u8>,
+        ref_: ArrayView1<'r, u8>,
+        pad_char: u8,
+        annot_v_idxs: Option<ArrayViewMut1<'o, i32>>,
+        annot_ref_pos: Option<ArrayViewMut1<'o, i32>>,
+    ) -> Self {
+        let v_idxs = annot_v_idxs.and_then(|a| a.into_slice());
+        let ref_pos = annot_ref_pos.and_then(|a| a.into_slice());
+        let annot = (v_idxs.is_some() || ref_pos.is_some()).then_some(Annot { v_idxs, ref_pos });
+        Self {
+            out: out.into_slice().expect("out must be contiguous"),
+            ref_: ref_.to_slice().expect("ref_ must be contiguous"),
+            pad_char,
+            annot,
+            at: 0,
+        }
+    }
+
+    /// The output length.
+    pub(crate) fn len(&self) -> i64 {
+        self.out.len() as i64
+    }
+}
+
+impl HapSink for ByteSink<'_, '_> {
+    #[inline(always)]
+    fn pad(&mut self, n: usize, trailing: bool) {
+        let s = self.at;
+        let e = s + n;
+        self.at = e;
+        self.out[s..e].fill(self.pad_char);
+        if let Some(an) = self.annot.as_mut() {
+            if let Some(av) = an.v_idxs.as_deref_mut() {
+                av[s..e].fill(-1);
+            }
+            if let Some(ap) = an.ref_pos.as_deref_mut() {
+                ap[s..e].fill(if trailing { i32::MAX } else { -1 });
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn ref_copy(&mut self, ref_pos: i64, n: usize) {
+        let s = self.at;
+        let e = s + n;
+        self.at = e;
+        let rs = ref_pos as usize;
+        self.out[s..e].copy_from_slice(&self.ref_[rs..rs + n]);
+        if let Some(an) = self.annot.as_mut() {
+            if let Some(av) = an.v_idxs.as_deref_mut() {
+                av[s..e].fill(-1);
+            }
+            if let Some(ap) = an.ref_pos.as_deref_mut() {
+                // arange(ref_pos, ref_pos + n)
+                for (j, pos) in (s..e).zip(rs..rs + n) {
+                    ap[j] = pos as i32;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn allele(&mut self, _call: usize, byte_off: usize, n: usize, a: &Allele<'_>) {
+        let s = self.at;
+        let e = s + n;
+        self.at = e;
+        self.out[s..e].copy_from_slice(&a.bytes[byte_off..byte_off + n]);
+        if let Some(an) = self.annot.as_mut() {
+            if let Some(av) = an.v_idxs.as_deref_mut() {
+                av[s..e].fill(a.annot_id);
+            }
+            if let Some(ap) = an.ref_pos.as_deref_mut() {
+                ap[s..e].fill(a.pos as i32);
+            }
+        }
+    }
+}
+
+/// Single-haplotype inner kernel, generic over the variant source and the
+/// output [`HapSink`].
 ///
 /// Mirror of numba `reconstruct_haplotype_from_sparse` (`_genotypes.py:277-465`), with
 /// the per-variant reads factored out behind the `provide` closure so the same loop
 /// body can be driven by either the SVAR 1.0 global variant table
-/// (`reconstruct_haplotype_from_sparse`) or the SVAR2 two-channel (var_key ⋈ dense)
-/// source (`reconstruct_haplotypes_from_svar2`). **Do not change the reconstruction
-/// math here** — only the data source differs between call sites.
+/// (`reconstruct_haplotype_from_sparse`), the SVAR2 two-channel (var_key ⋈ dense)
+/// source (`reconstruct_haplotypes_from_svar2`) or an SVAR3 store query. The output
+/// goes to `sink`: [`ByteSink`] writes bytes (every CPU caller); the SVAR3 segment
+/// planner records copy segments instead. **Do not change the reconstruction
+/// math here** — only the data source and the sink differ between call sites.
 ///
 /// # Parameters
 /// - `n_variants`  – number of variants this haplotype sees, i.e. `0..n_variants` are
@@ -25,38 +163,24 @@ use rayon::prelude::*;
 ///                   returned `Cow`'s borrow to the driver-call scope (`alt_flat` for
 ///                   SVAR1; `lut_bytes` for SVAR2) — using `Cow<'_, ...>` here instead
 ///                   would force a higher-ranked bound that fails to unify across the
-///                   two call sites.
+///                   call sites.
 /// - `shift`       – total amount to shift by (i64)
-/// - `ref_`        – reference contig bytes (u8)
+/// - `ref_len`     – length of the reference contig
 /// - `ref_start`   – start position into the reference; may be negative (i64)
-/// - `out`         – output buffer to fill (u8, length = desired haplotype length)
-/// - `pad_char`    – byte used for padding where reference is unavailable
+/// - `length`      – desired haplotype length (the sink receives exactly this many bytes)
 /// - `keep`        – optional per-haplotype-variant mask; `None` means use all
-/// - `annot_v_idxs`  – optional annotation: `annot_id` per output position (i32; -1 = ref/pad)
-/// - `annot_ref_pos` – optional annotation: reference position per output position (i32;
-///                     -1 = leading pad, i32::MAX = trailing pad)
+/// - `sink`        – receives the haplotype as pad / ref / allele runs, in order
 #[allow(clippy::too_many_arguments)]
-fn reconstruct_haplotype_core<'a>(
+pub(crate) fn reconstruct_haplotype_core<'a, S: HapSink>(
     n_variants: usize,
     provide: impl Fn(usize) -> (i64, i64, std::borrow::Cow<'a, [u8]>, i32),
     shift: i64,
-    ref_: ArrayView1<u8>,
+    ref_len: i64,
     ref_start: i64,
-    mut out: ArrayViewMut1<u8>,
-    pad_char: u8,
+    length: i64,
     keep: Option<ArrayView1<bool>>,
-    mut annot_v_idxs: Option<ArrayViewMut1<i32>>,
-    mut annot_ref_pos: Option<ArrayViewMut1<i32>>,
+    sink: &mut S,
 ) {
-    let length = out.len() as i64;
-
-    // Hoist contiguous-slice pointers once so the hot loops use direct byte ops
-    // (fill/copy_from_slice) instead of ndarray's stride/do_slice dispatch path.
-    let out_flat: &mut [u8] = out.as_slice_mut().unwrap();
-    let ref_flat: &[u8] = ref_.as_slice().unwrap();
-    let mut av_flat: Option<&mut [i32]> = annot_v_idxs.as_mut().and_then(|a| a.as_slice_mut());
-    let mut ap_flat: Option<&mut [i32]> = annot_ref_pos.as_mut().and_then(|a| a.as_slice_mut());
-
     // where to get next reference subsequence
     let mut ref_idx: i64 = ref_start;
     // where to put next subsequence
@@ -69,15 +193,7 @@ fn reconstruct_haplotype_core<'a>(
         let pad_len_raw = -ref_idx;
         shifted = shift.min(pad_len_raw);
         let pad_len = pad_len_raw - shifted;
-        let s = out_idx as usize;
-        let e = (out_idx + pad_len) as usize;
-        out_flat[s..e].fill(pad_char);
-        if let Some(av) = av_flat.as_deref_mut() {
-            av[s..e].fill(-1);
-        }
-        if let Some(ap) = ap_flat.as_deref_mut() {
-            ap[s..e].fill(-1);
-        }
+        sink.pad(pad_len as usize, false);
         out_idx += pad_len;
         ref_idx = 0;
     }
@@ -145,48 +261,31 @@ fn reconstruct_haplotype_core<'a>(
             }
         }
 
-        // Working allele slice (may start at allele_start_idx after shift consumption)
-        let allele = &allele_full[allele_start_idx as usize..];
-        let v_len = allele.len() as i64;
+        // Working allele length (may start at allele_start_idx after shift consumption)
+        let v_len = v_len_full - allele_start_idx;
 
         // add reference sequence
-        let ref_len = v_pos - ref_idx;
-        if out_idx + ref_len >= length {
+        let ref_run = v_pos - ref_idx;
+        if out_idx + ref_run >= length {
             // ref will get written by final clause
             // handles case where extraneous variants downstream of the haplotype were provided
             break;
         }
-        {
-            let os = out_idx as usize;
-            let oe = (out_idx + ref_len) as usize;
-            let rs = ref_idx as usize;
-            let re = (ref_idx + ref_len) as usize;
-            out_flat[os..oe].copy_from_slice(&ref_flat[rs..re]);
-            if let Some(av) = av_flat.as_deref_mut() {
-                av[os..oe].fill(-1);
-            }
-            if let Some(ap) = ap_flat.as_deref_mut() {
-                // arange(ref_idx, ref_idx + ref_len)
-                for (j, pos) in (os..oe).zip(rs..re) {
-                    ap[j] = pos as i32;
-                }
-            }
-        }
-        out_idx += ref_len;
+        sink.ref_copy(ref_idx, ref_run as usize);
+        out_idx += ref_run;
 
         // apply variant
         let writable_length = v_len.min(length - out_idx);
-        {
-            let os = out_idx as usize;
-            let oe = (out_idx + writable_length) as usize;
-            out_flat[os..oe].copy_from_slice(&allele[..writable_length as usize]);
-            if let Some(av) = av_flat.as_deref_mut() {
-                av[os..oe].fill(annot_id);
-            }
-            if let Some(ap) = ap_flat.as_deref_mut() {
-                ap[os..oe].fill(v_pos as i32);
-            }
-        }
+        sink.allele(
+            v,
+            allele_start_idx as usize,
+            writable_length as usize,
+            &Allele {
+                bytes: allele_full,
+                pos: v_pos,
+                annot_id,
+            },
+        );
         out_idx += writable_length;
 
         // advance ref_idx to end of variant
@@ -200,7 +299,7 @@ fn reconstruct_haplotype_core<'a>(
     if shifted < shift {
         // need to shift the rest of the track
         ref_idx += shift - shifted;
-        ref_idx = ref_idx.min(ref_flat.len() as i64);
+        ref_idx = ref_idx.min(ref_len);
         shifted = shift;
     }
     let _ = shifted; // used above, silence unused-assign warning
@@ -210,27 +309,11 @@ fn reconstruct_haplotype_core<'a>(
     if unfilled_length > 0 {
         // fill with reference sequence; when ref_idx is past the contig end,
         // writable_ref <= 0 and the tail out[out_idx..length] is right-padded.
-        let writable_ref = unfilled_length.min(ref_flat.len() as i64 - ref_idx);
+        let writable_ref = unfilled_length.min(ref_len - ref_idx);
         // Positive: copy ref bytes from ref_idx. Zero or negative: no-op.
         let out_end_idx = if writable_ref > 0 {
-            let oe = out_idx + writable_ref;
-            let re = ref_idx + writable_ref;
-            {
-                let os = out_idx as usize;
-                let oe_u = oe as usize;
-                let rs = ref_idx as usize;
-                let re_u = re as usize;
-                out_flat[os..oe_u].copy_from_slice(&ref_flat[rs..re_u]);
-                if let Some(av) = av_flat.as_deref_mut() {
-                    av[os..oe_u].fill(-1);
-                }
-                if let Some(ap) = ap_flat.as_deref_mut() {
-                    for (j, pos) in (os..oe_u).zip(rs..re_u) {
-                        ap[j] = pos as i32;
-                    }
-                }
-            }
-            oe
+            sink.ref_copy(ref_idx, writable_ref as usize);
+            out_idx + writable_ref
         } else {
             // writable_ref <= 0: ref exhausted (ref_idx at/after contig end).
             // No reference bytes remain to copy, so the entire unfilled tail
@@ -242,15 +325,7 @@ fn reconstruct_haplotype_core<'a>(
 
         // right-pad
         if out_end_idx < length {
-            let pe = length as usize;
-            let ps = out_end_idx as usize;
-            out_flat[ps..pe].fill(pad_char);
-            if let Some(av) = av_flat.as_deref_mut() {
-                av[ps..pe].fill(-1);
-            }
-            if let Some(ap) = ap_flat.as_deref_mut() {
-                ap[ps..pe].fill(i32::MAX);
-            }
+            sink.pad((length - out_end_idx) as usize, true);
         }
     }
 }
@@ -304,17 +379,18 @@ pub fn reconstruct_haplotype_from_sparse(
             variant as i32,
         )
     };
+    let ref_len = ref_.len() as i64;
+    let mut sink = ByteSink::new(out, ref_, pad_char, annot_v_idxs, annot_ref_pos);
+    let length = sink.len();
     reconstruct_haplotype_core(
         v_idxs.len(),
         provide,
         shift,
-        ref_,
+        ref_len,
         ref_start,
-        out,
-        pad_char,
+        length,
         keep,
-        annot_v_idxs,
-        annot_ref_pos,
+        &mut sink,
     );
 }
 
@@ -734,17 +810,18 @@ pub fn reconstruct_haplotypes_from_svar2(
             (pos as i64, v_diff, allele, v as i32)
         };
 
+        // SVAR2 read-bound haps are never annotated.
+        let mut sink = ByteSink::new(out_view, contig_ref, pad_char, None, None);
+        let length = sink.len();
         reconstruct_haplotype_core(
             merged.len(),
             provide,
             shift,
-            contig_ref,
+            contig_ref_s.len() as i64,
             ref_start,
-            out_view,
-            pad_char,
+            length,
             None, // keep: SVAR2 has no per-haplotype keep mask
-            None, // annot_v_idxs: SVAR2 read-bound haps are never annotated
-            None, // annot_ref_pos: SVAR2 read-bound haps are never annotated
+            &mut sink,
         );
     };
 
