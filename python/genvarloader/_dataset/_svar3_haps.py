@@ -20,11 +20,12 @@ jitter, ``deterministic`` and ``rc_neg``, and spliced haplotypes
 ``HapOpt(device=...)``) haplotypes come back as a :class:`HapPayload` planned by the
 same Rust core (``plan_svar3_haplotype_segments``) instead of bytes.
 ``with_seqs("variants")`` returns each cell's calls (``alt``, ``ilen``, ``start``,
-``ref``; see ``_svar3_variants.py``), the same calls the haplotype walk applies.
+``ref``, and any INFO/FORMAT field the store was converted with; see
+``_svar3_variants.py``), the same calls the haplotype walk applies.
 Every output needs a reference: a deletion's ALT anchor base and the ``ref``
 field are read from it. Everything else (annotated haps, variant windows,
-haplotype-realigned tracks, ``min_af``/``max_af``, stored INFO/FORMAT
-``var_fields``, the exonic filter) raises ``ValueError``.
+haplotype-realigned tracks, ``min_af``/``max_af``, the exonic filter) raises
+``ValueError``.
 """
 
 from __future__ import annotations
@@ -84,6 +85,27 @@ def _unpickle_svar3_haps(cls: type["Svar3Haps"], state: dict) -> "Svar3Haps":
     return cls(store=Svar3Store(str(state["store_path"])), **state)
 
 
+def _store_field_keys(store: "Svar3Store") -> dict[str, np.dtype]:
+    """The store's INFO/FORMAT fields as ``var_fields`` keys, with their stored dtypes.
+
+    A key is the bare field name, or ``INFO/<name>`` / ``FORMAT/<name>`` when
+    the name is stored as both (genoray's ``available_fields`` keys, which the
+    ``svar3_variants`` FFI resolves) or is a builtin field name. Store order.
+    """
+    stored = store.fields()
+    counts: dict[str, int] = {}
+    for name, *_ in stored:
+        counts[name] = counts.get(name, 0) + 1
+    return {
+        (
+            name
+            if counts[name] == 1 and name not in _BUILTIN_VAR_FIELDS
+            else f"{category}/{name}"
+        ): np.dtype(dtype)
+        for name, category, dtype, _ in stored
+    }
+
+
 def _unsupported(what: str) -> NoReturn:
     raise ValueError(f"{what} is not supported for SVAR3 (.svar3) datasets yet.")
 
@@ -122,13 +144,16 @@ class Svar3Haps(Haps[_H]):
     source of truth for the eager / deferred / device / translate paths."""
     _ds_to_store: list[str | None] = field(init=False)
     """``ds_contigs`` mapped through :attr:`contig_map`, parallel to ``ds_contigs``."""
+    _field_dtypes: dict[str, np.dtype] = field(init=False)
+    """Stored INFO/FORMAT field key -> stored dtype (see :func:`_store_field_keys`)."""
 
     def __post_init__(self):
         R, S = len(self.input_regions), len(self.sample_haps)
         # SVAR3 cannot count variants without querying; mirror SVAR2's zero-stride
         # placeholder (shape is what callers read).
         self.n_variants = np.broadcast_to(np.zeros((), np.int32), (R, S, self.ploidy))
-        self.available_var_fields = list(_BUILTIN_VAR_FIELDS)
+        self._field_dtypes = _store_field_keys(self.store)
+        self.available_var_fields = [*_BUILTIN_VAR_FIELDS, *self._field_dtypes]
         self._ds_to_store = [self.contig_map.get(c) for c in self.ds_contigs]
 
     def __reduce__(self):
@@ -169,6 +194,8 @@ class Svar3Haps(Haps[_H]):
     def var_field_dtype(self, field: str) -> np.dtype:
         """The dtype of a scalar variant field.
 
+        A stored INFO/FORMAT field has the dtype it was stored with.
+
         Raises:
             KeyError: For ``alt``/``ref`` (no scalar dtype) or an unknown field.
         """
@@ -181,6 +208,8 @@ class Svar3Haps(Haps[_H]):
             return np.dtype(POS_TYPE)
         if field == "ilen":
             return np.dtype(np.int32)
+        if field in self._field_dtypes:
+            return self._field_dtypes[field]
         raise KeyError(f"no scalar dtype for variant field {field!r} on SVAR3")
 
     def measure_variant_payload(
@@ -205,13 +234,27 @@ class Svar3Haps(Haps[_H]):
     def prepare_var_fields(self, var_fields: list[str]) -> "Svar3Haps":
         """Record ``var_fields``; the store is read on demand, so nothing is loaded.
 
+        A repeated field is kept once, at its first position.
+
+        Args:
+            var_fields: Fields from :attr:`available_var_fields`.
+
+        Returns:
+            A new reconstructor with ``var_fields`` set.
+
         Raises:
-            ValueError: ``var_fields`` names a field other than ``alt``, ``ilen``,
-                ``start`` and ``ref``.
+            ValueError: A field is not in :attr:`available_var_fields`, or
+                ``ref`` is requested without a reference.
         """
-        if extra := [f for f in var_fields if f not in _BUILTIN_VAR_FIELDS]:
-            _unsupported(f"var_fields={extra}")
-        return replace(self, var_fields=list(var_fields))
+        if missing := [f for f in var_fields if f not in self.available_var_fields]:
+            raise ValueError(
+                f"Missing variant fields: {missing}. Available: {self.available_var_fields}"
+                " (INFO/FORMAT fields are those the .svar3 store was converted with:"
+                " info_fields= / format_fields=)."
+            )
+        if "ref" in var_fields and self.reference is None:
+            raise ValueError(NO_REFERENCE_MSG)
+        return replace(self, var_fields=list(dict.fromkeys(var_fields)))
 
     def check_track_realign_support(
         self,
@@ -281,19 +324,17 @@ class Svar3Haps(Haps[_H]):
             min_af: Must be None (checked on read).
             max_af: Must be None (checked on read).
             max_jitter: The dataset's write-time max_jitter.
-            var_fields: None or a subset of ``alt``/``ilen``/``start``/``ref``.
+            var_fields: The variant fields to emit (see :meth:`prepare_var_fields`);
+                None for ``alt``/``ilen``/``start``.
 
         Returns:
             The reconstructor.
 
         Raises:
-            ValueError: ``var_fields`` asks for a store field, the store's
-                content changed since ``gvl.write``, or the metadata disagrees
-                with ``svar3_meta.json``.
+            ValueError: ``var_fields`` is invalid (see :meth:`prepare_var_fields`),
+                the store's content changed since ``gvl.write``, or the metadata
+                disagrees with ``svar3_meta.json``.
         """
-        if var_fields is not None and set(var_fields) - set(_BUILTIN_VAR_FIELDS):
-            _unsupported(f"var_fields={var_fields}")
-
         with open(path / "genotypes" / "svar3_meta.json") as f:
             meta = json.load(f)
         if int(meta["ploidy"]) != ploidy:
@@ -384,14 +425,15 @@ class Svar3Haps(Haps[_H]):
             max_af: Must be None (checked on read).
             max_jitter: The dataset's max_jitter.
             missing_contigs_hint: Appended to the missing-contigs error.
-            var_fields: The variant fields to emit; defaults to ``alt``/``ilen``/``start``.
+            var_fields: The variant fields to emit (see :meth:`prepare_var_fields`);
+                None for ``alt``/``ilen``/``start``.
 
         Returns:
             The reconstructor.
 
         Raises:
-            ValueError: A sample is not in the store, or ``contig_map`` names a
-                contig the store lacks.
+            ValueError: A sample is not in the store, ``contig_map`` names a
+                contig the store lacks, or ``var_fields`` is invalid.
         """
         s2i = {s: i for i, s in enumerate(store_samples)}
         if missing := [s for s in samples if s not in s2i]:
@@ -409,7 +451,7 @@ class Svar3Haps(Haps[_H]):
                 f" dataset was written against. {missing_contigs_hint}".rstrip()
             )
 
-        return cls(
+        haps = cls(
             path=path,
             reference=reference,
             kind=cast("type[_H]", kind),
@@ -427,8 +469,9 @@ class Svar3Haps(Haps[_H]):
             if windows is None
             else np.ascontiguousarray(windows, np.int32),
             ploidy=ploidy,
-            var_fields=list(_DEFAULT_VAR_FIELDS if var_fields is None else var_fields),
+            var_fields=list(_DEFAULT_VAR_FIELDS),
         )
+        return haps if var_fields is None else haps.prepare_var_fields(var_fields)
 
     # ---- reconstructor entry ----
 

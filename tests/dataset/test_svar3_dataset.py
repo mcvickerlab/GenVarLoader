@@ -428,7 +428,8 @@ def test_svar3_unsupported_modes_raise(written, src):
         ds.with_output_format("flat").with_seqs(window_opt)[0, 0]
     with pytest.raises(ValueError, match="not supported for SVAR3"):
         gvl.Dataset.open(p3, reference=ref, min_af=0.1).with_seqs("haplotypes")[0, 0]
-    with pytest.raises(ValueError, match="not supported for SVAR3"):
+    # This store was converted without INFO fields, so AF is not available.
+    with pytest.raises(ValueError, match=r"Missing variant fields: \['AF'\]"):
         gvl.Dataset.open(p3, reference=ref, var_fields=["alt", "ilen", "start", "AF"])
 
 

@@ -52,13 +52,15 @@ class Svar3OpenRequest:
     rng: int | np.random.Generator | None = False
     deterministic: bool = True
     rc_neg: bool = True
+    var_fields: list[str] | None = None
 
     def resolve(self) -> RaggedDataset:
         """Resolve the request into a :class:`Dataset`.
 
         Raises:
-            ValueError: If ``reference`` is None, ``max_jitter`` is negative, or
-                ``jitter`` is negative or above ``max_jitter``.
+            ValueError: If ``reference`` is None, ``max_jitter`` is negative,
+                ``jitter`` is negative or above ``max_jitter``, or ``var_fields``
+                names a field the store does not have.
         """
         from ..genvarloader import Svar3Store
 
@@ -189,5 +191,6 @@ class Svar3OpenRequest:
             regions=regions,
             windows=None,
             max_jitter=metadata.max_jitter,
+            var_fields=self.var_fields,
         )
         return seqs

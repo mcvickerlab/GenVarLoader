@@ -394,3 +394,329 @@ def test_svar3_variants_skip_nonoverlapping_leading_calls(
         _parity._assert_same(
             ds1.with_seqs("haplotypes")[:, :], ds3.with_seqs("haplotypes")[:, :]
         )
+
+
+# ---- stored INFO/FORMAT var_fields ----
+
+_FLD_SEQ = "GCTAAAGACAATTACATAACATACACGTCAGCACGAAACTTGTTGGCCCAGTGTGAATCGCTTAAGG"
+_FLD_SAMPLES = ["S0", "S1", "S2"]
+# Two overlapping regions; the second starts on the deletion's anchor.
+_FLD_BED = pl.DataFrame(
+    {"chrom": ["chr1", "chr1"], "chromStart": [0, 11], "chromEnd": [40, 62]}
+)
+_BUILTINS = ["alt", "ilen", "start"]
+
+
+def _fld_vcf() -> str:
+    """AF (INFO, Number=A), DP (INFO and FORMAT) and DS (FORMAT).
+
+    S1 has no DS for the deletion it carries. The multi-allelic site at 20 is
+    split by ``bcftools norm``, so each atom keeps its own AF.
+    """
+    seq = _FLD_SEQ
+
+    def snp(pos0: int, avoid: str = "") -> str:
+        return next(b for b in "GCTA" if b != seq[pos0] and b not in avoid)
+
+    a20 = snp(19)
+    rows = [
+        (5, seq[4], snp(4), "AF=0.25;DP=7", ("0|1:0.5:3", "1|1:1.75:4", "0|0:0:5")),
+        (
+            12,
+            seq[11:15],
+            seq[11],
+            "AF=0.5;DP=300",
+            ("1|0:1:6", "0|1:.:7", "1|0:0.25:8"),
+        ),
+        (
+            20,
+            seq[19],
+            f"{a20},{snp(19, a20)}",
+            "AF=0.125,0.375;DP=12",
+            ("1|2:1.5:9", "2|0:0.5:10", "0|1:1:11"),
+        ),
+        (
+            30,
+            seq[29],
+            seq[29] + "AC",
+            "AF=0.75;DP=40000",
+            ("1|1:2:12", "0|1:1:13", "1|0:1.25:14"),
+        ),
+        (
+            50,
+            seq[49],
+            snp(49),
+            "AF=0.0625;DP=1",
+            ("0|1:0.75:15", "1|0:2:16", "0|0:0:17"),
+        ),
+    ]
+    header = [
+        "##fileformat=VCFv4.2",
+        f"##contig=<ID=chr1,length={len(seq)}>",
+        '##INFO=<ID=AF,Number=A,Type=Float,Description="AF">',
+        '##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+        '##FORMAT=<ID=DS,Number=1,Type=Float,Description="Dosage">',
+        '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Sample depth">',
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+        + "\t".join(_FLD_SAMPLES),
+    ]
+    body = [
+        f"chr1\t{p}\t.\t{r}\t{a}\t.\t.\t{i}\tGT:DS:DP\t" + "\t".join(g)
+        for p, r, a, i, g in rows
+    ]
+    return "\n".join(header + body) + "\n"
+
+
+@pytest.fixture(scope="module")
+def fld(tmp_path_factory) -> dict[str, Path]:
+    """Stores and datasets with stored fields, from one hand-built VCF.
+
+    ``svar3``: INFO AF/DP and FORMAT DS. ``svar3_both``: also FORMAT DP, so DP
+    is both INFO and FORMAT. ``svar1``: DS as dosages. ``p1``/``p3`` are
+    ``gvl.write`` datasets of ``svar1``/``svar3``.
+    """
+    from genoray import VCF, SparseVar, SparseVar3
+
+    d = tmp_path_factory.mktemp("svar3_var_fields")
+    ref = d / "ref.fa"
+    ref.write_text(f">chr1\n{_FLD_SEQ}\n")
+    subprocess.run(["samtools", "faidx", str(ref)], check=True)
+    vcf = d / "in.vcf"
+    vcf.write_text(_fld_vcf())
+    bcf = d / "in.bcf"
+    subprocess.run(
+        [
+            "bcftools",
+            "norm",
+            "-m",
+            "-",
+            "-f",
+            str(ref),
+            "-Ob",
+            "-o",
+            str(bcf),
+            str(vcf),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["bcftools", "index", str(bcf)], check=True)
+    out = {"ref": ref}
+    out["svar3"] = d / "s.svar3"
+    SparseVar3.from_vcf(
+        out["svar3"],
+        bcf,
+        reference=ref,
+        tile_size=16,
+        overwrite=True,
+        info_fields=["AF", "DP"],
+        format_fields=["DS"],
+    )
+    out["svar3_both"] = d / "both.svar3"
+    SparseVar3.from_vcf(
+        out["svar3_both"],
+        bcf,
+        reference=ref,
+        tile_size=16,
+        overwrite=True,
+        info_fields=["AF", "DP"],
+        format_fields=["DS", "DP"],
+    )
+    out["svar1"] = d / "s.svar"
+    SparseVar.from_vcf(
+        out["svar1"],
+        VCF(bcf, dosage_field="DS"),
+        max_mem="64m",
+        overwrite=True,
+        with_dosages=True,
+    )
+    out["p1"], out["p3"] = d / "s1.gvl", d / "s3.gvl"
+    gvl.write(out["p1"], _FLD_BED, variants=SparseVar(out["svar1"]))
+    gvl.write(out["p3"], _FLD_BED, variants=out["svar3"])
+    return out
+
+
+def _fld_ds(fld, which: str, var_fields: list[str], store: str = "svar3"):
+    if which == "written":
+        ds = gvl.Dataset.open(fld["p3"], reference=fld["ref"])
+    else:
+        ds = gvl.Dataset.from_svar3(fld[store], _FLD_BED, reference=fld["ref"])
+    return _variants(ds, var_fields, rc_neg=False)
+
+
+def _nan_safe(x):
+    """``x`` with every NaN replaced by a token that compares equal."""
+    if isinstance(x, float) and np.isnan(x):
+        return "nan"
+    if isinstance(x, (list, tuple)):
+        return type(x)(_nan_safe(e) for e in x)
+    if isinstance(x, dict):
+        return {k: _nan_safe(v) for k, v in x.items()}
+    return x
+
+
+def _decode_lookup(store: Path, keys: list[str]) -> dict[tuple, dict]:
+    """``(region, sample, ploid, pos, ilen) -> {field: value}`` from ``SparseVar3.decode``."""
+    from genoray import SparseVar3
+
+    sv = SparseVar3(store, fields=keys)
+    regions = [
+        (int(s), int(e)) for s, e in _FLD_BED.select("chromStart", "chromEnd").rows()
+    ]
+    calls = ak.to_list(sv.decode("chr1", regions, samples=_FLD_SAMPLES).to_ak())
+    out = {}
+    for r, per_s in enumerate(calls):
+        for s, per_p in zip(_FLD_SAMPLES, per_s):
+            for p, recs in enumerate(per_p):
+                for rec in recs:
+                    out[(r, s, p, rec["pos"], rec["ilen"])] = {k: rec[k] for k in keys}
+    return out
+
+
+def _check_against_decode(ds, store: Path, keys: list[str]) -> None:
+    """Assert every record's ``keys`` equal ``decode``'s for the same call."""
+    want = _decode_lookup(store, keys)
+    for flat in (False, True):
+        view = ds.with_output_format("flat") if flat else ds
+        names, recs = _records(view, flat)
+        assert names == ["alt", "start", "ilen", *keys]
+        n = 0
+        for (r, s), cell in recs.items():
+            for p, prec in enumerate(cell):
+                for rec in prec:
+                    d = dict(zip(names, rec))
+                    got = {k: d[k] for k in keys}
+                    exp = want[(r, s, p, d["start"], d["ilen"])]
+                    assert _nan_safe(got) == _nan_safe(exp), (r, s, p, d)
+                    n += 1
+        assert n > 0
+
+
+def _field_data(ds, name: str) -> np.ndarray:
+    return ds.with_output_format("flat")[:, :].fields[name].data
+
+
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_info_fields_match_decode(fld, which):
+    ds = _fld_ds(fld, which, [*_BUILTINS, "AF", "DP"])
+    _check_against_decode(ds, fld["svar3"], ["AF", "DP"])
+    # Mixed itemsizes in one read: genoray narrows DP (max 40000) to uint16 at
+    # conversion; AF is float32.
+    assert ds._seqs.var_field_dtype("AF") == np.float32
+    assert ds._seqs.var_field_dtype("DP") == np.uint16
+    assert _field_data(ds, "AF").dtype == np.float32
+    dp = _field_data(ds, "DP")
+    assert dp.dtype == np.uint16
+    assert {7, 300, 12, 40000} <= set(dp.tolist())
+
+
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_format_fields_match_decode(fld, which):
+    names = [*_BUILTINS, "DS", "AF", "DP"]
+    ds = _fld_ds(fld, which, names)
+    _check_against_decode(ds, fld["svar3"], ["DS", "AF", "DP"])
+    assert _field_data(ds, "DS").dtype == np.float32
+    # S1's deletion call has no DS: decode's float sentinel, NaN.
+    _, recs = _records(ds, flat=False)
+    out_names = ["alt", "start", "ilen", "DS", "AF", "DP"]
+    s1_del = [
+        dict(zip(out_names, rec))
+        for (_r, s), cell in recs.items()
+        if s == "S1"
+        for rec in cell[1]
+        if rec[2] < 0
+    ]
+    assert s1_del and all(np.isnan(d["DS"]) for d in s1_del)
+
+
+def test_svar3_var_fields_info_and_format_same_name(fld):
+    """A name stored as both INFO and FORMAT is exposed only as ``CATEGORY/name``."""
+    ds = gvl.Dataset.from_svar3(fld["svar3_both"], _FLD_BED, reference=fld["ref"])
+    avail = ds.available_var_fields
+    assert {"INFO/DP", "FORMAT/DP", "AF", "DS"} <= set(avail)
+    assert "DP" not in avail
+    with pytest.raises(ValueError, match="FORMAT/DP"):
+        ds.with_settings(var_fields=[*_BUILTINS, "DP"])
+    keys = ["INFO/DP", "FORMAT/DP"]
+    v = _fld_ds(fld, "from_svar3", [*_BUILTINS, *keys], store="svar3_both")
+    _check_against_decode(v, fld["svar3_both"], keys)
+    fmt = _field_data(v, "FORMAT/DP")
+    assert len(fmt) > 0 and set(fmt.tolist()) <= set(range(3, 18))
+
+
+def test_svar3_var_fields_validation(fld):
+    ds = gvl.Dataset.open(fld["p3"], reference=fld["ref"])
+    assert ds.available_var_fields == ["alt", "ilen", "start", "ref", "AF", "DP", "DS"]
+    with pytest.raises(ValueError, match=r"XX.*AF.*DP.*DS"):
+        ds.with_settings(var_fields=["alt", "XX"])
+    with pytest.raises(ValueError, match=r"XX.*AF.*DP.*DS"):
+        gvl.Dataset.from_svar3(
+            fld["svar3"], _FLD_BED, reference=fld["ref"], var_fields=["alt", "XX"]
+        )
+    with pytest.raises(ValueError, match=r"XX.*AF.*DP.*DS"):
+        gvl.Dataset.open(fld["p3"], reference=fld["ref"], var_fields=["alt", "XX"])
+
+    # REF alleles are read from the reference; stored fields need none.
+    no_ref = gvl.Dataset.open(fld["p3"])
+    with pytest.raises(ValueError, match="reference="):
+        no_ref.with_settings(var_fields=["alt", "ref"])
+    assert no_ref.with_settings(var_fields=["alt", "DS"]).active_var_fields == [
+        "alt",
+        "DS",
+    ]
+
+    # A repeated field is emitted once.
+    v = ds.with_seqs("variants").with_settings(
+        var_fields=["alt", "DS", "ilen", "DS", "ilen"]
+    )
+    assert v.active_var_fields == ["alt", "DS", "ilen"]
+    assert list(v[0, 0].fields) == ["alt", "start", "ilen", "DS"]
+
+    # Fields requested at open time.
+    fields = ["alt", "ilen", "DS"]
+    for opened in (
+        gvl.Dataset.open(fld["p3"], reference=fld["ref"], var_fields=fields),
+        gvl.Dataset.from_svar3(
+            fld["svar3"], _FLD_BED, reference=fld["ref"], var_fields=fields
+        ),
+    ):
+        assert opened.active_var_fields == fields
+        out = opened.with_seqs("variants")[0, 0]
+        assert list(out.fields) == ["alt", "start", "ilen", "DS"]
+
+
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_var_fields_payload_upper_bounds(fld, which):
+    """The byte estimate charges each stored field at its stored itemsize."""
+    ds = _fld_ds(fld, which, [*_BUILTINS, "ref", "AF", "DP", "DS"])
+    est = ds._output_bytes_per_instance()
+    names, recs = _records(ds, flat=False)
+    size = {"start": 4, "ilen": 4, "AF": 4, "DP": 2, "DS": 4}
+    for (r, s), cell in recs.items():
+        actual = sum(
+            len(v) if k in ("alt", "ref") else size[k]
+            for rec in (rec for p in cell for rec in p)
+            for k, v in zip(names, rec)
+        )
+        assert est[r, ds.samples.index(s)] >= actual, (r, s)
+
+
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_var_fields_match_svar1(fld, which):
+    """FORMAT DS on SVAR3 equals SVAR1's ``dosage`` (DS read as dosages), by sample."""
+    ds1 = _variants(
+        gvl.Dataset.open(fld["p1"], reference=fld["ref"]),
+        [*_BUILTINS, "dosage"],
+        rc_neg=False,
+    )
+    ds3 = _fld_ds(fld, which, [*_BUILTINS, "DS"])
+    for flat in (False, True):
+        n1, want = _records(ds1.with_output_format("flat") if flat else ds1, flat)
+        n3, got = _records(ds3.with_output_format("flat") if flat else ds3, flat)
+        assert n1 == ["alt", "start", "ilen", "dosage"]
+        assert n3 == ["alt", "start", "ilen", "DS"]
+        assert set(got) == set(want)
+        assert any(any(p) for c in want.values() for p in c)
+        for key in want:
+            assert _nan_safe(got[key]) == _nan_safe(want[key]), key

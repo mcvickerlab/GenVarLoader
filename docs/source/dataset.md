@@ -51,11 +51,11 @@ ds = gvl.Dataset.from_svar3("cohort.svar3", "rois.bed", reference="ref.fa")
 rv = ds.with_seqs("variants").with_settings(var_fields=["alt", "ilen", "start", "ref"])[0, 0]
 ```
 
-`available_var_fields` is `["alt", "ilen", "start", "ref"]`. Each `(region, sample, ploid)` returns exactly the calls its haplotype is built from, so the records and the haplotype always agree. Output matches a `.svar`-backed dataset of the same data, with these documented differences:
+`available_var_fields` is `["alt", "ilen", "start", "ref"]` plus the store's INFO/FORMAT fields (see "Variant fields" below). Each `(region, sample, ploid)` returns exactly the calls its haplotype is built from, so the records and the haplotype always agree. Output matches a `.svar`-backed dataset of the same data, with these documented differences:
 
 - **Calls that do not overlap the jitter-padded region are not returned.** A `.svar` dataset stores calls from the first site that overlaps the padded region in *any* haplotype. When a deletion on one haplotype reaches into the region, a `.svar` dataset can also return another haplotype's calls that lie wholly before the region. A `.svar3` dataset does not. Haplotypes are byte-identical either way.
 - **REF alleles are not stored in SVAR3.** `var_fields=["ref"]` reads them from the reference FASTA (`reference[start : start + 1 + max(-ilen, 0)]`), which is why `reference=` is required. A pure deletion's `alt` is its anchor base, also read from the reference, as on `.svar`.
-- **INFO/FORMAT fields** (`AF`, `dosage`, and so on) are not available as `var_fields` on `.svar3` yet, and requesting one raises `ValueError`.
+- **INFO/FORMAT fields exist only if the store was converted with them** (`info_fields=` / `format_fields=` on `genoray.SparseVar3.from_vcf`). There is no `dosage` builtin: a `.svar` dataset's `dosage` (FORMAT DS) is the `.svar3` field `DS`, when the store was converted with `format_fields=["DS"]`.
 
 `dummy_variant`, `unphased_union=True`, flank tokens (`flank_length`), variant windows and `var_filter="exonic"` raise `ValueError` on `.svar3` in this version.
 
@@ -191,10 +191,19 @@ For a **`.svar2`-backed** dataset, `available_var_fields` is narrower:
 written with (via `genoray.SparseVar2.from_vcf(info_fields=[...], format_fields=[...])`) —
 **`"ref"` and `"dosage"` are not valid `var_fields` for `.svar2` and requesting either raises**.
 
-For a **`.svar3`-backed** dataset, `available_var_fields` is `["alt", "ilen", "start", "ref"]`;
-`ref` is read from the reference FASTA (see [Variants from an SVAR3 store](#variants-from-an-svar3-store)).
+For a **`.svar3`-backed** dataset, `available_var_fields` is `["alt", "ilen", "start", "ref"]`
+followed by the store's INFO/FORMAT fields, in store order; `ref` is read from the reference FASTA
+(see [Variants from an SVAR3 store](#variants-from-an-svar3-store)). The store fields are only those
+the store was converted with (`genoray.SparseVar3.from_vcf(..., info_fields=[...], format_fields=[...])`),
+so check `ds.available_var_fields`. Each is keyed by its bare name, or `"INFO/<name>"` /
+`"FORMAT/<name>"` when the name is stored as both (or is a builtin name), as in genoray's
+`SparseVar3.available_fields`. Values keep the stored dtype (genoray narrows an `Integer` field
+to the smallest dtype that holds its values, e.g. `uint16`). An INFO value is the site's; a FORMAT
+value is the sample's, and a missing one is the dtype's sentinel (`NaN` for floats) or the field's
+default, as in `SparseVar3.decode`. `Dataset.from_svar3(..., var_fields=[...])` takes them at open
+time, like `Dataset.open`. A repeated name is emitted once.
 
-A requested `.svar2` store field shows up on both output kinds:
+A requested `.svar2` store field shows up on both output kinds (on `.svar3`, `"variants"` only):
 
 ```python
 ds = gvl.Dataset.open("ds.gvl", reference="ref.fa", var_fields=["AF"])

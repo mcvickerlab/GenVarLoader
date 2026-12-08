@@ -266,6 +266,7 @@ class Dataset:
         rng: int | np.random.Generator | None = False,
         deterministic: bool = True,
         rc_neg: bool = True,
+        var_fields: list[str] | None = None,
     ) -> RaggedDataset[RaggedSeqs, None]:
         """Open an SVAR3 (``.svar3``) store directly over BED regions, without :func:`gvl.write <genvarloader.write>`.
 
@@ -296,6 +297,11 @@ class Dataset:
             rng: Random seed or generator for stochastic operations.
             deterministic: As :meth:`Dataset.open`'s ``deterministic``.
             rc_neg: Whether to reverse-complement sequences on negative strands.
+            var_fields: As :meth:`Dataset.open`'s ``var_fields``: the variant
+                fields ``with_seqs("variants")`` emits. Besides ``alt``, ``ilen``,
+                ``start`` and ``ref``, any INFO/FORMAT field the store was
+                converted with (``info_fields=`` / ``format_fields=``); see
+                :attr:`available_var_fields`.
 
         Returns:
             The dataset.
@@ -303,7 +309,8 @@ class Dataset:
         Raises:
             ValueError: ``samples`` has a name the store lacks or a duplicate,
                 or the store has duplicate sample names; ``max_jitter`` is
-                negative; or ``jitter`` is negative or above ``max_jitter``.
+                negative; ``jitter`` is negative or above ``max_jitter``; or
+                ``var_fields`` names a field the store does not have.
         """
         from ._from_svar3 import Svar3OpenRequest
 
@@ -319,6 +326,7 @@ class Dataset:
             rng=rng,
             deterministic=deterministic,
             rc_neg=rc_neg,
+            var_fields=var_fields,
         ).resolve()
 
     def with_settings(
@@ -486,7 +494,10 @@ class Dataset:
         if var_fields is not None:
             missing = list(set(var_fields) - set(self.available_var_fields))
             if missing or not isinstance(self._seqs, Haps):
-                raise ValueError(f"Missing variant fields: {missing}")
+                raise ValueError(
+                    f"Missing variant fields: {missing}."
+                    f" Available: {self.available_var_fields}"
+                )
 
             # Each backend knows how (and whether) to make the requested
             # fields readable: SVAR1 lazily memmaps the columns, SVAR2 reads

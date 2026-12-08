@@ -4,7 +4,12 @@ A cell (one query's ploid) gets exactly the calls the haplotype reconstruction
 consumes for it (``svar3_variants``; see ``src/svar3/variants.rs``), so its
 records and its reconstructed haplotype always agree. The fields and their
 order match SVAR1's :func:`~._flat_variants.get_variants_flat`: ``alt``,
-``start``, then ``ref`` and ``ilen`` when requested.
+``start``, then ``ref`` and ``ilen`` when requested, then the requested stored
+INFO/FORMAT fields in ``var_fields`` order. The FFI returns each stored field
+as raw little-endian bytes per call; they are viewed with the dtype the store
+records (:meth:`Svar3Haps.var_field_dtype`). INFO is the site's value, FORMAT
+the sample's; a missing value is the dtype's sentinel or the field's default,
+as in ``SparseVar3.decode``.
 
 genoray stores no anchor base for a pure deletion; the FFI recovers it from the
 reference, so a deletion's ``alt`` is its anchor base as in SVAR1. ``ref`` is
@@ -48,13 +53,13 @@ def svar3_variants_flat(
             contig column is read (the read window comes from the region index).
 
     Returns:
-        The records, with fields ``alt``, ``start``, then ``ref`` and ``ilen`` when
-        in ``haps.var_fields``.
+        The records, with fields ``alt``, ``start``, then ``ref``, ``ilen`` and
+        the stored INFO/FORMAT fields that are in ``haps.var_fields``.
 
     Raises:
         ValueError: An option this output does not support on SVAR3 yet is set.
     """
-    from ._svar3_haps import _unsupported
+    from ._svar3_haps import _BUILTIN_VAR_FIELDS, _unsupported
 
     haps._guard_unsupported()
     if haps.unphased_union:
@@ -71,6 +76,7 @@ def svar3_variants_flat(
     regions = np.asarray(regions, np.int32)
     r_q, cell_haps = haps._cells(idx)
     want_ref = "ref" in haps.var_fields
+    stored = [f for f in haps.var_fields if f not in _BUILTIN_VAR_FIELDS]
 
     rows: list[NDArray[np.intp]] = []
     cell_lens: list[NDArray[np.int64]] = []
@@ -80,6 +86,7 @@ def svar3_variants_flat(
     alt: list[NDArray[np.uint8]] = []
     ref_lens: list[NDArray[np.int64]] = []
     ref_bytes: list[NDArray[np.uint8]] = []
+    field_vals: dict[str, list[NDArray]] = {f: [] for f in stored}
     for ci, qsel in haps._contig_groups(regions):
         ref_, ref_offsets = haps._ref_for_contig(ci)
         g_haps = np.ascontiguousarray(cell_haps[qsel], np.uint32)
@@ -89,7 +96,7 @@ def svar3_variants_flat(
             haps._ds_to_store[ci],
             windows,
             g_haps,
-            [],
+            stored,
             ref_,
             ref_offsets,
             should_parallelize(_window_work(windows, P)),
@@ -102,6 +109,9 @@ def svar3_variants_flat(
         ilen.append(g_ilen)
         alt_lens.append(np.diff(np.asarray(d["alt_offsets"], np.int64)))
         alt.append(np.asarray(d["alt"], np.uint8))
+        for f in stored:
+            raw = np.asarray(d[f"field:{f}"], np.uint8)
+            field_vals[f].append(raw.view(haps.var_field_dtype(f).newbyteorder("<")))
         if want_ref:
             lens, data = _ref_alleles(ref_, g_pos, g_ilen, np.uint8(ref.pad_char))
             ref_lens.append(lens)
@@ -159,6 +169,9 @@ def svar3_variants_flat(
         )
     if "ilen" in haps.var_fields:
         fields["ilen"] = _Flat.from_offsets(all_ilen[rec], shape, row_offsets)
+    for f in stored:
+        vals = _cat(field_vals[f], haps.var_field_dtype(f))[rec]
+        fields[f] = _Flat.from_offsets(vals, shape, row_offsets)
     return _FlatVariants(fields)
 
 
@@ -239,7 +252,7 @@ def _take_cells(
     return rec.astype(np.int32), row_offsets
 
 
-def _cat(parts: list[NDArray], dtype: type) -> NDArray:
+def _cat(parts: list[NDArray], dtype: "type | np.dtype") -> NDArray:
     if not parts:
         return np.empty(0, dtype)
     return np.concatenate(parts).astype(dtype, copy=False)
