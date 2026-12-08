@@ -26,7 +26,7 @@ same Rust core (``plan_svar3_haplotype_segments``) instead of bytes.
 flank tokens (``VariantsOpt(flank_length=...)``, reference or haplotype source).
 ``with_seqs(VarWindowOpt(...))`` returns the same calls as flat variant windows,
 built on the CPU or, with ``deferred=True`` / ``device=``, as a ``WindowPayload``
-(``_svar3_variants.py``). Haplotype-source flanks see only the row's own calls.
+(``_svar3_variants.py``). Haplotype-source flanks see only the row's own calls (after ``var_filter``).
 Every output needs a reference: a deletion's ALT anchor base and the ``ref``
 field are read from it. Everything else (annotated haps, spliced variant
 windows, haplotype-source flanks with ``unphased_union`` or a deferred/device
@@ -527,6 +527,11 @@ class Svar3Haps(Haps[_H]):
         if self.reference is None:
             raise ValueError(NO_REFERENCE_MSG)
         if issubclass(self.kind, _FlatVariantWindows):
+            if not flat:
+                raise ValueError(
+                    "with_seqs('variant-windows') requires the flat output format;"
+                    " call with_output_format('flat')."
+                )
             return cast(
                 _H, svar3_variant_windows_flat(self, np.asarray(idx, np.intp), regions)
             )

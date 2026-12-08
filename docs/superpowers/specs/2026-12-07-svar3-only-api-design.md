@@ -238,7 +238,7 @@ bound there is no cache to share between workers. Adds ~1–2 days to Phase 1.
 
 - Reference-source windows on top of Phase 2's flat arrays (shared window
   kernels).
-- `flank_source="haplotype"`: haplotype flanks via the SVAR3 reconstruct core.
+- `flank_source="haplotype"`: haplotype flanks from the shared window kernel's `hap_flanks` over the row's own calls (after `var_filter`), not the SVAR3 reconstruct core; see P3-D2.
 - Deferred / device `WindowPayload` for SVAR3 (reuse the `_gpu` window payload
   path from #436/#437).
 

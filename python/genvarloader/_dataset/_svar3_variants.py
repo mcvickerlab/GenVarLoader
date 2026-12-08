@@ -206,7 +206,7 @@ def svar3_variant_windows_flat(
         haps,
         idx,
         regions,
-        want_ref=opt.ref == "allele" or "ref" in haps.var_fields,
+        want_ref=opt.ref == "allele",
     )
     L = opt.flank_length
     shape: tuple[int | None, ...] = (b, g.eff_P, None)

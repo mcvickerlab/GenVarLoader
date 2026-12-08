@@ -185,6 +185,16 @@ def test_svar3_windows_deferred_payload_matches_svar1(
         assert np.array_equal(np.asarray(got.fields[k].data), np.asarray(f.data)), k
 
 
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_svar3_windows_require_flat_output(which, deferred, written, stores, src):
+    """As SVAR1: variant windows under ragged output raise, deferred or not."""
+    _, ref = src
+    ds = _svar3(which, written, stores, ref).with_seqs(_opt(deferred=deferred))
+    with pytest.raises(ValueError, match="flat"):
+        ds[:, :]
+
+
 def _loader_main(mode: str, svar3: str, ref: str) -> None:
     """Run in a fresh interpreter by the test; raises on any mismatch."""
     ds = _windows_ds(

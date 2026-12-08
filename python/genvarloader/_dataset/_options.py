@@ -119,7 +119,7 @@ class VariantsOpt:
     applied, so ``flank5 . ALT . flank3`` is exactly the haplotype around the
     variant. Only variants within the queried region are applied (flank bases past
     the region edge stay reference). Incompatible with ``unphased_union``. On an
-    SVAR3 dataset, only the calls of that row's own haplotype are applied.
+    SVAR3 dataset, only the calls of that row's own haplotype (after ``var_filter``) are applied.
 
     ``device`` (e.g. ``"cuda:0"``; a ``torch.device`` is stored as its ``str``)
     builds the flank tokens on that device. ``deferred=True`` makes ``ds[...]``

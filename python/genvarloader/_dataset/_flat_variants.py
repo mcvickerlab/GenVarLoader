@@ -333,7 +333,9 @@ class VarWindowOpt:
     applied to the flanks, so ``alt_window`` is exactly the haplotype around the
     variant and ``ref_window`` is that context with the variant reverted. Only
     variants within the queried region are applied; flank bases past the region
-    edge stay reference. Not supported with ``unphased_union``.
+    edge stay reference. Not supported with ``unphased_union``. On an SVAR3
+    dataset, only the calls of that row's own haplotype (after ``var_filter``) are
+    applied.
 
     By default the window tokens are built on the CPU. ``device`` (a device string
     such as ``"cuda:0"``; a ``torch.device`` is stored as its ``str``) builds them
