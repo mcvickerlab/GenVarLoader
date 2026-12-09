@@ -1695,13 +1695,22 @@ class Dataset:
     ) -> NDArray[np.int32]:
         """The number of variants in the dataset for specified regions and samples.
 
+        Indexing follows ``ds[regions, samples]``: two integer arrays of the same shape
+        select paired ``(region, sample)`` items (not their outer product), and slices
+        give the full grid. Under ``unphased_union`` the ploidy axis is folded to 1
+        (the naive sum over haplotypes).
+
+        .. note::
+            On ``.svar2`` and ``.svar3`` datasets this currently returns zeros (#363).
+            :meth:`n_allele_bases` decodes and is correct on every backend.
+
         Args:
             regions: Regions to compute the number of variants for.
             samples: Samples to compute the number of variants for.
 
         Returns:
             Array with shape (..., ploidy). The number of variants in the dataset for the specified regions and samples.
-            If the dataset does not have genotypes, this will return :code:`None`.
+            Datasets without genotypes return zeros with ploidy 1.
         """
         if regions is None:
             regions = slice(None)
@@ -1733,6 +1742,75 @@ class Dataset:
             n_vars = n_vars.reshape(*out_reshape, n_vars.shape[-1])
 
         return n_vars
+
+    def n_allele_bases(
+        self,
+        regions: Idx | None = None,
+        samples: StrIdx | None = None,
+        *,
+        alleles: Literal["ref+alt", "ref", "alt"] = "ref+alt",
+    ) -> NDArray[np.int64]:
+        """Total allele bases carried by each (region, sample), summed over haplotypes.
+
+        Per variant, the REF allele is ``1 + max(-ilen, 0)`` bases and the ALT allele is
+        ``1 + max(ilen, 0)`` bases (a deletion's ALT is its anchor base). Use this to
+        budget variant-window tokens without reconstructing anything: with
+        ``VarWindowOpt(ref="window", alt="window", flank_length=L)`` an item's
+        ``ref_window`` plus ``alt_window`` tokens are
+        ``n_allele_bases(...) + 4 * L * n_variants``.
+
+        Indexing follows ``ds[regions, samples]`` and :meth:`n_variants`. Counts
+        include ``min_af``/``max_af`` filtering but not ``var_filter`` or
+        ``dummy_variant``. Unlike :meth:`n_variants`, this decodes the variants, so it
+        is correct on ``.svar2`` and ``.svar3`` datasets, at decode cost.
+
+        Args:
+            regions: Regions to measure.
+            samples: Samples to measure.
+            alleles: Which alleles to count: ``"ref+alt"`` (default), ``"ref"`` or ``"alt"``.
+
+        Returns:
+            int64 array with the shape of ``ds[regions, samples]`` (no ploidy axis).
+
+        Raises:
+            ValueError: If the dataset has no genotypes or ``alleles`` is invalid.
+            NotImplementedError: For spliced datasets.
+        """
+        if alleles not in ("ref+alt", "ref", "alt"):
+            raise ValueError(
+                f"alleles must be 'ref+alt', 'ref' or 'alt', got {alleles!r}."
+            )
+        if not isinstance(self._seqs, Haps):
+            raise ValueError("Dataset has no genotypes to count allele bases from.")
+        if self.is_spliced:
+            raise NotImplementedError(
+                "n_allele_bases does not support spliced datasets."
+            )
+
+        if regions is None:
+            regions = slice(None)
+        if samples is None:
+            samples = slice(None)
+        ds_idx, squeeze, out_reshape = self._idxer.parse_idx((regions, samples))
+        ds_idx = np.atleast_1d(ds_idx)
+        r_idx, _ = np.unravel_index(ds_idx, self.full_shape)
+
+        _, ref_bases, alt_bases = self._seqs.measure_variant_payload(
+            ds_idx, self._full_regions[r_idx]
+        )
+        if alleles == "ref":
+            out = ref_bases
+        elif alleles == "alt":
+            out = alt_bases
+        else:
+            out = ref_bases + alt_bases
+        out = out.astype(np.int64, copy=False)
+
+        if squeeze:
+            out = out.squeeze(0)
+        if out_reshape is not None:
+            out = out.reshape(out_reshape)
+        return out
 
     def _output_bytes_per_instance(
         self,
