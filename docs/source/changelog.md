@@ -97,6 +97,88 @@
 # Changelog
 
 
+# Changelog
+
+
+## v0.44.0 (2026-12-09)
+
+### BREAKING CHANGE
+
+- SVAR2- and SVAR3-backed "variants" output now requires a
+reference FASTA (ValueError otherwise). SVAR2 pure-deletion ALT is now the
+anchor base reference[pos] instead of b"". SVAR2 variants-path guards
+(splice, exonic variant-windows, jitter right-clip) and min_af/max_af now
+raise ValueError instead of NotImplementedError. min_af/max_af are deprecated
+on every backend (DeprecationWarning) and raise ValueError on SVAR3.
+Dataset.from_svar3 now requires `reference`.
+
+### Feat
+
+- **dataset**: add Dataset.n_allele_bases; document paired n_variants
+- **dataset**: public region metadata and variant-filter accessors
+- **api**: export FlatWindow and StrIdx; un-prefix FlatVariantWindows
+- **svar3**: deferred/device variant-window payloads; docs
+- **svar3**: haplotype-source flanks for variants and variant windows
+- **svar3**: variant-windows output with SVAR1 parity
+- **svar3**: exonic/dummy/union/flanks on SVAR3 variants; deprecate min_af/max_af
+- **svar3**: INFO/FORMAT var_fields on SVAR3 variants
+- **svar3**: variants output on SVAR3 with SVAR1 parity
+- **svar3**: svar3_variants FFI returns flat calls and stored fields per cell
+- **loaders**: rebuild datasets from a picklable recipe so from_svar3 works with every loader mode
+- **dataset**: Dataset.from_svar3 opens an SVAR3 store without gvl.write
+- **api**: VariantsOpt and VarWindowOpt(deferred) replace with_settings flank_build/flank_device
+- **api**: HapOpt output option replaces with_settings hap_build/hap_device/hap_translate
+- **gpu**: translate spliced SVAR3 haplotypes to protein on device
+- **gpu**: translate DNA to protein on device
+- **gpu**: deliver SVAR3 haplotypes on device via ds[...], payloads and DataLoader
+- **gpu**: gather haplotypes on device from a segment payload
+- **svar3**: plan haplotypes as copy segments sharing the CPU core
+- **svar3**: spliced haplotypes from SVAR3-backed datasets
+- **svar3**: read haplotypes from SVAR3-backed datasets
+- **svar3**: write datasets backed by a .svar3 store
+- **svar3**: Svar3Store reader handle
+- **gpu**: device delivery via Dataset indexing and to_dataloader(device=)
+- **gpu**: Triton variant-window and flank-token kernels with build_windows
+- **gpu**: WindowPayload deferred build for variant windows and flank tokens
+- **gpu**: 2-bit GpuReference with Triton decode kernel
+- haplotype (personalized) variant flanks via flank_source (#430)
+- **svar2**: flat "variants" output with ride-along flank_tokens (#427)
+
+### Fix
+
+- **svar3**: require flat output for variant windows; review follow-ups
+- **svar**: final-review fixes; SVAR2/SVAR3 variants breaking changes
+- **svar2**: ref var_field, ValueError guards, doc corrections
+- **svar2**: deletions carry the anchor base; variants output requires a reference
+- **svar3**: replay unspliced views in double_buffered, validate from_svar3 jitter
+- **api**: attribute with_seqs/with_settings deprecations to the user's call
+- **api**: HapOpt tracks/buffered-mode conflicts raise ValueError
+- **gpu**: require CUDA (or the interpreter) for translate_on_device
+- **gpu**: keep the haplotype segment planner off rayon's global pool in forked workers
+- **svar3**: forked workers pad serially; narrow fork docs
+- **svar3**: DataLoader workers no longer hang after a parallel read in the parent
+- **gpu**: address task 3 review
+- **svar3**: read .svar3 without Python SparseVar3; final review fixes
+- **gpu**: clear ImportError without gpu extra, weak GPU ref cache, namedtuple batches
+- **tracks**: lay out multi-track output (b, t, [p], l), not track-major
+
+### Refactor
+
+- **svar3**: rename the extended region end to fetch_end and compute it per batch when not stored
+
+### Perf
+
+- **gpu**: re-benchmark GPU variant windows after the overhead cut
+- **gpu**: cut per-batch host overhead of GPU variant-window builds
+- **svar3**: per-row read fetch bound without a contig site table
+- **gpu**: fix CPU baseline device copy in haplotype benchmark; rerun
+- **gpu**: benchmark GPU haplotypes at Borzoi scale
+- **gpu**: benchmark GPU variant windows vs CPU
+- **bench**: re-run Rayon prefault sweep with fixed mmap threshold and fault counts
+- **bench**: Rayon retest with pre-faulted haplotype output buffer
+- **genotypes**: zero-copy (2, n) offsets view instead of per-batch copy
+- **flat**: single-pass tokenized flank and window assembly
+
 ## v0.43.2 (2026-11-17)
 
 ### Fix
