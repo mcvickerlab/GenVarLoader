@@ -2,7 +2,7 @@
 
 Pins the fix in ``Dataset._output_bytes_per_instance`` for the case where a
 (region, sample, ploid) group gets dummy-filled by
-``_FlatVariants.fill_empty_groups`` / ``_FlatVariantWindows.fill_empty_groups``
+``_FlatVariants.fill_empty_groups`` / ``FlatVariantWindows.fill_empty_groups``
 -- either because it has 0 real on-disk variants, or (the regression this
 file targets) because ``min_af``/``max_af`` filtering removes all of that
 group's real variants even though it had some on-disk. In the latter case,

@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 import genvarloader as gvl
-from genvarloader._dataset._flat_variants import _FlatVariantWindows
+from genvarloader._dataset._flat_variants import FlatVariantWindows
 from tests.dataset import test_svar3_dataset as _parity
 from tests.dataset.test_svar3_dataset import _BED, _MAX_JITTER
 from tests.dataset.test_svar3_variants import _svar1, _svar3, _to_lists, _variants
@@ -45,8 +45,8 @@ def _windows_ds(ds, opt, **settings):
     return ds.with_settings(**settings) if settings else ds
 
 
-def _assert_windows_equal(a: _FlatVariantWindows, b: _FlatVariantWindows) -> None:
-    assert isinstance(a, _FlatVariantWindows) and isinstance(b, _FlatVariantWindows)
+def _assert_windows_equal(a: FlatVariantWindows, b: FlatVariantWindows) -> None:
+    assert isinstance(a, FlatVariantWindows) and isinstance(b, FlatVariantWindows)
     for name in _WINDOWS:
         wa, wb = getattr(a, name), getattr(b, name)
         assert (wa is None) == (wb is None), name
@@ -88,7 +88,7 @@ def test_svar3_windows_match_svar1(
     ds1 = _windows_ds(_svar1(written, ref), opt, **kw)
     ds3 = _windows_ds(_svar3(which, written, stores, ref), opt, **kw)
     got, want = ds3[:, :], ds1[:, :]
-    assert isinstance(want, _FlatVariantWindows)
+    assert isinstance(want, FlatVariantWindows)
     assert len(want.fields["start"].data) > 0, "fixture has no calls"
     _assert_windows_equal(got, want)
 
@@ -128,7 +128,7 @@ def test_svar3_windows_exonic_matches_variants(written, stores, src):
     base = _svar3("from_svar3", written, stores, ref).with_settings(var_filter="exonic")
     win = _windows_ds(base, _opt())[:, :]
     var = base.with_seqs("variants").with_output_format("flat")[:, :]
-    assert isinstance(win, _FlatVariantWindows)
+    assert isinstance(win, FlatVariantWindows)
     assert np.array_equal(
         np.asarray(win.fields["start"].data), np.asarray(var.fields["start"].data)
     )

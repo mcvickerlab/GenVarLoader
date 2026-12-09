@@ -10,7 +10,7 @@ from ._reference import GpuReference
 from ._translate import translate_on_device
 
 if TYPE_CHECKING:
-    from .._dataset._flat_variants import _FlatVariants, _FlatVariantWindows
+    from .._dataset._flat_variants import _FlatVariants, FlatVariantWindows
 
 __all__ = [
     "DeviceHaps",
@@ -25,7 +25,7 @@ __all__ = [
 
 def build_windows(
     payload: WindowPayload, gpu_ref: GpuReference
-) -> _FlatVariantWindows | _FlatVariants:
+) -> FlatVariantWindows | _FlatVariants:
     """Build a deferred payload's window / flank tokens on ``gpu_ref``'s device.
 
     Equivalent to ``payload.to_device(gpu_ref)``. Every buffer of the result is a

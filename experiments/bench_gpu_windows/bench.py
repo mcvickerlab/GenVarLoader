@@ -302,7 +302,7 @@ def _to_device(x, device):
 
 
 def eager_to_device(out, device):
-    """Copy every buffer of an eager ``_FlatVariantWindows`` to ``device``."""
+    """Copy every buffer of an eager ``FlatVariantWindows`` to ``device``."""
     moved = []
     for w in out._present().values():
         moved += [_to_device(a, device) for a in (w.data, w.seq_offsets, w.var_offsets)]

@@ -276,7 +276,7 @@ def test_gen_variants_af(phased_svar_gvl, reference, monkeypatch):
 
 @skip_unless_gen
 def test_gen_variant_windows(phased_svar_gvl, reference, monkeypatch):
-    """Generates ds_variant_windows: variant-windows mode (_FlatVariantWindows)."""
+    """Generates ds_variant_windows: variant-windows mode (FlatVariantWindows)."""
     ds = (
         gvl.Dataset.open(phased_svar_gvl, reference=reference)
         .with_tracks(False)

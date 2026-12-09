@@ -19,7 +19,7 @@ import torch
 import triton
 from numpy.typing import NDArray
 
-from .._dataset._flat_variants import _FlatVariants, _FlatVariantWindows, _FlatWindow
+from .._dataset._flat_variants import _FlatVariants, FlatVariantWindows, FlatWindow
 from .._flat import _Flat
 from ._kernels import (
     HDR_ALT,
@@ -60,7 +60,7 @@ _WINDOW_KINDS = ("ref_window", "alt_window", "flank_tokens")
 
 def build_windows(
     payload: WindowPayload, gpu_ref: GpuReference
-) -> _FlatVariantWindows | _FlatVariants:
+) -> FlatVariantWindows | _FlatVariants:
     """Build a payload's window / flank tokens on ``gpu_ref``'s device.
 
     Every buffer of the result is a torch tensor on ``gpu_ref.device``: token data,
@@ -81,7 +81,7 @@ def build_windows(
         gpu_ref: The packed reference genome the dataset was opened with.
 
     Returns:
-        ``_FlatVariantWindows`` for ``kind="windows"``, or ``_FlatVariants`` with
+        ``FlatVariantWindows`` for ``kind="windows"``, or ``_FlatVariants`` with
         ``flank_tokens`` for ``kind="variants"``.
 
     Raises:
@@ -203,7 +203,7 @@ def _launch(
 
 def _assemble(
     plan: _StagePlan, dev: _Staged, data: torch.Tensor, payload: WindowPayload
-) -> _FlatVariantWindows | _FlatVariants:
+) -> FlatVariantWindows | _FlatVariants:
     """Wrap the device buffers in the same output objects as the CPU path."""
     row_offsets = dev(plan.k_rows)
     dev_fields = {k: _finish_obj(v, dev) for k, v in plan.fields.items()}
@@ -215,10 +215,10 @@ def _assemble(
         lo += total
     if payload.kind == "windows":
         windows = {
-            name: _FlatWindow(d, off, row_offsets, (*outer, None, None))
+            name: FlatWindow(d, off, row_offsets, (*outer, None, None))
             for name, (d, off) in tokens.items()
         }
-        return _FlatVariantWindows(dev_fields, **windows)
+        return FlatVariantWindows(dev_fields, **windows)
 
     out = _FlatVariants(dev_fields)
     d, _ = tokens["flank_tokens"]

@@ -57,8 +57,8 @@ from ..genvarloader import (
 from ._flat_variants import (
     _FlatAlleles,
     _FlatVariants,
-    _FlatVariantWindows,
-    _FlatWindow,
+    FlatVariantWindows,
+    FlatWindow,
     _assemble_variant_buffers_rust,
 )
 from ._intervals import intervals_to_tracks
@@ -543,7 +543,7 @@ class Svar2Haps(Haps[_H]):
     ) -> _H:
         self._guard_unsupported(splice_plan)
 
-        if issubclass(self.kind, (RaggedVariants, _FlatVariantWindows)):
+        if issubclass(self.kind, (RaggedVariants, FlatVariantWindows)):
             if splice_plan is not None:
                 raise ValueError(
                     "Spliced output is not supported for the 'variants' or "
@@ -558,7 +558,7 @@ class Svar2Haps(Haps[_H]):
                     " VariantsOpt(deferred=True / device=...)) are not supported for"
                     " SVAR2 (.svar2) datasets."
                 )
-            if self.filter == "exonic" and issubclass(self.kind, _FlatVariantWindows):
+            if self.filter == "exonic" and issubclass(self.kind, FlatVariantWindows):
                 raise ValueError(
                     "var_filter='exonic' is not supported for SVAR2 "
                     "variant-window output."
@@ -573,7 +573,7 @@ class Svar2Haps(Haps[_H]):
                     f" jitter>0 (here jitter={jitter}) is not yet supported: the"
                     " read-bound decode does not right-clip to the post-jitter window."
                 )
-            if issubclass(self.kind, _FlatVariantWindows):
+            if issubclass(self.kind, FlatVariantWindows):
                 return cast(_H, self._reconstruct_variant_windows(idx, regions))
             # RC is applied by the caller (_getitem_unspliced) for both variant
             # outputs, so to_rc is intentionally ignored here (mirrors SVAR1 Haps).
@@ -1546,7 +1546,7 @@ class Svar2Haps(Haps[_H]):
 
     def _reconstruct_variant_windows(
         self, idx: NDArray[np.integer], regions: NDArray[np.integer]
-    ) -> _FlatVariantWindows:
+    ) -> FlatVariantWindows:
         """Variant-windows for svar2: decode variants per contig group, then run the shared ``assemble_variant_buffers`` window kernel over the decoded arrays via an identity gather.
 
         ``ref="allele"`` is blocked upstream, so ref is always a
@@ -1661,12 +1661,12 @@ class Svar2Haps(Haps[_H]):
                 fields["ilen"] = _Flat.from_offsets(cat_ilen[0], shape, row_off)
             for j, k in enumerate(req_keys):
                 fields[k] = _Flat.from_offsets(cat_fields[0][j], shape, row_off)
-            win = _FlatVariantWindows(fields)
+            win = FlatVariantWindows(fields)
             for name in win_data:
                 setattr(
                     win,
                     name,
-                    _FlatWindow(
+                    FlatWindow(
                         win_data[name][0], win_seq_off[name][0], row_off, wshape
                     ),
                 )
@@ -1695,7 +1695,7 @@ class Svar2Haps(Haps[_H]):
                 )
                 fg = fc[:0].copy() if src.size == 0 else fc[src]
                 fields[k] = _Flat.from_offsets(fg, shape, row_off_g)
-            win = _FlatVariantWindows(fields)
+            win = FlatVariantWindows(fields)
             for name in win_data:
                 data_c = np.concatenate(win_data[name])
                 grouped_seq_off = lengths_to_offsets(
@@ -1704,7 +1704,7 @@ class Svar2Haps(Haps[_H]):
                 nd, nvar, nseq = _ragged_arange_gather_2level(
                     data_c, grouped_row_off, grouped_seq_off, perm
                 )
-                setattr(win, name, _FlatWindow(nd, nseq, nvar, wshape))
+                setattr(win, name, FlatWindow(nd, nseq, nvar, wshape))
 
         if self.dummy_variant is not None:
             win = win.fill_empty_groups(

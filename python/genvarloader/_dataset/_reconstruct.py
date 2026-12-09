@@ -26,7 +26,7 @@ from .._utils import lengths_to_offsets, track_major_to_query_major
 from ._haps import _H, Haps, ReconstructionRequest, Svar1Haps, _NewH, _Variants
 from ._insertion_fill import Repeat5p
 from ._insertion_fill import lower as _lower_insertion_fills
-from ._flat_variants import _FlatVariantWindows
+from ._flat_variants import FlatVariantWindows
 from ._protocol import Reconstructor
 from ._rag_variants import RaggedVariants
 from ._ref import Ref
@@ -309,7 +309,7 @@ def _build_reconstructor(
             "haplotypes": RaggedSeqs,
             "annotated": RaggedAnnotatedHaps,
             "variants": RaggedVariants,
-            "variant-windows": _FlatVariantWindows,
+            "variant-windows": FlatVariantWindows,
         }
         active_seqs = seqs.to_kind(kind_map[seqs_kind])
     else:

@@ -45,7 +45,7 @@ def _is_device_array(a: Any) -> bool:
 
 
 def _field_arrays(obj: Any) -> list[Any]:
-    """The data buffers of a flat field object (``_Flat`` / ``_FlatAlleles`` / ``_FlatWindow``)."""
+    """The data buffers of a flat field object (``_Flat`` / ``_FlatAlleles`` / ``FlatWindow``)."""
     return [getattr(obj, n) for n in ("data", "byte_data") if hasattr(obj, n)]
 
 
@@ -211,24 +211,31 @@ class _FlatAlleles:
 
 
 @dataclass(slots=True)
-class _FlatWindow:
-    """Two-level flat token buffer for ref/alt windows, shape (b, p, ~v, ~win).
+class FlatWindow:
+    """Two-level flat token buffer for ref/alt windows, shape ``(b, p, ~v, ~win)``.
 
-    Mirrors _FlatAlleles but `data` holds tokens (configured int dtype), not bytes,
-    so to_ragged() drops the byte/bytestring string parameters. Both inner axes
-    (variant count and window length) are ragged, so to_ragged() returns a numeric
-    two-ragged-axis _core.Ragged with shape (b, p, ~v, ~w).
+    One of the per-allele buffers of :class:`FlatVariantWindows` (``ref_window``,
+    ``alt_window``, ``ref``, ``alt``). Both inner axes (variants per haplotype and
+    tokens per window) are ragged. Window ``j`` of haplotype group ``g`` is
+    ``data[seq_offsets[var_offsets[g] + j] : seq_offsets[var_offsets[g] + j + 1]]``.
+    Use :meth:`to_ragged` for a nested :class:`~seqpro.rag.Ragged` view.
+
+    Attributes:
+        data: Flat token buffer (``uint8`` or ``int32``, per the configured token dtype).
+        seq_offsets: Per-variant window offsets into ``data``, length ``n_variants + 1``.
+        var_offsets: Per-(item, ploid) variant offsets into ``seq_offsets``, length ``b * p + 1``.
+        shape: Logical shape, with ``None`` for the ragged axes.
     """
 
-    data: NDArray  # tokens (uint8 or int32), flat
-    seq_offsets: NDArray[np.int64]  # per-variant window offsets, n_variants + 1
-    var_offsets: NDArray[np.int64]  # per (instance, ploid) offsets, b*p + 1
+    data: NDArray
+    seq_offsets: NDArray[np.int64]
+    var_offsets: NDArray[np.int64]
     shape: tuple[int | None, ...]
 
     def to_ragged(self):
         from seqpro.rag import Ragged
 
-        _require_host([self.data], "_FlatWindow.to_ragged")
+        _require_host([self.data], "FlatWindow.to_ragged")
         # Build a numeric Ragged with shape (b, p, ~v, ~w): two ragged axes.
         # var_offsets: per-(b*p)-group variant boundaries (len b*p + 1)
         # seq_offsets: per-variant window token boundaries (len n_variants + 1)
@@ -249,40 +256,40 @@ class _FlatWindow:
             ],
         )
 
-    def reshape(self, shape) -> "_FlatWindow":
+    def reshape(self, shape) -> "FlatWindow":
         if isinstance(shape, int):
             shape = (shape,)
         shape = tuple(shape)
         # strip any trailing None defensively, then append our two ragged axes
         while shape and shape[-1] is None:
             shape = shape[:-1]
-        return _FlatWindow(
+        return FlatWindow(
             self.data, self.seq_offsets, self.var_offsets, (*shape, None, None)
         )
 
-    def squeeze(self, axis: int | None = None) -> "_FlatWindow":
+    def squeeze(self, axis: int | None = None) -> "FlatWindow":
         fixed = [d for d in self.shape if d is not None]
         if axis is None:
             fixed = [d for d in fixed if d != 1]
         else:
             del fixed[axis]
-        return _FlatWindow(
+        return FlatWindow(
             self.data, self.seq_offsets, self.var_offsets, (*fixed, None, None)
         )
 
-    def __getitem__(self, key) -> "_FlatWindow":
+    def __getitem__(self, key) -> "FlatWindow":
         """Slice the leading (instance) axis, rebasing both offset levels."""
-        _require_host([self.data], "_FlatWindow.__getitem__")
+        _require_host([self.data], "FlatWindow.__getitem__")
         if not isinstance(key, slice):
             raise TypeError(
-                f"_FlatWindow supports only instance-axis slicing, got {key!r}"
+                f"FlatWindow supports only instance-axis slicing, got {key!r}"
             )
         n_inst = self.shape[0]
         if n_inst is None:
-            raise ValueError("_FlatWindow.__getitem__: leading axis is the ragged axis")
+            raise ValueError("FlatWindow.__getitem__: leading axis is the ragged axis")
         start, stop, step = key.indices(n_inst)
         if step != 1:
-            raise ValueError("_FlatWindow slicing supports step=1 only")
+            raise ValueError("FlatWindow slicing supports step=1 only")
         rows_per_inst = (len(self.var_offsets) - 1) // n_inst if n_inst else 0
         r0, r1 = start * rows_per_inst, stop * rows_per_inst
         v0, v1 = int(self.var_offsets[r0]), int(self.var_offsets[r1])
@@ -294,7 +301,7 @@ class _FlatWindow:
         )
         new_data = self.data[int(self.seq_offsets[v0]) : int(self.seq_offsets[v1])]
         new_shape = (stop - start,) + self.shape[1:]
-        return _FlatWindow(new_data, new_seq, new_var, new_shape)
+        return FlatWindow(new_data, new_seq, new_var, new_shape)
 
 
 def _normalize_token_alphabet(alphabet: "str | bytes | sp.NucleotideAlphabet") -> bytes:
@@ -378,7 +385,7 @@ _WINDOW_FIELD_NAMES = ("ref_window", "alt_window", "ref", "alt")
 
 
 @dataclass(slots=True)
-class _FlatVariantWindows:
+class FlatVariantWindows:
     """Window-mode variants output: scalar fields + per-allele token buffers.
 
     Each allele is emitted either as a flanked window (``ref_window`` /
@@ -389,16 +396,16 @@ class _FlatVariantWindows:
     """
 
     fields: dict[str, Any]  # start / ilen / dosage / info -> _Flat
-    ref_window: _FlatWindow | None = None
-    alt_window: _FlatWindow | None = None
-    ref: _FlatWindow | None = None  # bare tokenized ref allele (no flanks)
-    alt: _FlatWindow | None = None  # bare tokenized alt allele (no flanks)
+    ref_window: FlatWindow | None = None
+    alt_window: FlatWindow | None = None
+    ref: FlatWindow | None = None  # bare tokenized ref allele (no flanks)
+    alt: FlatWindow | None = None  # bare tokenized alt allele (no flanks)
 
     @property
     def shape(self) -> tuple[int | None, ...]:
         return self.fields["start"].shape
 
-    def _present(self) -> dict[str, "_FlatWindow"]:
+    def _present(self) -> dict[str, "FlatWindow"]:
         return {
             n: getattr(self, n)
             for n in _WINDOW_FIELD_NAMES
@@ -410,34 +417,34 @@ class _FlatVariantWindows:
         return bufs + [w.data for w in self._present().values()]
 
     def to_ragged(self):
-        _require_host(self._buffers(), "_FlatVariantWindows.to_ragged")
+        _require_host(self._buffers(), "FlatVariantWindows.to_ragged")
         out = {k: v.to_ragged() for k, v in self.fields.items()}
         for n, w in self._present().items():
             out[n] = w.to_ragged()
         return out
 
-    def reshape(self, shape) -> "_FlatVariantWindows":
+    def reshape(self, shape) -> "FlatVariantWindows":
         present = {n: w.reshape(shape) for n, w in self._present().items()}
-        return _FlatVariantWindows(
+        return FlatVariantWindows(
             {k: v.reshape(shape) for k, v in self.fields.items()}, **present
         )
 
-    def squeeze(self, axis: int | None = None) -> "_FlatVariantWindows":
+    def squeeze(self, axis: int | None = None) -> "FlatVariantWindows":
         present = {n: w.squeeze(axis) for n, w in self._present().items()}
-        return _FlatVariantWindows(
+        return FlatVariantWindows(
             {k: v.squeeze(axis) for k, v in self.fields.items()}, **present
         )
 
     def fill_empty_groups(
         self, dummy: "DummyVariant", unk: int, flank_length: int
-    ) -> "_FlatVariantWindows":
+    ) -> "FlatVariantWindows":
         """Insert one all-``unk`` dummy entry into each empty (b*p) group.
 
         Scalar fields take ``DummyVariant`` values; window fields take ``unk``.
         Window length: ``2*flank_length + len(dummy allele)`` for ref/alt
         windows, ``len(dummy allele)`` for bare ref/alt alleles.
         """
-        _require_host(self._buffers(), "_FlatVariantWindows.fill_empty_groups")
+        _require_host(self._buffers(), "FlatVariantWindows.fill_empty_groups")
         from .._flat import _Flat
 
         new_fields: dict[str, Any] = {}
@@ -446,22 +453,22 @@ class _FlatVariantWindows:
             nd, noff = _fill_empty_scalar(f.data, f.offsets, fill)
             new_fields[name] = _Flat.from_offsets(nd, f.shape, noff)
 
-        present: dict[str, _FlatWindow] = {}
+        present: dict[str, FlatWindow] = {}
         for name, w in self._present().items():
             allele = dummy.alt if name in ("alt", "alt_window") else dummy.ref
             base = len(allele)
             win_len = (2 * flank_length + base) if name.endswith("_window") else base
             dwin = np.full(win_len, unk, dtype=w.data.dtype)
             nd, nvar, nseq = _fill_empty_seq(w.data, w.var_offsets, w.seq_offsets, dwin)
-            present[name] = _FlatWindow(nd, nseq, nvar, w.shape)
+            present[name] = FlatWindow(nd, nseq, nvar, w.shape)
 
-        return _FlatVariantWindows(new_fields, **present)
+        return FlatVariantWindows(new_fields, **present)
 
-    def __getitem__(self, key) -> "_FlatVariantWindows":
+    def __getitem__(self, key) -> "FlatVariantWindows":
         """Slice the leading (instance) axis of every scalar field and window slot."""
-        _require_host(self._buffers(), "_FlatVariantWindows.__getitem__")
+        _require_host(self._buffers(), "FlatVariantWindows.__getitem__")
         present = {n: w[key] for n, w in self._present().items()}
-        return _FlatVariantWindows(
+        return FlatVariantWindows(
             {k: v[key] for k, v in self.fields.items()}, **present
         )
 
@@ -531,7 +538,7 @@ class _FlatVariants:
         ``flank_tokens`` has shape ``(b, ploidy, ~v, 2L)``: its offsets (length
         ``b*ploidy + 1``) bound variants per ``(instance, ploid)`` row, and each
         variant contributes a fixed ``2L``-token run, so it slices with the same
-        two-level rebasing as ``_FlatAlleles``/``_FlatWindow`` rather than the
+        two-level rebasing as ``_FlatAlleles``/``FlatWindow`` rather than the
         generic instance-axis-leading ``_Flat.__getitem__``.
         """
         _require_host(self._buffers(), "_FlatVariants.__getitem__")
@@ -835,7 +842,7 @@ def _fill_empty_fixed(data, offsets, inner, fill):
 def _assemble_variant_buffers_numba_entry(*args, **kwargs):
     """Lazy wrapper for _assemble_variant_buffers_numba to avoid circular import.
 
-    ``_flat_flanks`` imports ``_FlatWindow`` from ``_flat_variants`` at module
+    ``_flat_flanks`` imports ``FlatWindow`` from ``_flat_variants`` at module
     level, so ``_flat_variants`` cannot import from ``_flat_flanks`` at module
     level. This thin wrapper defers the import to call time.
     """
@@ -944,7 +951,7 @@ def _rc_alleles_rust(byte_data, seq_offsets, var_offsets, to_rc_row):
 
 def get_variants_flat(
     haps: "Svar1Haps", idx: NDArray[np.integer], regions=None
-) -> "_FlatVariants | _FlatVariantWindows | WindowPayload":
+) -> "_FlatVariants | FlatVariantWindows | WindowPayload":
     """Flat-buffer analog of :meth:`Svar1Haps._get_variants`: builds a :class:`_FlatVariants` on the pure-numpy hot path.
 
     Re-wrapping the result via :meth:`_FlatVariants.to_ragged` is byte-identical
@@ -1058,7 +1065,7 @@ def get_variants_flat(
         regions is not None
         and haps.token_lut is not None
         and (
-            (issubclass(haps.kind, _FlatVariantWindows) and opt is not None)
+            (issubclass(haps.kind, FlatVariantWindows) and opt is not None)
             or bool(haps.flank_length)
         )
     )
@@ -1072,7 +1079,7 @@ def get_variants_flat(
     ref_present = "ref" in haps.var_fields and haps.variants.ref is not None
     ref_global = ref_off_global = None
     if ref_present or (
-        issubclass(haps.kind, _FlatVariantWindows)
+        issubclass(haps.kind, FlatVariantWindows)
         and opt is not None
         and (opt.ref == "allele")
     ):
@@ -1082,7 +1089,7 @@ def get_variants_flat(
     # --- Step 2: variant-windows kind: emit per-allele token buffers (early return) ---
     if (
         regions is not None
-        and issubclass(haps.kind, _FlatVariantWindows)
+        and issubclass(haps.kind, FlatVariantWindows)
         and opt is not None
     ):
         L = opt.flank_length
@@ -1119,9 +1126,9 @@ def get_variants_flat(
         )
         wshape = (b, eff_ploidy, None, None)
         wfields = {k: v for k, v in fields.items() if k not in ("alt", "ref")}
-        win = _FlatVariantWindows(wfields)
+        win = FlatVariantWindows(wfields)
         for name, (data, seq_off) in bufs.items():
-            fw = _FlatWindow(data, np.asarray(seq_off, np.int64), row_offsets, wshape)
+            fw = FlatWindow(data, np.asarray(seq_off, np.int64), row_offsets, wshape)
             setattr(win, name, fw)
         if haps.dummy_variant is not None:
             win = win.fill_empty_groups(
@@ -1255,7 +1262,7 @@ def _windows_payload(
         # No window slots present: this fills only the scalar fields, exactly as
         # the eager path's fill_empty_groups does.
         wfields = (
-            _FlatVariantWindows(wfields)
+            FlatVariantWindows(wfields)
             .fill_empty_groups(
                 haps.dummy_variant,
                 unk=haps.unknown_token,
@@ -1348,3 +1355,8 @@ def _gather_v_idxs_ss_numba(geno_offset_idx, geno_starts, geno_stops, geno_v_idx
         out_data[dst : dst + (e - s)] = geno_v_idxs[s:e]
         dst += e - s
     return out_data, out_offsets
+
+
+# Back-compat aliases for the pre-public names (downstream code imported these).
+_FlatWindow = FlatWindow
+_FlatVariantWindows = FlatVariantWindows

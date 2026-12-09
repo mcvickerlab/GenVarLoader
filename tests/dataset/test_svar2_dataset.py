@@ -36,7 +36,7 @@ def _open_windows_pair(tmp_path, bed, svar_fixture, svar2_fixture, ref, opt=_WIN
 
 
 def _assert_window_equal(a, b, name: str) -> None:
-    """Flat-buffer equality of two _FlatWindow fields (data + both offset levels)."""
+    """Flat-buffer equality of two FlatWindow fields (data + both offset levels)."""
     assert np.array_equal(np.asarray(a.var_offsets), np.asarray(b.var_offsets)), (
         f"{name} var_offsets differ"
     )
@@ -1315,7 +1315,7 @@ def test_svar2_variant_windows_alt_window_decomposition(
 
     rw = w_win.ref_window
     aw = w_win.alt_window
-    ba = w_alt.alt  # bare tokenized alt (_FlatWindow)
+    ba = w_alt.alt  # bare tokenized alt (FlatWindow)
     assert aw is not None and rw is not None and ba is not None
 
     # Same variant SET/order across the two reads.

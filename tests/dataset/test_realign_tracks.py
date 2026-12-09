@@ -70,7 +70,7 @@ def test_variant_windows_plus_float_tracks():
     out = vw[[0, 1], [0, 1]]
     assert isinstance(out, tuple) and len(out) == 2
     windows, tracks = out
-    assert type(windows).__name__ == "_FlatVariantWindows"
+    assert type(windows).__name__ == "FlatVariantWindows"
     assert type(tracks).__name__ == "_Flat"  # FlatRagged float track
 
 
@@ -83,7 +83,7 @@ def test_variant_windows_plus_intervals():
         .with_tracks(["read-depth"], kind="intervals")
     )
     windows, itvs = vw[[0, 1], [0, 1]]
-    assert type(windows).__name__ == "_FlatVariantWindows"
+    assert type(windows).__name__ == "FlatVariantWindows"
     assert type(itvs).__name__ == "FlatIntervals"
 
 

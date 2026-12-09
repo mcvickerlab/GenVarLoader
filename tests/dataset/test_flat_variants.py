@@ -10,8 +10,8 @@ from genvarloader._dataset._flat_variants import (
     _fill_empty_seq,
     _FlatAlleles,
     _FlatVariants,
-    _FlatVariantWindows,
-    _FlatWindow,
+    FlatVariantWindows,
+    FlatWindow,
 )
 from genvarloader._flat import _Flat
 from genvarloader._dataset._haps import _build_allele_layout
@@ -308,7 +308,7 @@ def test_fill_empty_seq_preserves_int32_dtype_and_fills_unk():
 
 
 def _win(data, seq_off, var_off):
-    return _FlatWindow(
+    return FlatWindow(
         np.asarray(data, np.int32),
         np.asarray(seq_off, np.int64),
         np.asarray(var_off, np.int64),
@@ -324,7 +324,7 @@ def test_flatvariantwindows_fill_empty_groups_all_unk():
     )
     # alt_window for row1's single variant: a length-3 window [5,6,7]
     aw = _win([5, 6, 7], [0, 3], [0, 0, 1])
-    win = _FlatVariantWindows({"start": start}, alt_window=aw)
+    win = FlatVariantWindows({"start": start}, alt_window=aw)
 
     dummy = DummyVariant(start=-1, alt=b"N")  # 1-byte alt
     L = 5

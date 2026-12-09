@@ -37,7 +37,7 @@ from typing_extensions import assert_never
 
 from .._flat import _Flat, _FlatAnnotatedHaps
 from .._ragged import RaggedAnnotatedHaps, RaggedIntervals, RaggedSeqs
-from ._flat_variants import _FlatVariantWindows, VarWindowOpt
+from ._flat_variants import FlatVariantWindows, VarWindowOpt
 from .._utils import lengths_to_offsets
 from .._variants._records import RaggedAlleles
 
@@ -356,7 +356,7 @@ class Haps(Reconstructor[_H], ABC):
         """
         if self.kind is RaggedSeqs:
             return self.hap_deferred
-        if issubclass(self.kind, _FlatVariantWindows):
+        if issubclass(self.kind, FlatVariantWindows):
             return self.window_opt is not None and self.window_opt.on_device
         if issubclass(self.kind, RaggedVariants):
             # Flank tokens are only built when a flank length and LUT are set.
@@ -974,13 +974,13 @@ class Svar1Haps(Haps[_H]):
         flat: bool = False,
         to_rc: "NDArray[np.bool_] | None" = None,
     ) -> _H:
-        if issubclass(self.kind, (RaggedVariants, _FlatVariantWindows)):
+        if issubclass(self.kind, (RaggedVariants, FlatVariantWindows)):
             if splice_plan is not None:
                 raise NotImplementedError(
                     "Spliced output is not supported for the 'variants' or"
                     " 'variant-windows' sequence types."
                 )
-            if issubclass(self.kind, _FlatVariantWindows) and not flat:
+            if issubclass(self.kind, FlatVariantWindows) and not flat:
                 raise ValueError(
                     "with_seqs('variant-windows') requires the flat output format;"
                     " call with_output_format('flat')."

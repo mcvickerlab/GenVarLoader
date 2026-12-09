@@ -22,7 +22,7 @@ from .._ragged import (
 from .._torch import TORCH_AVAILABLE, TorchDataset, get_dataloader
 from .._types import AnnotatedHaps, Idx, StrIdx
 from .._utils import warn_deprecated
-from ._flat_variants import DummyVariant, _FlatVariantWindows
+from ._flat_variants import DummyVariant, FlatVariantWindows
 from ._indexing import DatasetIndexer, SpliceIndexer, is_str_arr
 from ._insertion_fill import InsertionFill
 from ._rag_variants import RaggedVariants
@@ -2167,7 +2167,7 @@ class Dataset:
             return None
         if haps.kind is RaggedSeqs:
             return _hap_opt(haps).device
-        if issubclass(haps.kind, _FlatVariantWindows):
+        if issubclass(haps.kind, FlatVariantWindows):
             assert haps.window_opt is not None
             return haps.window_opt.device
         return haps.flank_device
@@ -2197,7 +2197,7 @@ class Dataset:
             )
             return replace(self, _seqs=new_seqs, _recon=new_recon)
         is_window = isinstance(recon, Haps) and (
-            issubclass(recon.kind, _FlatVariantWindows)
+            issubclass(recon.kind, FlatVariantWindows)
             or issubclass(recon.kind, RaggedVariants)
         )
         if is_window and self.output_format != "flat":
@@ -2208,7 +2208,7 @@ class Dataset:
         if (
             isinstance(recon, Haps)
             and isinstance(seqs, Haps)
-            and issubclass(recon.kind, _FlatVariantWindows)
+            and issubclass(recon.kind, FlatVariantWindows)
         ):
             assert seqs.window_opt is not None
             new_seqs = replace(

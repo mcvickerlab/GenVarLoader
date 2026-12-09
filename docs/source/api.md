@@ -190,6 +190,18 @@ Returned in place of the ragged containers when a Dataset uses [`with_output_for
 .. autoclass:: FlatVariantWindows
     :members:
     :exclude-members: __init__
+
+.. autoclass:: FlatWindow
+    :members:
+    :exclude-members: __init__
+```
+
+### Type aliases
+
+```{eval-rst}
+.. currentmodule:: genvarloader
+
+.. autodata:: StrIdx
 ```
 
 ### PyTorch interop
