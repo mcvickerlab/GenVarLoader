@@ -684,9 +684,12 @@ def test_svar2_dataset_open_unknown_var_field_raises(
     with pytest.raises(ValueError, match="Missing variant fields"):
         gvl.Dataset.open(d, reference=ref, var_fields=["alt", "start", "TYPO"])
 
-    # "ref" is a builtin var-field name elsewhere but SVAR2 doesn't provide it.
+    # "dosage" is a builtin var-field name elsewhere but SVAR2 doesn't provide it.
     with pytest.raises(ValueError, match="Missing variant fields"):
-        gvl.Dataset.open(d, reference=ref, var_fields=["ref"])
+        gvl.Dataset.open(d, reference=ref, var_fields=["dosage"])
+    # "ref" is read from the reference, so it is available.
+    ds = gvl.Dataset.open(d, reference=ref, var_fields=["ref"])
+    assert "ref" in ds.active_var_fields
 
 
 # --- Test 8: _output_bytes_per_instance must not KeyError on a store field --

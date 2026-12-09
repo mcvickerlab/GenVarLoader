@@ -26,6 +26,8 @@ def _haps_mock(with_reference: bool = True) -> Haps:
     m = Mock(spec=Haps)
     m.reference = Mock() if with_reference else None
     m.to_kind = Mock(return_value=m)  # to_kind returns same mock for routing tests
+    m.deferred_requested = False  # eager build (no WindowPayload)
+    m.hap_deferred = False  # eager haplotypes (no HapPayload)
     return m
 
 

@@ -208,11 +208,12 @@ def test_unphased_union_composes_with_af_filter(
     out = tmp_path / "af_union.gvl"
     gvl.write(path=out, bed=source_bed, variants=filtered_svar, overwrite=True)
 
-    base = (
-        gvl.Dataset.open(out, reference=ref_fasta)
-        .with_seqs("variants")
-        .with_settings(var_fields=["alt", "ilen", "start", "AF"], min_af=0.3)
-    )
+    with pytest.warns(DeprecationWarning, match="min_af/max_af"):
+        base = (
+            gvl.Dataset.open(out, reference=ref_fasta)
+            .with_seqs("variants")
+            .with_settings(var_fields=["alt", "ilen", "start", "AF"], min_af=0.3)
+        )
     union = base.with_settings(unphased_union=True)
 
     # Diploid AF-filtered n_variants shape: (R, S, 2)

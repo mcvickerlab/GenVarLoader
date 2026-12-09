@@ -501,9 +501,10 @@ dependencies = [
 [[package]]
 name = "genoray"
 version = "0.1.0"
-source = "git+https://github.com/d-laub/genoray.git?rev=714f8761574b0d4e934d18c694dcaadacd946a2d#714f8761574b0d4e934d18c694dcaadacd946a2d"
+source = "git+https://github.com/d-laub/genoray.git?tag=6.2.0#e5954cded7ccfc43f6a18b4509209d26ac9d180d"
 dependencies = [
  "bytemuck",
+ "crc32fast",
  "crossbeam-channel",
  "half",
  "libc",
@@ -513,6 +514,7 @@ dependencies = [
  "numpy",
  "pyo3",
  "rayon",
+ "serde",
  "serde_json",
  "svar2-codec",
  "thiserror 2.0.18",
@@ -1479,7 +1481,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 [[package]]
 name = "svar2-codec"
 version = "0.1.0"
-source = "git+https://github.com/d-laub/genoray.git?rev=714f8761574b0d4e934d18c694dcaadacd946a2d#714f8761574b0d4e934d18c694dcaadacd946a2d"
+source = "git+https://github.com/d-laub/genoray.git?tag=6.2.0#e5954cded7ccfc43f6a18b4509209d26ac9d180d"
 
 [[package]]
 name = "syn"
