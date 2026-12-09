@@ -22,7 +22,7 @@ from .._ragged import (
 from .._torch import TORCH_AVAILABLE, TorchDataset, get_dataloader
 from .._types import AnnotatedHaps, Idx, StrIdx
 from .._utils import warn_deprecated
-from ._flat_variants import DummyVariant, _FlatVariantWindows
+from ._flat_variants import DummyVariant, FlatVariantWindows
 from ._indexing import DatasetIndexer, SpliceIndexer, is_str_arr
 from ._insertion_fill import InsertionFill
 from ._rag_variants import RaggedVariants
@@ -1267,6 +1267,83 @@ class Dataset:
         return self._idxer.is_subset
 
     @property
+    def is_region_subset(self) -> bool:
+        """Whether the dataset's regions are a subset (see :meth:`subset_to`)."""
+        return self._idxer.region_subset_idxs is not None
+
+    @property
+    def is_sample_subset(self) -> bool:
+        """Whether the dataset's samples are a subset (see :meth:`subset_to`)."""
+        return self._idxer.sample_subset_idxs is not None
+
+    @property
+    def region_names(self) -> pl.Series | None:
+        """Region names in row order, aligned with :attr:`regions`.
+
+        These are the values of the ``region_names=`` column given to :meth:`Dataset.open`,
+        and they are what string region indices resolve against. ``None`` when the
+        dataset was opened without ``region_names=``.
+        """
+        r2i_map = self._idxer.r2i_map
+        if r2i_map is None:
+            return None
+        names = np.asarray(r2i_map.keys)
+        if self._idxer.region_subset_idxs is not None:
+            names = names[self._idxer.region_subset_idxs]
+        return pl.Series("region_name", names)
+
+    @property
+    def var_filter(self) -> Literal["exonic"] | None:
+        """The active variant filter (set by ``var_filter=`` in :meth:`with_settings`), or ``None``."""
+        if isinstance(self._seqs, Haps):
+            return self._seqs.filter
+        return None
+
+    def with_region_columns(
+        self, *exprs: pl.Expr | pl.Series, **named_exprs: pl.Expr | pl.Series
+    ) -> Self:
+        """Return a copy with columns added to (or replaced in) the regions table.
+
+        The expressions are evaluated with :meth:`polars.DataFrame.with_columns` over
+        **all** regions of the full dataset in on-disk order, ignoring any
+        :meth:`subset_to`, so a row index such as ``pl.int_range(pl.len())`` is a key that
+        stays stable across subsets. The new columns then show up in :attr:`regions`.
+        Region coordinates cannot change: the ``chrom``, ``chromStart``, ``chromEnd``
+        and ``strand`` columns must come out identical.
+
+        Args:
+            *exprs: Polars expressions or Series, as for :meth:`polars.DataFrame.with_columns`.
+            **named_exprs: Named expressions or Series, as for :meth:`polars.DataFrame.with_columns`.
+
+        Returns:
+            A new dataset whose :attr:`regions` include the added columns.
+
+        Raises:
+            ValueError: If the result changes the number of regions or any coordinate column.
+
+        Example:
+            .. code-block:: python
+
+                ds = ds.with_region_columns(region_id=pl.int_range(pl.len(), dtype=pl.UInt32))
+                ds.regions["region_id"]
+        """
+        new_bed = self._full_bed.with_columns(*exprs, **named_exprs)
+        if new_bed.height != self._full_bed.height:
+            raise ValueError(
+                f"with_region_columns changed the number of regions ({self._full_bed.height} -> {new_bed.height})."
+            )
+        for col in ("chrom", "chromStart", "chromEnd", "strand"):
+            if col not in self._full_bed.columns:
+                continue
+            if col not in new_bed.columns or not new_bed[col].equals(
+                self._full_bed[col]
+            ):
+                raise ValueError(
+                    f"with_region_columns cannot change the region coordinate column {col!r}."
+                )
+        return replace(self, _full_bed=new_bed)
+
+    @property
     def is_spliced(self) -> bool:
         """Whether the dataset is spliced."""
         return self._sp_idxer is not None
@@ -1618,13 +1695,22 @@ class Dataset:
     ) -> NDArray[np.int32]:
         """The number of variants in the dataset for specified regions and samples.
 
+        Indexing follows ``ds[regions, samples]``: two integer arrays of the same shape
+        select paired ``(region, sample)`` items (not their outer product), and slices
+        give the full grid. Under ``unphased_union`` the ploidy axis is folded to 1
+        (the naive sum over haplotypes).
+
+        .. note::
+            On ``.svar2`` and ``.svar3`` datasets this currently returns zeros (#363).
+            :meth:`n_allele_bases` decodes and is correct on every backend.
+
         Args:
             regions: Regions to compute the number of variants for.
             samples: Samples to compute the number of variants for.
 
         Returns:
             Array with shape (..., ploidy). The number of variants in the dataset for the specified regions and samples.
-            If the dataset does not have genotypes, this will return :code:`None`.
+            Datasets without genotypes return zeros with ploidy 1.
         """
         if regions is None:
             regions = slice(None)
@@ -1656,6 +1742,75 @@ class Dataset:
             n_vars = n_vars.reshape(*out_reshape, n_vars.shape[-1])
 
         return n_vars
+
+    def n_allele_bases(
+        self,
+        regions: Idx | None = None,
+        samples: StrIdx | None = None,
+        *,
+        alleles: Literal["ref+alt", "ref", "alt"] = "ref+alt",
+    ) -> NDArray[np.int64]:
+        """Total allele bases carried by each (region, sample), summed over haplotypes.
+
+        Per variant, the REF allele is ``1 + max(-ilen, 0)`` bases and the ALT allele is
+        ``1 + max(ilen, 0)`` bases (a deletion's ALT is its anchor base). Use this to
+        budget variant-window tokens without reconstructing anything: with
+        ``VarWindowOpt(ref="window", alt="window", flank_length=L)`` an item's
+        ``ref_window`` plus ``alt_window`` tokens are
+        ``n_allele_bases(...) + 4 * L * n_variants``.
+
+        Indexing follows ``ds[regions, samples]`` and :meth:`n_variants`. Counts
+        include ``min_af``/``max_af`` filtering but not ``var_filter`` or
+        ``dummy_variant``. Unlike :meth:`n_variants`, this decodes the variants, so it
+        is correct on ``.svar2`` and ``.svar3`` datasets, at decode cost.
+
+        Args:
+            regions: Regions to measure.
+            samples: Samples to measure.
+            alleles: Which alleles to count: ``"ref+alt"`` (default), ``"ref"`` or ``"alt"``.
+
+        Returns:
+            int64 array with the shape of ``ds[regions, samples]`` (no ploidy axis).
+
+        Raises:
+            ValueError: If the dataset has no genotypes or ``alleles`` is invalid.
+            NotImplementedError: For spliced datasets.
+        """
+        if alleles not in ("ref+alt", "ref", "alt"):
+            raise ValueError(
+                f"alleles must be 'ref+alt', 'ref' or 'alt', got {alleles!r}."
+            )
+        if not isinstance(self._seqs, Haps):
+            raise ValueError("Dataset has no genotypes to count allele bases from.")
+        if self.is_spliced:
+            raise NotImplementedError(
+                "n_allele_bases does not support spliced datasets."
+            )
+
+        if regions is None:
+            regions = slice(None)
+        if samples is None:
+            samples = slice(None)
+        ds_idx, squeeze, out_reshape = self._idxer.parse_idx((regions, samples))
+        ds_idx = np.atleast_1d(ds_idx)
+        r_idx, _ = np.unravel_index(ds_idx, self.full_shape)
+
+        _, ref_bases, alt_bases = self._seqs.measure_variant_payload(
+            ds_idx, self._full_regions[r_idx]
+        )
+        if alleles == "ref":
+            out = ref_bases
+        elif alleles == "alt":
+            out = alt_bases
+        else:
+            out = ref_bases + alt_bases
+        out = out.astype(np.int64, copy=False)
+
+        if squeeze:
+            out = out.squeeze(0)
+        if out_reshape is not None:
+            out = out.reshape(out_reshape)
+        return out
 
     def _output_bytes_per_instance(
         self,
@@ -2167,7 +2322,7 @@ class Dataset:
             return None
         if haps.kind is RaggedSeqs:
             return _hap_opt(haps).device
-        if issubclass(haps.kind, _FlatVariantWindows):
+        if issubclass(haps.kind, FlatVariantWindows):
             assert haps.window_opt is not None
             return haps.window_opt.device
         return haps.flank_device
@@ -2197,7 +2352,7 @@ class Dataset:
             )
             return replace(self, _seqs=new_seqs, _recon=new_recon)
         is_window = isinstance(recon, Haps) and (
-            issubclass(recon.kind, _FlatVariantWindows)
+            issubclass(recon.kind, FlatVariantWindows)
             or issubclass(recon.kind, RaggedVariants)
         )
         if is_window and self.output_format != "flat":
@@ -2208,7 +2363,7 @@ class Dataset:
         if (
             isinstance(recon, Haps)
             and isinstance(seqs, Haps)
-            and issubclass(recon.kind, _FlatVariantWindows)
+            and issubclass(recon.kind, FlatVariantWindows)
         ):
             assert seqs.window_opt is not None
             new_seqs = replace(

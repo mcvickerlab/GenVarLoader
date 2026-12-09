@@ -21,6 +21,9 @@ INTERVAL_DTYPE = np.dtype(
 IIdx = int | np.integer | NDArray[np.integer]
 Idx = IIdx | slice | Sequence[int] | Sequence[bool] | NDArray[np.bool_] | pl.Series
 StrIdx = Idx | str | Sequence[str] | NDArray[np.str_] | NDArray[np.object_]
+"""Index accepted for regions or samples (e.g. :meth:`Dataset.subset_to`, :meth:`Dataset.n_variants`):
+an integer index (int, slice, int/bool sequence or array, :class:`polars.Series`) or names
+(``str``, a sequence of ``str``, or a string/object array)."""
 
 
 @dataclass(slots=True)

@@ -5,7 +5,7 @@ from genvarloader._dataset._flat_flanks import (
     compute_flank_tokens,
     compute_windows,
 )
-from genvarloader._dataset._flat_variants import _FlatWindow, _FlatVariantWindows
+from genvarloader._dataset._flat_variants import FlatWindow, FlatVariantWindows
 from genvarloader._dataset._flat_flanks import (
     compute_ref_window,
     compute_alt_window,
@@ -149,7 +149,7 @@ def test_flat_window_to_ragged_roundtrip():
     seq_offsets = np.array([0, 3, 7, 9], dtype=np.int64)  # per-variant
     var_offsets = np.array([0, 2, 3], dtype=np.int64)  # per group
     shape = (2, 1, None, None)
-    w = _FlatWindow(token_data, seq_offsets, var_offsets, shape)
+    w = FlatWindow(token_data, seq_offsets, var_offsets, shape)
     rag = w.to_ragged()  # _core.Ragged (2, 1, ~v, ~win) — two ragged axes
     assert len(rag.shape) == 4
     # element-identical content after wrapping
@@ -464,17 +464,17 @@ def test_tokenize_alleles_bare(snap_dataset):
 
 
 def test_flat_variant_windows_optional_fields():
-    # _FlatVariantWindows now holds optional ref_window/alt_window/ref/alt
-    from genvarloader._dataset._flat_variants import _FlatWindow
+    # FlatVariantWindows now holds optional ref_window/alt_window/ref/alt
+    from genvarloader._dataset._flat_variants import FlatWindow
     from genvarloader._flat import _Flat
 
     data = np.arange(4, dtype=np.uint8)
     seq_off = np.array([0, 2, 4], dtype=np.int64)
     var_off = np.array([0, 2], dtype=np.int64)
-    w = _FlatWindow(data, seq_off, var_off, (1, 1, None, None))
+    w = FlatWindow(data, seq_off, var_off, (1, 1, None, None))
     start = _Flat.from_offsets(np.array([10, 20]), (1, 1, None), var_off)
     # ref as window, alt as bare allele
-    fvw = _FlatVariantWindows({"start": start}, ref_window=w, alt=w)
+    fvw = FlatVariantWindows({"start": start}, ref_window=w, alt=w)
     assert fvw.ref_window is not None and fvw.alt is not None
     assert fvw.alt_window is None and fvw.ref is None
     rag = fvw.to_ragged()

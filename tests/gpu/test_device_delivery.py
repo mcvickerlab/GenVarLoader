@@ -13,7 +13,7 @@ import torch
 import torch.utils.data as td
 
 import genvarloader as gvl
-from genvarloader._dataset._flat_variants import _FlatVariants, _FlatVariantWindows
+from genvarloader._dataset._flat_variants import _FlatVariants, FlatVariantWindows
 from genvarloader._gpu._loader import DeviceDataLoader
 from genvarloader._dataset._reference import Reference
 from genvarloader._gpu._reference import (
@@ -35,7 +35,7 @@ def ds(phased_svar_gvl, reference):
 
 
 def _assert_windows_equal(out, cpu, device):
-    assert isinstance(out, _FlatVariantWindows)
+    assert isinstance(out, FlatVariantWindows)
     assert out.shape == cpu.shape
     for name in _WINDOW_NAMES:
         w, cw = getattr(out, name), getattr(cpu, name)
@@ -152,13 +152,13 @@ def test_device_dataloader_nested_batches(ds, device):
     Batch = namedtuple("Batch", ["x", "i"])
     batches = [pay, (pay, 1), [1, pay], {"a": pay, "b": "x"}, Batch(pay, 2)]
     out = list(DeviceDataLoader(batches, gref))
-    assert isinstance(out[0], _FlatVariantWindows)
-    assert isinstance(out[1], tuple) and isinstance(out[1][0], _FlatVariantWindows)
+    assert isinstance(out[0], FlatVariantWindows)
+    assert isinstance(out[1], tuple) and isinstance(out[1][0], FlatVariantWindows)
     assert out[1][1] == 1
-    assert isinstance(out[2], list) and isinstance(out[2][1], _FlatVariantWindows)
-    assert isinstance(out[3]["a"], _FlatVariantWindows) and out[3]["b"] == "x"
+    assert isinstance(out[2], list) and isinstance(out[2][1], FlatVariantWindows)
+    assert isinstance(out[3]["a"], FlatVariantWindows) and out[3]["b"] == "x"
     assert type(out[4]) is Batch
-    assert isinstance(out[4].x, _FlatVariantWindows) and out[4].i == 2
+    assert isinstance(out[4].x, FlatVariantWindows) and out[4].i == 2
     dl = DeviceDataLoader(batches, gref)
     assert len(dl) == 5
     assert dl.count(pay) == 1  # __getattr__ forwards to the wrapped loader

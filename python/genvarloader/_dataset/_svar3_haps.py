@@ -60,7 +60,7 @@ from ..genvarloader import (
     svar3_fetch_ends_rows,
     svar3_hap_diffs,
 )
-from ._flat_variants import _FlatVariantWindows
+from ._flat_variants import FlatVariantWindows
 from ._haps import _H, Haps
 from ._options import HapOpt
 from ._protocol import TrackRealigner
@@ -526,7 +526,7 @@ class Svar3Haps(Haps[_H]):
     ) -> _H:
         if self.reference is None:
             raise ValueError(NO_REFERENCE_MSG)
-        if issubclass(self.kind, _FlatVariantWindows):
+        if issubclass(self.kind, FlatVariantWindows):
             if not flat:
                 raise ValueError(
                     "with_seqs('variant-windows') requires the flat output format;"

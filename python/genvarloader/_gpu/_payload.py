@@ -35,7 +35,7 @@ class WindowPayload:
     allele byte buffers) have one entry per *output* variant, dummy variants
     included. ``fields`` holds the same field objects the eager CPU path returns
     (after any dummy fill): for ``kind="windows"`` the scalar fields of
-    ``_FlatVariantWindows``; for ``kind="variants"`` the full ``_FlatVariants.fields``
+    ``FlatVariantWindows``; for ``kind="variants"`` the full ``_FlatVariants.fields``
     dict (alleles included, in the CPU insertion order).
 
     Attributes:
@@ -252,7 +252,7 @@ class WindowPayload:
         """Reshape the outer dims of every field object (and ``variants_extra``).
 
         Args:
-            shape: The new outer (fixed) dims, as for ``_FlatVariantWindows.reshape``.
+            shape: The new outer (fixed) dims, as for ``FlatVariantWindows.reshape``.
 
         Returns:
             A new payload; the per-variant arrays are shared.
@@ -307,7 +307,7 @@ class WindowPayload:
             gpu_ref: A ``GpuReference`` built from the same reference genome.
 
         Returns:
-            The device-backed ``_FlatVariantWindows`` or ``_FlatVariants``.
+            The device-backed ``FlatVariantWindows`` or ``_FlatVariants``.
 
         Raises:
             ImportError: If the ``gpu`` extra (torch and triton) is not installed.

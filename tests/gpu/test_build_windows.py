@@ -17,7 +17,7 @@ from genvarloader._dataset._flat_flanks import build_token_lut
 from genvarloader._dataset._flat_variants import (
     _assemble_variant_buffers_rust,
     _FlatVariants,
-    _FlatVariantWindows,
+    FlatVariantWindows,
 )
 from genvarloader._flat import _Flat
 from genvarloader._gpu import GpuReference
@@ -155,7 +155,7 @@ def test_matches_ffi_random(device, ref, L, ref_mode, alt_mode, unk):
     pay = _payload(c, "windows", outputs, L, lut, unk, ref, ref_mode == 2)
     gref = GpuReference.from_reference(ref, device, cache=False)
     out = build_windows(pay, gref)
-    assert isinstance(out, _FlatVariantWindows)
+    assert isinstance(out, FlatVariantWindows)
     for name, (data, off) in cpu.items():
         w = getattr(out, name)
         assert w.data.dtype == _tok_dtype(unk)
@@ -288,7 +288,7 @@ def test_dataset_parity(
     pay = ds.with_seqs(replace(opt, deferred=True))
     pay = pay.with_settings(**settings)[:, :]
     out = pay.to_device(gpu_ref)
-    assert isinstance(out, _FlatVariantWindows)
+    assert isinstance(out, FlatVariantWindows)
     assert out.shape == cpu.shape
     for name in ("ref_window", "alt_window", "ref", "alt"):
         w, cw = getattr(out, name), getattr(cpu, name)

@@ -17,7 +17,7 @@ from seqpro.rag import Ragged
 from typing_extensions import assert_never
 
 from .._flat import _Flat, _FlatAnnotatedHaps
-from ._flat_variants import _FlatVariants, _FlatVariantWindows
+from ._flat_variants import _FlatVariants, FlatVariantWindows
 from .._gpu._hap_payload import HapPayload
 from .._gpu._payload import WindowPayload
 from .._ragged import (
@@ -148,12 +148,12 @@ def _reshape_outer(o, out_reshape: tuple[int, ...]):
             _Flat,
             _FlatAnnotatedHaps,
             _FlatVariants,
-            _FlatVariantWindows,
+            FlatVariantWindows,
             FlatIntervals,
             WindowPayload,
         ),
     ):
-        # _FlatVariantWindows.shape mirrors _FlatVariants ((b, p, None) — one None,
+        # FlatVariantWindows.shape mirrors _FlatVariants ((b, p, None) — one None,
         # taken from its scalar `start` field), so it shares this branch: drop the
         # single trailing None and pass only the outer fixed dims; reshape() re-appends
         # its own ragged axis/axes.
@@ -204,9 +204,9 @@ def _getitem_unspliced(
         # Rust: flat-seq kinds (bytes, tracks, annotated-haps) have RC
         # folded into the kernel or handled Python-side inside the
         # reconstructor.  Variant types have no in-kernel RC and are
-        # deferred here.  (_FlatVariantWindows RC is a no-op in
+        # deferred here.  (FlatVariantWindows RC is a no-op in
         # reverse_complement_ragged; RaggedVariants is Target 7.)
-        _VARIANT_TYPES = (RaggedVariants, _FlatVariants, _FlatVariantWindows)
+        _VARIANT_TYPES = (RaggedVariants, _FlatVariants, FlatVariantWindows)
         # A HapPayload is like the flat-seq kinds: the SVAR3 reconstructor set
         # its per-row ``rc`` flags at plan time, so it passes through here.
         recon = tuple(
@@ -510,8 +510,8 @@ def reverse_complement_ragged(
 ) -> _FlatVariants: ...
 @overload
 def reverse_complement_ragged(
-    rag: _FlatVariantWindows, to_rc: NDArray[np.bool_]
-) -> _FlatVariantWindows: ...
+    rag: FlatVariantWindows, to_rc: NDArray[np.bool_]
+) -> FlatVariantWindows: ...
 @overload
 def reverse_complement_ragged(
     rag: RaggedVariants, to_rc: NDArray[np.bool_]
@@ -524,7 +524,7 @@ def reverse_complement_ragged(
     rag: _Flat
     | _FlatAnnotatedHaps
     | _FlatVariants
-    | _FlatVariantWindows
+    | FlatVariantWindows
     | FlatIntervals
     | RaggedVariants
     | RaggedIntervals,
@@ -533,7 +533,7 @@ def reverse_complement_ragged(
     _Flat
     | _FlatAnnotatedHaps
     | _FlatVariants
-    | _FlatVariantWindows
+    | FlatVariantWindows
     | FlatIntervals
     | RaggedVariants
     | RaggedIntervals
@@ -542,7 +542,7 @@ def reverse_complement_ragged(
     if isinstance(rag, FlatIntervals):
         # Intervals are not reverse-complemented (same as RaggedIntervals).
         return rag
-    if isinstance(rag, _FlatVariantWindows):
+    if isinstance(rag, FlatVariantWindows):
         # Windows are reference-oriented; reverse-complement is not applied.
         return rag
     if isinstance(rag, _Flat):

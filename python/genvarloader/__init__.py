@@ -15,7 +15,7 @@ from ._dataset._concat import concat
 from ._dataset._flat_variants import DummyVariant, VarWindowOpt
 from ._dataset._flat_variants import _FlatAlleles as FlatAlleles
 from ._dataset._flat_variants import _FlatVariants as FlatVariants
-from ._dataset._flat_variants import _FlatVariantWindows as FlatVariantWindows
+from ._dataset._flat_variants import FlatVariantWindows, FlatWindow
 from ._dataset._impl import ArrayDataset, Dataset, RaggedDataset
 from ._dataset._options import HapOpt, VariantsOpt
 from ._dataset._insertion_fill import (
@@ -37,7 +37,7 @@ from ._flat import _FlatAnnotatedHaps as FlatAnnotatedHaps
 from ._ragged import FlatIntervals, RaggedAnnotatedHaps, RaggedIntervals
 from ._table import Table
 from ._torch import to_nested_tensor
-from ._types import AnnotatedHaps
+from ._types import AnnotatedHaps, StrIdx
 from ._variants._sitesonly import DatasetWithSites, SitesSchema, sites_vcf_to_table
 
 __version__ = importlib.metadata.version("genvarloader")
@@ -84,6 +84,7 @@ __all__ = [
     "FlatIntervals",
     "FlatRagged",
     "FlatVariantWindows",
+    "FlatWindow",
     "FlatVariants",
     "GpuReference",
     "HapOpt",
@@ -100,6 +101,7 @@ __all__ = [
     "Repeat5p",
     "Repeat5pNormalized",
     "SitesSchema",
+    "StrIdx",
     "Table",
     "VarWindowOpt",
     "VariantsOpt",

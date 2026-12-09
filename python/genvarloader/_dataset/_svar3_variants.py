@@ -36,8 +36,8 @@ from ._flat_variants import (
     _assemble_variant_buffers_rust,
     _FlatAlleles,
     _FlatVariants,
-    _FlatVariantWindows,
-    _FlatWindow,
+    FlatVariantWindows,
+    FlatWindow,
     _gather_alleles,
     VarWindowOpt,
     _WINDOW_FIELD_NAMES,
@@ -164,8 +164,8 @@ def svar3_variants_flat(
 
 def svar3_variant_windows_flat(
     haps: "Svar3Haps", idx: NDArray[np.integer], regions: NDArray[np.integer]
-) -> "_FlatVariantWindows | WindowPayload":
-    """The ``(b, P, ~v)`` allele windows of each query, as :class:`_FlatVariantWindows`.
+) -> "FlatVariantWindows | WindowPayload":
+    """The ``(b, P, ~v)`` allele windows of each query, as :class:`FlatVariantWindows`.
 
     Mirrors the windows branch of SVAR1's ``get_variants_flat``: the gathered
     records (:func:`_gather_svar3_records`, including the exonic filter and the
@@ -243,13 +243,13 @@ def svar3_variant_windows_flat(
         ref.pad_char,
         opt.flank_source == "haplotype",  # hap_flanks
     )
-    win = _FlatVariantWindows(fields)
+    win = FlatVariantWindows(fields)
     wshape = (b, g.eff_P, None, None)
     for name, (data, seq_off) in bufs.items():
         setattr(
             win,
             name,
-            _FlatWindow(data, np.asarray(seq_off, np.int64), g.row_offsets, wshape),
+            FlatWindow(data, np.asarray(seq_off, np.int64), g.row_offsets, wshape),
         )
     if haps.dummy_variant is not None:
         win = win.fill_empty_groups(
@@ -289,7 +289,7 @@ def _svar3_windows_payload(
     wfields = dict(fields)
     if haps.dummy_variant is not None:
         wfields = (
-            _FlatVariantWindows(wfields)
+            FlatVariantWindows(wfields)
             .fill_empty_groups(
                 haps.dummy_variant,
                 unk=haps.unknown_token,
