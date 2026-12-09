@@ -4,8 +4,8 @@ A dense synthetic VCF puts SNPs, insertions and deletions within a few bp of
 each other, so most flanks overlap neighbouring ALTs. The oracle is gvl's own
 reconstructed haplotype over the whole contig: for every variant the haplotype
 carries, ``flank5 . ALT . flank3`` must be exactly the haplotype around it.
-Checked for SVAR1 (``.svar``) and SVAR2 (``.svar2``, bare-ALT deletions), for
-both the ride-along ``flank_tokens`` and ``variant-windows`` outputs.
+Checked for SVAR1 (``.svar``), SVAR2 (``.svar2``, bare-ALT deletions) and SVAR3
+(``.svar3``, via ``Dataset.from_svar3``), for both the ride-along ``flank_tokens`` and ``variant-windows`` outputs.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ def _src(tmp_path_factory) -> tuple[Path, Path]:
 
 @pytest.fixture(scope="module")
 def _datasets(_src, tmp_path_factory) -> dict[str, gvl.Dataset]:
-    from genoray import VCF, SparseVar, SparseVar2, _core
+    from genoray import VCF, SparseVar, SparseVar2, SparseVar3, _core
     from genoray._pipeline_args import FieldSpec, PlanSettings, RegionSpec
 
     bcf, ref = _src
@@ -88,6 +88,11 @@ def _datasets(_src, tmp_path_factory) -> dict[str, gvl.Dataset]:
         out[name] = gvl.Dataset.open(path, reference=ref).with_settings(
             rc_neg=False, var_fields=["alt", "ilen", "start"]
         )
+    svar3 = d / "store.svar3"
+    SparseVar3.from_vcf(svar3, bcf, reference=ref, overwrite=True)
+    out["svar3"] = gvl.Dataset.from_svar3(
+        svar3, bed, reference=ref, samples=["S0", "S1"]
+    ).with_settings(rc_neg=False, var_fields=["alt", "ilen", "start"])
     return out
 
 
@@ -132,7 +137,7 @@ def _expected(ds: gvl.Dataset):
     return out
 
 
-@pytest.mark.parametrize("store", ["svar", "svar2"])
+@pytest.mark.parametrize("store", ["svar", "svar2", "svar3"])
 def test_flank_tokens_match_haplotype(_datasets, store):
     ds = _datasets[store]
     lut = _lut()
@@ -166,7 +171,7 @@ def test_flank_tokens_match_haplotype(_datasets, store):
     assert n_personal >= len(exp) // 2, (n_personal, len(exp))
 
 
-@pytest.mark.parametrize("store", ["svar", "svar2"])
+@pytest.mark.parametrize("store", ["svar", "svar2", "svar3"])
 def test_variant_windows_match_haplotype(_datasets, store):
     ds = _datasets[store]
     lut = _lut()
@@ -268,3 +273,67 @@ def test_unphased_union_rejected(_datasets, kind):
         )
         with pytest.raises(ValueError, match="unphased_union"):
             ds.with_settings(unphased_union=True).with_seqs("variant-windows", opt)
+
+
+def _hap_opt(**kw) -> VarWindowOpt:
+    return VarWindowOpt(
+        flank_length=L,
+        token_alphabet=_ALPHABET,
+        unknown_token=_UNK,
+        flank_source="haplotype",
+        **kw,
+    )
+
+
+@pytest.fixture(scope="module")
+def _empty_region_datasets(_src, tmp_path_factory) -> dict[str, gvl.Dataset]:
+    """SVAR1 and SVAR3 datasets over [0, 2): no variant overlaps, every group is empty."""
+    from genoray import VCF, SparseVar, SparseVar3
+
+    bcf, ref = _src
+    d = tmp_path_factory.mktemp("hapflank_empty")
+    svar, svar3 = d / "store.svar", d / "store.svar3"
+    SparseVar.from_vcf(svar, VCF(bcf), max_mem="1g", samples=["S0", "S1"])
+    SparseVar3.from_vcf(svar3, bcf, reference=ref, overwrite=True)
+    bed = pl.DataFrame({"chrom": ["chr1"], "chromStart": [0], "chromEnd": [2]})
+    gvl.write(d / "svar.gvl", bed, variants=SparseVar(svar), overwrite=True)
+    return {
+        "svar": gvl.Dataset.open(d / "svar.gvl", reference=ref),
+        "svar3": gvl.Dataset.from_svar3(svar3, bed, reference=ref),
+    }
+
+
+def test_svar3_hap_flank_windows_dummy(_empty_region_datasets):
+    """Each empty group gets exactly one dummy window, byte-equal to SVAR1's."""
+    got = {}
+    for store, ds in _empty_region_datasets.items():
+        ds = ds.with_output_format("flat").with_settings(
+            rc_neg=False, dummy_variant=gvl.DummyVariant()
+        )
+        got[store] = ds.with_seqs(_hap_opt())[0, :]
+    a, b = got["svar"], got["svar3"]
+    n_groups = 2 * 2  # samples x ploidy
+    assert len(np.asarray(b.fields["start"].data)) == n_groups
+    for name in ("ref_window", "alt_window"):
+        wa, wb = getattr(a, name), getattr(b, name)
+        assert len(np.asarray(wb.seq_offsets)) - 1 == n_groups
+        np.testing.assert_array_equal(np.asarray(wa.data), np.asarray(wb.data))
+        np.testing.assert_array_equal(
+            np.asarray(wa.seq_offsets), np.asarray(wb.seq_offsets)
+        )
+    for k in a.fields:
+        np.testing.assert_array_equal(
+            np.asarray(a.fields[k].data), np.asarray(b.fields[k].data)
+        )
+
+
+def test_svar3_hap_flanks_union_rejected(_datasets):
+    ds = _datasets["svar3"].with_output_format("flat")
+    with pytest.raises(ValueError, match="unphased_union"):
+        ds.with_settings(unphased_union=True).with_seqs(_hap_opt())
+
+
+def test_svar3_hap_flanks_device_rejected(_datasets):
+    ds = _datasets["svar3"].with_output_format("flat")
+    with pytest.raises(ValueError, match="flank_source"):
+        ds.with_seqs(_hap_opt(deferred=True))

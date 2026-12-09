@@ -1,4 +1,5 @@
 import errno
+from dataclasses import dataclass
 import gc
 import json
 import shutil
@@ -14,6 +15,8 @@ if TYPE_CHECKING:
     from .._types import IntervalTrack
     from .._ragged import RaggedIntervals
     from ._impl import Dataset
+    from genoray import SparseVar3
+    from ..genvarloader import Svar3Store
 
 import numpy as np
 import polars as pl
@@ -45,6 +48,7 @@ from .._variants._utils import path_is_pgen, path_is_vcf
 from ._indexing import s2i
 from ._svar2_link import Svar2Link
 from ._svar2_ranges import ENTRY_DTYPE, _SparseWriter
+from ._svar3_link import Svar3Link, make_svar3_link
 from ._svar_link import SvarLink
 from ._utils import bed_to_regions, regions_to_bed
 
@@ -101,6 +105,7 @@ class Metadata(BaseModel, arbitrary_types_allowed=True):
     format_version: SemanticVersion | None = None
     svar_link: SvarLink | None = None
     svar2_link: Svar2Link | None = None
+    svar3_link: Svar3Link | None = None
     variants_fingerprint: "Fingerprint | None" = None
 
     @property
@@ -111,7 +116,7 @@ class Metadata(BaseModel, arbitrary_types_allowed=True):
 def write(
     path: str | Path,
     bed: str | Path | pl.DataFrame,
-    variants: str | Path | VCF | PGEN | SparseVar | SparseVar2 | None = None,
+    variants: "str | Path | VCF | PGEN | SparseVar | SparseVar2 | SparseVar3 | None" = None,
     tracks: "IntervalTrack | Sequence[IntervalTrack] | None" = None,
     annot_tracks: "dict[str, str | Path | pl.DataFrame | pl.LazyFrame] | None" = None,
     samples: list[str] | None = None,
@@ -133,6 +138,9 @@ def write(
             command can do all of this normalization. Likewise, see the `PLINK2 documentation <https://www.cog-genomics.org/plink/2.0>`_
             for PGEN files. Commands of interest include :code:`--make-bpgen` for splitting variants,
             :code:`--normalize` for left-aligning and atomizing overlapping variants, and :code:`--ref-from-fa` for REF allele correction.
+            A path to a pre-built genoray sparse store is also accepted: a ``.svar``, ``.svar2`` or ``.svar3`` directory (or the matching
+            :code:`SparseVar`, :code:`SparseVar2` or :code:`SparseVar3` instance). A ``.svar3`` source supports haplotype output only (see
+            the write guide) and must not be appended to after this call.
         tracks: An :class:`IntervalTrack` (e.g. :class:`BigWigs`, :class:`Table`) or a
             sequence of them. Each track must have a unique ``name``; the on-disk
             layout writes to ``<path>/intervals/<track.name>/``.
@@ -176,6 +184,7 @@ def write(
             Otherwise, deletions can cause the length of haplotypes to be less than the intervals in `bed`. This can be disabled if having
             haplotypes shorter than the intervals is acceptable, in which case they will be padded with reference bases when appropriate.
             Disabling this also reduces the amount of data read/written and is faster to run.
+            Must be ``True`` for a ``.svar3`` variant source (a :class:`ValueError` is raised otherwise).
 
     Notes:
         The dataset directory is built atomically: all data is written to a private sibling
@@ -243,10 +252,17 @@ def write(
                         variants = SparseVar(variants)
                     elif variants.is_dir() and variants.suffix == ".svar2":
                         variants = SparseVar2(variants)
+                    elif variants.is_dir() and variants.suffix == ".svar3":
+                        variants = _Svar3Source.open(variants)
                     else:
                         raise ValueError(
                             f"File {variants} has an unrecognized file extension. Please provide either a VCF or PGEN file.`"
                         )
+
+                elif _is_svar3(variants):
+                    # Read a SparseVar3 instance through gvl's own Rust store
+                    # handle, like a path, so both share one code path.
+                    variants = _Svar3Source.open(Path(variants.path))
 
                 if available_samples is None:
                     available_samples = set(variants.available_samples)
@@ -356,6 +372,11 @@ def write(
                         effective_max_mem,
                     )
                     metadata["svar2_link"] = _svar2_link
+                elif isinstance(variants, _Svar3Source):
+                    gvl_bed, _svar3_link = _write_from_svar3(
+                        path, gvl_bed, variants, samples, extend_to_length
+                    )
+                    metadata["svar3_link"] = _svar3_link
                 metadata["ploidy"] = variants.ploidy
                 # free memory
                 del variants
@@ -1092,6 +1113,189 @@ def _write_from_svar(
     return bed.with_columns(
         chromEnd=pl.max_horizontal(pl.Series(max_ends), pl.col("chromEnd"))
     ), svar_link
+
+
+@dataclass(frozen=True)
+class _Svar3Source:
+    """A ``.svar3`` variant source, read through gvl's compiled Rust ``Svar3Store``.
+
+    Writing a ``.svar3``-backed dataset needs no Python ``genoray.SparseVar3``
+    (absent from released genoray): samples, ploidy, contigs and per-contig
+    site counts all come from this handle.
+    """
+
+    path: Path
+    store: "Svar3Store"
+    """Handle on every store contig (readers open lazily)."""
+
+    @classmethod
+    def open(cls, path: Path) -> "_Svar3Source":
+        """Open the ``.svar3`` store at ``path``.
+
+        Args:
+            path: The ``.svar3`` store directory.
+
+        Returns:
+            The source.
+        """
+        from ..genvarloader import Svar3Store
+
+        return cls(path=path, store=Svar3Store(str(path)))
+
+    @property
+    def available_samples(self) -> list[str]:
+        """Store sample names, in store order."""
+        return list(self.store.samples())
+
+    @property
+    def ploidy(self) -> int:
+        """The store's ploidy."""
+        return int(self.store.ploidy())
+
+    @property
+    def contigs(self) -> list[str]:
+        """The store's contig names, in store order."""
+        return list(self.store.store_contigs())
+
+
+def _is_svar3(variants: object) -> bool:
+    """Whether ``variants`` is a :class:`genoray.SparseVar3`.
+
+    Imported lazily: ``SparseVar3`` is absent from older genoray releases that
+    still satisfy the runtime requirement for every other source.
+    """
+    try:
+        from genoray import SparseVar3
+    except ImportError:
+        return False
+    return isinstance(variants, SparseVar3)
+
+
+def _svar3_contig_map(bed: pl.DataFrame, store_contigs: list[str]) -> dict[str, str]:
+    """Map each BED contig name to its ``.svar3`` store contig.
+
+    The Rust store reader does no ``chr`` normalization, so BED names are mapped
+    once here. A BED contig with no store contig is left out: every haplotype on
+    it is the reference.
+
+    Args:
+        bed: Regions with a ``chrom`` column.
+        store_contigs: The store's contig names.
+
+    Returns:
+        BED contig -> store contig, for the BED contigs the store has.
+    """
+    contig_map: dict[str, str] = {}
+    for c in cast(list[str], bed["chrom"].unique(maintain_order=True).to_list()):
+        sc = normalize_contig_name(c, store_contigs)
+        if sc is not None:
+            contig_map[c] = sc
+    return contig_map
+
+
+def _write_from_svar3(
+    path: Path,
+    bed: pl.DataFrame,
+    svar3: _Svar3Source,
+    samples: list[str],
+    extend_to_length: bool,
+) -> tuple[pl.DataFrame, Svar3Link]:
+    """Link a dataset to a ``.svar3`` store and extend its regions.
+
+    Writes no per-region genotype arrays: SVAR3 queries are cheap enough to
+    run at read time. Persists only ``genotypes/svar3_meta.json`` (store sample
+    order, ploidy, and the dataset -> store contig name map, since the Rust
+    reader does no ``chr`` normalization) and returns ``bed`` with
+    ``chromEnd`` extended exactly as SVAR1's ``_write_from_svar`` does, so
+    ``regions.npy`` matches a ``.svar`` dataset of the same data.
+
+    Args:
+        path: Dataset directory being written.
+        bed: Sorted regions (``chrom``, ``chromStart``, ``chromEnd``, ...).
+        svar3: The ``.svar3`` store.
+        samples: Selected samples, in dataset order.
+        extend_to_length: Must be ``True``.
+
+    Returns:
+        The regions with extended ``chromEnd``, and the store link.
+
+    Raises:
+        ValueError: ``extend_to_length`` is ``False``, or a selected sample is
+            not in the store.
+    """
+    if not extend_to_length:
+        raise ValueError(
+            "extend_to_length=False is not supported for a .svar3 variant source: "
+            "SVAR3 haplotypes are sized from the write-time extended regions. "
+            "Use a .svar/VCF/PGEN source if you need un-extended haplotypes."
+        )
+
+    from ..genvarloader import svar3_fetch_ends
+
+    store_path = svar3.path
+    store = svar3.store
+    store_samples = svar3.available_samples
+    ploidy = svar3.ploidy
+    store_contigs = svar3.contigs
+
+    s2i_map = {s: i for i, s in enumerate(store_samples)}
+    if len(s2i_map) != len(store_samples):
+        raise ValueError(
+            "The .svar3 store has duplicate sample names, so haplotypes cannot be"
+            " assigned unambiguously."
+        )
+    if missing := [s for s in samples if s not in s2i_map]:
+        raise ValueError(f"Samples {missing} not found in the .svar3 store.")
+    s_idx = np.array([s2i_map[s] for s in samples], np.uint32)
+    haps = (s_idx[:, None] * ploidy + np.arange(ploidy, dtype=np.uint32)).ravel()
+
+    contig_map = _svar3_contig_map(bed, store_contigs)
+
+    required, optional = store.features()
+
+    out_dir = path / "genotypes"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with open(out_dir / "svar3_meta.json", "w") as f:
+        json.dump(
+            {
+                "store_samples": store_samples,
+                "ploidy": ploidy,
+                "contig_map": contig_map,
+                # Diagnostics only; deliberately not part of the fingerprint, so a
+                # re-convert under a newer format_minor stays valid.
+                "format_minor": store.format_minor(),
+                "features": {"required": required, "optional": optional},
+            },
+            f,
+        )
+
+    # The extended chromEnd is the store's fetch bound (``fetch_end``).
+    fetch_ends = bed["chromEnd"].to_numpy().astype(np.int32, copy=True)
+    contig_offset = 0
+    pbar = tqdm(total=bed.height, unit=" region")
+    for (c,), df in bed.partition_by(
+        "chrom", as_dict=True, maintain_order=True
+    ).items():
+        c = cast(str, c)
+        sc = contig_map.get(c)
+        if sc is not None:
+            pbar.set_description(
+                f"Extending {df.height} regions on contig {c} from the svar3 store"
+            )
+            fetch_ends[contig_offset : contig_offset + df.height] = svar3_fetch_ends(
+                store,
+                sc,
+                df["chromStart"].to_numpy().astype(np.int32),
+                df["chromEnd"].to_numpy().astype(np.int32),
+                haps,
+            )
+        contig_offset += df.height
+        pbar.update(df.height)
+    pbar.close()
+
+    return bed.with_columns(chromEnd=pl.Series(fetch_ends)), make_svar3_link(
+        path, store_path, store
+    )
 
 
 def _svar2_ranges_cache_bytes(n_regions: int, n_samples: int, ploidy: int) -> int:

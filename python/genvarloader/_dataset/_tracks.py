@@ -14,7 +14,7 @@ from seqpro.rag import Ragged
 
 from .._flat import _Flat
 from .._ragged import FlatIntervals, RaggedIntervals, RaggedTracks
-from .._utils import lengths_to_offsets
+from .._utils import lengths_to_offsets, track_major_to_query_major
 from ._genotypes import _as_starts_stops
 from ._indexing import DatasetIndexer
 from ._insertion_fill import InsertionFill, Repeat5p
@@ -416,6 +416,10 @@ class Tracks(Reconstructor[_T]):
                     out_offsets=track_ofsts_per_t,
                 )
 
+            # Filled track-major above; offsets/shape are (b t l).
+            out = track_major_to_query_major(
+                out, out_ofsts_per_t, len(self.active_tracks)
+            )
             out_shape = (len(idx), len(self.active_tracks), None)
             result = _Flat.from_offsets(out, out_shape, out_offsets)
 

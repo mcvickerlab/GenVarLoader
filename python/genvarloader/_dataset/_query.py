@@ -18,6 +18,8 @@ from typing_extensions import assert_never
 
 from .._flat import _Flat, _FlatAnnotatedHaps
 from ._flat_variants import _FlatVariants, _FlatVariantWindows
+from .._gpu._hap_payload import HapPayload
+from .._gpu._payload import WindowPayload
 from .._ragged import (
     FlatIntervals,
     RaggedAnnotatedHaps,
@@ -92,16 +94,14 @@ def getitem(
         recon, squeeze, out_reshape = _getitem_unspliced(view, idx)
 
     if not view.flat_output:
+        # A HapPayload takes both steps as payload edits (``pad_to_max`` /
+        # ``to_fixed``); no bytes move until it is built on a device.
+        _AS_IS = (RaggedVariants, RaggedIntervals)
         if view.output_length == "variable":
-            recon = tuple(
-                r if isinstance(r, (RaggedVariants, RaggedIntervals)) else pad(r)
-                for r in recon
-            )
+            recon = tuple(r if isinstance(r, _AS_IS) else pad(r) for r in recon)
         elif isinstance(view.output_length, int):
             recon = tuple(
-                r
-                if isinstance(r, (RaggedVariants, RaggedIntervals))
-                else r.to_fixed(view.output_length)
+                r if isinstance(r, _AS_IS) else r.to_fixed(view.output_length)
                 for r in recon
             )
 
@@ -137,10 +137,21 @@ def _reshape_outer(o, out_reshape: tuple[int, ...]):
     OUTER fixed dims and re-appends its own trailing ``None``; passing the full
     shape (which already ends in ``None``) would yield a double ragged axis.
     For those we drop the trailing ``None`` and pass only the outer dims.
+    A ``HapPayload``'s ``shape`` is the outer shape alone (no trailing ``None``),
+    so it keeps every dim after the first.
     """
+    if isinstance(o, HapPayload):
+        return o.reshape(out_reshape + o.shape[1:])
     if isinstance(
         o,
-        (_Flat, _FlatAnnotatedHaps, _FlatVariants, _FlatVariantWindows, FlatIntervals),
+        (
+            _Flat,
+            _FlatAnnotatedHaps,
+            _FlatVariants,
+            _FlatVariantWindows,
+            FlatIntervals,
+            WindowPayload,
+        ),
     ):
         # _FlatVariantWindows.shape mirrors _FlatVariants ((b, p, None) — one None,
         # taken from its scalar `start` field), so it shares this branch: drop the
@@ -196,8 +207,15 @@ def _getitem_unspliced(
         # deferred here.  (_FlatVariantWindows RC is a no-op in
         # reverse_complement_ragged; RaggedVariants is Target 7.)
         _VARIANT_TYPES = (RaggedVariants, _FlatVariants, _FlatVariantWindows)
+        # A HapPayload is like the flat-seq kinds: the SVAR3 reconstructor set
+        # its per-row ``rc`` flags at plan time, so it passes through here.
         recon = tuple(
-            reverse_complement_ragged(r, to_rc) if isinstance(r, _VARIANT_TYPES) else r
+            reverse_complement_ragged(r, to_rc)
+            if isinstance(r, _VARIANT_TYPES)
+            # A deferred payload RCs its allele fields like the CPU output would.
+            else r.reverse_masked(to_rc)
+            if isinstance(r, WindowPayload)
+            else r
             for r in recon
         )
 
@@ -312,7 +330,13 @@ def _getitem_spliced(
     # (n_rows, n_samples) into a single leading "pair" axis so the downstream
     # out_reshape step in getitem can reshape it back to whatever shape the
     # user's index requested.
-    recon = tuple(_regroup(r, plan.group_offsets, plan.flat_out_shape) for r in recon)
+    # A HapPayload is planned per transcript already (group_offsets set).
+    recon = tuple(
+        r
+        if isinstance(r, HapPayload)
+        else _regroup(r, plan.group_offsets, plan.flat_out_shape)
+        for r in recon
+    )
 
     return recon, squeeze, out_reshape
 
@@ -539,8 +563,17 @@ def reverse_complement_ragged(
 def pad(rag: _Flat) -> NDArray: ...
 @overload
 def pad(rag: _FlatAnnotatedHaps) -> AnnotatedHaps: ...
-def pad(rag: _Flat | _FlatAnnotatedHaps) -> NDArray | AnnotatedHaps:
-    """Materialize a _Flat (or _FlatAnnotatedHaps) into a dense padded array."""
+@overload
+def pad(rag: HapPayload) -> HapPayload: ...
+def pad(
+    rag: _Flat | _FlatAnnotatedHaps | HapPayload,
+) -> NDArray | AnnotatedHaps | HapPayload:
+    """Materialize a _Flat (or _FlatAnnotatedHaps) into a dense padded array.
+
+    A ``HapPayload`` is padded the same way (with ``N``) as a payload edit.
+    """
+    if isinstance(rag, HapPayload):
+        return rag.pad_to_max(ord("N"))
     if isinstance(rag, _Flat):
         if rag.data.dtype.kind == "S":
             return rag.view("S1").to_padded(b"N")

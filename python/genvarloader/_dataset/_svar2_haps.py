@@ -19,8 +19,10 @@ of the per-query ranges (this module slices the on-disk cache for the specific
 ``(r_q, si_q)`` block, whereas the helpers call ``SparseVar2._find_ranges`` over
 the full cohort).
 
-Out of scope (guarded with ``NotImplementedError``): ``min_af``/``max_af``,
-annotated haps, and exonic filtering for non-haplotype outputs.
+Out of scope (guarded with ``NotImplementedError``): annotated haps and exonic
+filtering for non-haplotype outputs; the deprecated ``min_af``/``max_af`` raise
+``ValueError``. ``variants`` output needs a reference: SVAR2 does not store a
+deletion's anchor base, so it is read from the reference.
 (``unphased_union``, ``variant-windows``, ``dummy_variant`` and flat ``variants``
 output with ride-along ``flank_tokens`` ARE supported.)
 """
@@ -66,12 +68,25 @@ from ._rag_variants import RaggedVariants
 from ._reference import Reference
 from ._svar2_link import Svar2Link, _resolve_svar2, _verify_svar2_fingerprint
 from ._svar2_ranges import _RangeLookup, _ranges_reader
+from ._svar3_variants import _ref_alleles, anchor_empty_deletions
 
 if TYPE_CHECKING:
     from genoray._svar2_fields import StoredField
 
     from ._splice import SplicePlan
 
+
+NO_REFERENCE_MSG = (
+    "SVAR2 (.svar2) variants output needs reference= at Dataset.open: a deletion's"
+    " anchor base is not stored and is read from the reference. (Tracks-only use"
+    " works without one.)"
+)
+"""Error for variants output of an SVAR2 dataset opened without a reference."""
+
+AF_UNSUPPORTED_MSG = (
+    "min_af/max_af are deprecated and not supported for SVAR2 (.svar2) datasets:"
+    " filter the VCF/BCF before conversion instead (e.g. bcftools view -i 'AF>=0.1')."
+)
 
 _GatherInputs: TypeAlias = tuple[
     NDArray[np.uint32],  # region_starts
@@ -95,6 +110,8 @@ class _DecodedVariants:
     ``var_off`` (length ``b * p_eff + 1``) groups variants into rows; ``alt`` is the
     flat ALT byte buffer with per-variant boundaries ``alt_str_off``; ``fields``
     maps each requested store INFO/FORMAT key to its typed per-variant values.
+    ``ref``/``ref_str_off`` hold the REF alleles (read from the reference) when
+    ``"ref"`` is requested, else ``None``.
     """
 
     shape: tuple[int | None, ...]
@@ -104,6 +121,8 @@ class _DecodedVariants:
     alt: NDArray[np.uint8]
     alt_str_off: NDArray[np.int64]
     fields: dict[str, NDArray]
+    ref: NDArray[np.uint8] | None = None
+    ref_str_off: NDArray[np.int64] | None = None
 
 
 def _range_work_bytes(n_queries: int, P: int, gi: _GatherInputs) -> int:
@@ -310,7 +329,7 @@ class Svar2Haps(Haps[_H]):
         self.n_variants = np.broadcast_to(
             np.zeros((), np.int32), (self.n_regions, self.n_samples, self.ploidy)
         )
-        self.available_var_fields = ["alt", "ilen", "start"] + [
+        self.available_var_fields = ["alt", "ilen", "start", "ref"] + [
             k for k in self.store_fields if k not in _BUILTIN_VAR_FIELDS
         ]
         self._gather_memo = None
@@ -482,9 +501,11 @@ class Svar2Haps(Haps[_H]):
         store = Svar2Store(str(svar2_path), sv.contigs, sv.n_samples, sv.ploidy)
         store_fields = dict(sv.available_fields)
 
-        allowed = {"alt", "ilen", "start"} | set(store_fields)
+        allowed = {"alt", "ilen", "start", "ref"} | set(store_fields)
         if missing := [f for f in var_fields if f not in allowed]:
             raise ValueError(f"Missing variant fields: {missing}")
+        if "ref" in var_fields and reference is None:
+            raise ValueError(NO_REFERENCE_MSG)
 
         return cls(
             path=path,
@@ -524,12 +545,21 @@ class Svar2Haps(Haps[_H]):
 
         if issubclass(self.kind, (RaggedVariants, _FlatVariantWindows)):
             if splice_plan is not None:
-                raise NotImplementedError(
+                raise ValueError(
                     "Spliced output is not supported for the 'variants' or "
                     "'variant-windows' sequence types."
                 )
+            if self.reference is None:
+                raise ValueError(NO_REFERENCE_MSG)
+            if self.deferred_requested:
+                raise ValueError(
+                    "Deferred/device window and flank-token builds"
+                    " (VarWindowOpt(deferred=True / device=...),"
+                    " VariantsOpt(deferred=True / device=...)) are not supported for"
+                    " SVAR2 (.svar2) datasets."
+                )
             if self.filter == "exonic" and issubclass(self.kind, _FlatVariantWindows):
-                raise NotImplementedError(
+                raise ValueError(
                     "var_filter='exonic' is not supported for SVAR2 "
                     "variant-window output."
                 )
@@ -537,7 +567,7 @@ class Svar2Haps(Haps[_H]):
             # has NO right-clip, so max_jitter>0 / jitter>0 would over-include
             # variants past the (unpadded) read window. Guard both modes.
             if self.max_jitter > 0 or jitter > 0:
-                raise NotImplementedError(
+                raise ValueError(
                     "variants/variant-windows output for svar2 datasets written with"
                     f" max_jitter>0 (here max_jitter={self.max_jitter}) or read with"
                     f" jitter>0 (here jitter={jitter}) is not yet supported: the"
@@ -1077,8 +1107,8 @@ class Svar2Haps(Haps[_H]):
               ``Dataset.n_variants()`` documents for the SVAR1 path.
             - ``ref_span_sum``: sum of ``1 + max(-ilen, 0)`` (the ``ref="window"``
               per-variant span) over the instance's variants.
-            - ``alt_bytes_sum``: sum of bare ALT-allele byte lengths over the
-              instance's variants.
+            - ``alt_bytes_sum``: sum of ALT-allele byte lengths over the instance's
+              variants, counting a pure deletion's anchor base (1 byte).
         """
         regions = np.asarray(regions, np.int32)
         P = self.stored_ploidy
@@ -1124,7 +1154,8 @@ class Svar2Haps(Haps[_H]):
             span_csum = np.concatenate([[np.int64(0)], np.cumsum(span, dtype=np.int64)])
             row_span = span_csum[row_off[1:]] - span_csum[row_off[:-1]]
 
-            bytelen = np.diff(str_off)
+            # A pure deletion's empty ALT is emitted as its 1-byte anchor base.
+            bytelen = np.diff(str_off) + ((np.diff(str_off) == 0) & (ilen < 0))
             byte_csum = np.concatenate(
                 [[np.int64(0)], np.cumsum(bytelen, dtype=np.int64)]
             )
@@ -1142,24 +1173,28 @@ class Svar2Haps(Haps[_H]):
         return n_vars_total, ref_span_sum, alt_bytes_sum
 
     def ref_allele_bytes(
-        self, idx: NDArray[np.integer], regions: NDArray[np.integer]
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        payload: "tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]] | None" = None,
     ) -> NDArray[np.int64]:
-        """Unsupported: the ``.svar2`` store carries no REF allele bytes.
+        """Per-instance bytes of the ``ref`` field: ``reference[pos : pos + 1 + max(-ilen, 0)]`` summed.
 
-        The read-bound decode is ALT-only, so there is nothing to measure.
-        :attr:`has_ref_alleles` is ``False`` and callers must gate on it;
-        reaching here means a caller did not.
+        The ``.svar2`` store carries no REF bytes; they are read from the
+        reference, so this equals :meth:`measure_variant_payload`'s ref span.
 
         Args:
-            idx: Unused.
-            regions: Unused.
+            idx: Flat ``(region, sample)`` query indices for the block.
+            regions: ``(n_regions, 3)`` array of ``(contig_id, start, end)``.
+            payload: A precomputed :meth:`measure_variant_payload` result for the
+                same query; its REF span is returned without re-reading the store.
 
-        Raises:
-            NotImplementedError: Always.
+        Returns:
+            ``(len(idx),)`` int64 REF byte total per instance.
         """
-        raise NotImplementedError(
-            "the .svar2 store carries no REF allele bytes (has_ref_alleles is False)"
-        )
+        if payload is None:
+            payload = self.measure_variant_payload(idx, regions)
+        return payload[1]
 
     def prepare_var_fields(self, var_fields: list[str]) -> "Svar2Haps":
         """Record ``var_fields``; SVAR2 has no storage to pre-load.
@@ -1174,7 +1209,12 @@ class Svar2Haps(Haps[_H]):
 
         Returns:
             A new reconstructor with ``var_fields`` set.
+
+        Raises:
+            ValueError: ``"ref"`` is requested but there is no reference.
         """
+        if "ref" in var_fields and self.reference is None:
+            raise ValueError(NO_REFERENCE_MSG)
         return replace(self, var_fields=var_fields)
 
     def _decode_variants(
@@ -1207,6 +1247,9 @@ class Svar2Haps(Haps[_H]):
         cat_ilen: list[NDArray[np.int32]] = []
         cat_alt: list[NDArray[np.uint8]] = []
         cat_var_bytelen: list[NDArray[np.int64]] = []
+        cat_ref: list[NDArray[np.uint8]] = []
+        cat_ref_bytelen: list[NDArray[np.int64]] = []
+        want_ref = "ref" in self.var_fields
         cat_query_order: list[NDArray[np.intp]] = []
         cat_fields: list[list[NDArray]] = []
         for ci, qsel, gi in self._gathered_groups(idx, regions, P):
@@ -1231,11 +1274,29 @@ class Svar2Haps(Haps[_H]):
             var_off = np.asarray(var_off, np.int64)
             if self.unphased_union:
                 var_off = np.ascontiguousarray(var_off[::P])
-            str_off = np.asarray(str_off, np.int64)
+            pos = np.asarray(pos, np.int32)
+            ilen = np.asarray(ilen, np.int32)
+            # A deletion's anchor base is not stored: read it from this group's
+            # contig so no deletion has an empty ALT.
+            ref_ = self._ref_for_contig(ci)[0]
+            alt_bytes, str_off = anchor_empty_deletions(
+                np.asarray(alt_bytes, np.uint8),
+                np.asarray(str_off, np.int64),
+                pos,
+                ilen,
+                ref_,
+            )
+            if want_ref:
+                assert self.reference is not None
+                r_lens, r_data = _ref_alleles(
+                    ref_, pos, ilen, np.uint8(self.reference.pad_char)
+                )
+                cat_ref.append(r_data)
+                cat_ref_bytelen.append(r_lens)
             cat_var_lens.append(np.diff(var_off))
-            cat_pos.append(np.asarray(pos, np.int32))
-            cat_ilen.append(np.asarray(ilen, np.int32))
-            cat_alt.append(np.asarray(alt_bytes, np.uint8))
+            cat_pos.append(pos)
+            cat_ilen.append(ilen)
+            cat_alt.append(alt_bytes)
             cat_var_bytelen.append(np.diff(str_off))
             cat_query_order.append(qsel)
 
@@ -1257,6 +1318,12 @@ class Svar2Haps(Haps[_H]):
                 alt=cat_alt[0],
                 alt_str_off=lengths_to_offsets(cat_var_bytelen[0], np.int64),
                 fields=dict(zip(req_keys, cat_fields[0])),
+                ref=cat_ref[0] if want_ref else None,
+                ref_str_off=(
+                    lengths_to_offsets(cat_ref_bytelen[0], np.int64)
+                    if want_ref
+                    else None
+                ),
             )
 
         # Concatenate grouped outputs, then permute hap-rows back to global order.
@@ -1287,6 +1354,20 @@ class Svar2Haps(Haps[_H]):
             alt_c, grouped_var_off, grouped_str_off, perm
         )
 
+        ref_g: NDArray[np.uint8] | None = None
+        ref_str_off_g: NDArray[np.int64] | None = None
+        if want_ref:
+            ref_c = np.concatenate(cat_ref) if cat_ref else np.zeros(0, np.uint8)
+            grouped_ref_off = lengths_to_offsets(
+                np.concatenate(cat_ref_bytelen)
+                if cat_ref_bytelen
+                else np.zeros(0, np.int64),
+                np.int64,
+            )
+            ref_g, _ref_var_off_g, ref_str_off_g = _ragged_arange_gather_2level(
+                ref_c, grouped_var_off, grouped_ref_off, perm
+            )
+
         fields: dict[str, NDArray] = {}
         for j, k in enumerate(req_keys):
             fc = (
@@ -1303,6 +1384,8 @@ class Svar2Haps(Haps[_H]):
             alt=alt_g,
             alt_str_off=alt_str_off_g,
             fields=fields,
+            ref=ref_g,
+            ref_str_off=ref_str_off_g,
         )
 
     def _reconstruct_variants(
@@ -1319,14 +1402,17 @@ class Svar2Haps(Haps[_H]):
                 bytes, and any requested INFO/FORMAT fields).
         """
         d = self._decode_variants(idx, regions)
-        if self.dummy_variant is not None:
-            # Empty-group fill lives on the flat type; route through it so ragged
+        if self.dummy_variant is not None or d.ref is not None:
+            # Empty-group fill and REF alleles live on the flat type; route through it so ragged
             # output honors dummy_variant exactly as SVAR1 does (its ragged output
             # is also the flat result converted at the query boundary).
             flat = self._flat_from_decoded(
                 d, regions, include_ilen=True, want_flank=False
             )
-            flat = flat.fill_empty_groups(self.dummy_variant, unk=self.unknown_token)
+            if self.dummy_variant is not None:
+                flat = flat.fill_empty_groups(
+                    self.dummy_variant, unk=self.unknown_token
+                )
             return flat.to_ragged()
         extra = {
             k: Ragged.from_offsets(v, d.shape, d.var_off) for k, v in d.fields.items()
@@ -1352,8 +1438,8 @@ class Svar2Haps(Haps[_H]):
         ``start``, ``ilen`` (only when requested), then requested store
         INFO/FORMAT fields in ``var_fields`` order.
 
-        ``alt`` keeps the svar2 bare-ALT convention (a pure deletion has
-        ``alt == b""``; ``.svar`` keeps the VCF anchor). ``start``/``ilen`` are
+        ``alt`` gives a pure deletion its anchor base ``reference[start]`` (svar2
+        does not store it), so it matches ``.svar``. ``start``/``ilen`` are
         identical to ``.svar`` (the deletion's ``start`` is the anchor position),
         so the flank span ``[start, start - min(ilen, 0) + 1)`` and therefore
         ``flank_tokens`` are byte-identical to ``.svar`` without re-anchoring.
@@ -1410,9 +1496,9 @@ class Svar2Haps(Haps[_H]):
             d.var_off,
             d.alt,
             d.alt_str_off,
-            None,  # ref_global: svar2 carries no REF allele bytes
-            None,
-            False,  # want_ref_bytes
+            d.ref,  # REF alleles, read from the reference (None unless requested)
+            d.ref_str_off,
+            d.ref is not None,  # want_ref_bytes
             want_flank,
             0,  # ref_mode (unused in variants mode)
             0,  # alt_mode (unused)
@@ -1437,6 +1523,14 @@ class Svar2Haps(Haps[_H]):
             ),
             "start": _Flat.from_offsets(d.pos, d.shape, d.var_off),
         }
+        if d.ref is not None:
+            ref_data, ref_seq_off = bufs["ref"]
+            fields["ref"] = _FlatAlleles(
+                np.asarray(ref_data, np.uint8),
+                np.asarray(ref_seq_off, np.int64),
+                d.var_off,
+                d.shape,
+            )
         if include_ilen:
             fields["ilen"] = _Flat.from_offsets(d.ilen, d.shape, d.var_off)
         for k, v in d.fields.items():
@@ -1514,6 +1608,11 @@ class Svar2Haps(Haps[_H]):
             )
             n_var = int(len(pos))
             ref_, ref_offsets = self._ref_for_contig(ci)
+            # Every deletion carries its anchor base (a no-op for SVAR1 parity,
+            # which stores it; SVAR2 decodes an empty ALT).
+            alt_bytes, str_off = anchor_empty_deletions(
+                alt_bytes, str_off, pos, ilen, ref_
+            )
             bufs = _assemble_variant_buffers_rust(
                 1,  # windows mode
                 np.arange(n_var, dtype=np.int32),  # identity v_idxs (data pre-gathered)
@@ -1617,9 +1716,7 @@ class Svar2Haps(Haps[_H]):
 
     def _guard_unsupported(self, splice_plan: "SplicePlan | None") -> None:
         if self.min_af is not None or self.max_af is not None:
-            raise NotImplementedError(
-                "min_af/max_af filtering is not supported for svar2 datasets yet."
-            )
+            raise ValueError(AF_UNSUPPORTED_MSG)
         # No unphased_union guard: variants/variant-windows honor it via the
         # ploidy-1 fold in their reconstructors; haplotypes/annotated + union is
         # blocked upstream in _impl.py, and the haps/track spine ignores union

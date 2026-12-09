@@ -22,7 +22,7 @@ from typing_extensions import assert_never
 
 from .._flat import _Flat
 from .._ragged import RaggedAnnotatedHaps, RaggedIntervals, RaggedSeqs, RaggedTracks
-from .._utils import lengths_to_offsets
+from .._utils import lengths_to_offsets, track_major_to_query_major
 from ._haps import _H, Haps, ReconstructionRequest, Svar1Haps, _NewH, _Variants
 from ._insertion_fill import Repeat5p
 from ._insertion_fill import lower as _lower_insertion_fills
@@ -241,6 +241,13 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
                     strategy_id=int(strat_ids[track_ofst]),
                 )
 
+            # Filled track-major above; offsets/shape are (b t p l). Each query's
+            # ploidy rows are contiguous within a track, so reorder per query.
+            out = track_major_to_query_major(
+                out,
+                out_ofsts_per_t[:: out_lengths.shape[1]],
+                len(self.tracks.active_tracks),
+            )
             out_shape = (
                 len(idx),
                 len(self.tracks.active_tracks),
@@ -327,6 +334,19 @@ def _build_reconstructor(
         case Ref() as s, Tracks() as t:
             return SeqsTracks(seqs=s, tracks=t)
         case Haps() as s, Tracks() as t:
+            if s.hap_deferred:
+                raise ValueError(
+                    "Tracks cannot be combined with a deferred/device haplotype build"
+                    " (with_seqs(HapOpt(deferred=True / device=...)))."
+                    " Disable tracks with with_tracks(False) or use with_seqs('haplotypes')."
+                )
+            if s.deferred_requested:
+                raise ValueError(
+                    "Tracks cannot be combined with deferred/device window or"
+                    " flank-token builds (VarWindowOpt(deferred=True / device=...) or"
+                    " VariantsOpt(deferred=True / device=...))."
+                    " Disable tracks with with_tracks(False) or use the eager CPU path."
+                )
             is_intervals = issubclass(t.kind, RaggedIntervals)
             if is_intervals:
                 if realign_tracks:
