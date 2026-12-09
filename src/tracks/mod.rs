@@ -99,6 +99,16 @@ pub fn apply_insertion_fill(
 ) {
     let track_len = track.len() as i64;
 
+    // An insertion past the painted track window has no reference signal to
+    // fill from (the window covers every stored interval): fill 0.0, the same
+    // no-data value as the kernel's trailing fill.
+    if v_rel_pos < 0 || v_rel_pos >= track_len {
+        for i in 0..writable_length {
+            out[out_idx + i] = 0.0;
+        }
+        return;
+    }
+
     if strategy_id == REPEAT_5P {
         // Numba comment: "unreachable from outer kernel (which short-circuits this
         // strategy before calling). Kept for completeness and direct-helper-call safety."
@@ -189,6 +199,16 @@ pub fn apply_insertion_fill(
     }
 }
 
+/// `track[i]`, or 0.0 (no data) outside the painted window.
+#[inline]
+fn track_at(track: ndarray::ArrayView1<f32>, i: i64) -> f32 {
+    if i >= 0 && (i as usize) < track.len() {
+        track[i as usize]
+    } else {
+        0.0
+    }
+}
+
 /// Shift and realign a single track to correspond to one haplotype, generic over the
 /// variant source.
 ///
@@ -221,7 +241,7 @@ pub fn apply_insertion_fill(
 /// - `strategy_id`: insertion-fill strategy
 /// - `base_seed`, `query`, `hap`: seed components for FlankSample strategy
 #[allow(clippy::too_many_arguments)]
-fn shift_and_realign_track_core(
+pub(crate) fn shift_and_realign_track_core(
     n_variants: usize,
     provide: impl Fn(usize) -> (i64, i64), // (v_start_abs, v_diff)
     shift: i64,
@@ -320,8 +340,10 @@ fn shift_and_realign_track_core(
             break;
         }
         // Numba: out[out_idx:out_idx+track_len] = track[track_idx:track_idx+track_len]
+        // Reads past the painted window (a fixed-length output that walks past
+        // every stored interval) are 0.0, as in the trailing fill.
         for i in 0..track_len as usize {
-            out[out_idx as usize + i] = track[track_idx as usize + i];
+            out[out_idx as usize + i] = track_at(track, track_idx + i as i64);
         }
         out_idx += track_len;
 
@@ -347,7 +369,7 @@ fn shift_and_realign_track_core(
         } else {
             // Numba: for i in range(writable_length): out[out_idx + i] = track[v_rel_pos]
             // Deletions AND Repeat5p insertions: repeat track[v_rel_pos]
-            let val = track[v_rel_pos as usize];
+            let val = track_at(track, v_rel_pos);
             for i in 0..writable_length {
                 out[out_idx as usize + i] = val;
             }

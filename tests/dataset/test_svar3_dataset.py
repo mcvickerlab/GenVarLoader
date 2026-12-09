@@ -429,23 +429,97 @@ def test_svar3_unsupported_modes_raise(written, src):
         gvl.Dataset.open(p3, reference=ref, var_fields=["alt", "ilen", "start", "AF"])
 
 
-def test_svar3_tracks_raise(stores, src, tmp_path):
-    import pyBigWig
+@pytest.fixture(scope="module")
+def written_tracks(stores, tmp_path_factory) -> tuple[Path, Path]:
+    """The parity BED plus a per-sample BigWig track, via SVAR1 and via SVAR3.
 
-    _, svar3 = stores
-    _, ref = src
+    Every base has a distinct value (sample-dependent, with gaps) so a
+    misplaced, dropped or duplicated base changes the output.
+    """
+    import pyBigWig
+    from genoray import SparseVar
+
+    svar1, svar3 = stores
+    d = tmp_path_factory.mktemp("svar3_ds_tracks")
     bws = {}
     for i, s in enumerate(["S0", "S1", "S2"]):
-        p = tmp_path / f"{s}.bw"
+        p = d / f"{s}.bw"
         with pyBigWig.open(str(p), "w") as bw:
             bw.addHeader([(c, len(seq)) for c, seq in _REF.items()], maxZooms=0)
-            bw.addEntries(["chr1"], [0], ends=[200], values=[float(i + 1)])
+            for ci, (c, seq) in enumerate(_REF.items()):
+                # Skip every 7th base so the track has gaps (zeros).
+                starts = [j for j in range(len(seq)) if j % 7 != 3]
+                bw.addEntries(
+                    [c] * len(starts),
+                    starts,
+                    ends=[j + 1 for j in starts],
+                    values=[float(1000 * ci + j + 0.25 * i + 1) for j in starts],
+                )
         bws[s] = str(p)
-    path = tmp_path / "trk.gvl"
-    gvl.write(path, _BED, variants=svar3, tracks=gvl.BigWigs("bw", bws))
-    ds = gvl.Dataset.open(path, reference=ref)
+    p1, p3 = d / "svar1.gvl", d / "svar3.gvl"
+    tracks = gvl.BigWigs("bw", bws)
+    gvl.write(
+        p1, _BED, variants=SparseVar(svar1), tracks=tracks, max_jitter=_MAX_JITTER
+    )
+    gvl.write(p3, _BED, variants=svar3, tracks=tracks, max_jitter=_MAX_JITTER)
+    return p1, p3
+
+
+_FILLS = {
+    "repeat5p": gvl.Repeat5p(),
+    "constant": gvl.Constant(-1.0),
+    "flank": gvl.FlankSample(flank_width=2),
+}
+
+
+@pytest.mark.parametrize("fill", list(_FILLS))
+@pytest.mark.parametrize("rc_neg", [True, False])
+@pytest.mark.parametrize("deterministic", [True, False])
+@pytest.mark.parametrize("jitter", [0, 3])
+@pytest.mark.parametrize("output_length", ["ragged", "variable", 50, 7])
+def test_svar3_tracks_match_svar1(
+    written_tracks, src, output_length, jitter, deterministic, rc_neg, fill
+):
+    """Haplotype-realigned tracks from SVAR3 are byte-identical to SVAR1's."""
+    _, ref = src
+    ds1, ds3 = _open_pair(written_tracks, ref)
+    ds1, ds3 = (
+        _configure(d, output_length, jitter, deterministic, rc_neg)
+        .with_tracks("bw")
+        .with_insertion_fill(_FILLS[fill])
+        for d in (ds1, ds3)
+    )
+    # Two batches: the second draws from an advanced RNG on both sides.
+    for _ in range(2):
+        h1, t1 = ds1[:, :]
+        h3, t3 = ds3[:, :]
+        _assert_same(h1, h3)
+        _assert_same(t1, t3)
+    # Single cells and a sub-batch spanning contig groups.
+    for r, s in [(0, 0), (6, 2), (13, 1), (15, 0)]:
+        _assert_same(ds1[r, s][1], ds3[r, s][1])
+    idx = [1, 9, 11, 14]
+    _assert_same(ds1[idx, [0, 2, 1, 0]][1], ds3[idx, [0, 2, 1, 0]][1])
+
+
+@pytest.mark.parametrize("output_length", ["ragged", 50])
+def test_svar3_tracks_per_batch_fetch_bound(written_tracks, src, output_length):
+    """Tracks read with no stored fetch bound match the written bound."""
+    _, ref = src
+    stored, no_bound = _stored_and_per_batch(written_tracks[1], ref)
+    stored, no_bound = (
+        _configure(d, output_length, 3, False, True).with_tracks("bw")
+        for d in (stored, no_bound)
+    )
+    _assert_same(stored[:, :][1], no_bound[:, :][1])
+
+
+def test_svar3_tracks_unsupported(written_tracks, src):
+    _, ref = src
+    _, p3 = written_tracks
+    ds = gvl.Dataset.open(p3, reference=ref).with_tracks("bw")
     with pytest.raises(ValueError, match="not supported for SVAR3"):
-        ds.with_seqs("haplotypes").with_tracks("bw")[0, 0]
+        ds.with_seqs("annotated")[0, 0]
 
 
 # ---- store link / fingerprint ----

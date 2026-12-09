@@ -55,6 +55,7 @@ from .._gpu._hap_payload import HapPayload
 from ..genvarloader import (
     Svar3Store,
     plan_svar3_haplotype_segments,
+    realign_tracks_from_svar3,
     reconstruct_haplotypes_from_svar3,
     reconstruct_haplotypes_spliced_from_svar3,
     svar3_fetch_ends_rows,
@@ -62,6 +63,7 @@ from ..genvarloader import (
 )
 from ._flat_variants import FlatVariantWindows
 from ._haps import _H, Haps
+from ._intervals import intervals_to_tracks
 from ._options import HapOpt
 from ._protocol import TrackRealigner
 from ._rag_variants import RaggedVariants
@@ -74,6 +76,7 @@ from ._svar3_variants import (
 )
 
 if TYPE_CHECKING:
+    from .._ragged import RaggedIntervals
     from ._splice import SplicePlan
 
 
@@ -295,12 +298,20 @@ class Svar3Haps(Haps[_H]):
         to_rc: NDArray[np.bool_] | None,
         ragged_tracks: bool,
     ) -> None:
-        """Always raises: SVAR3 has no haplotype-realigned tracks yet.
+        """Reject the request shapes the SVAR3 track path cannot serve.
+
+        Fixed and ragged output lengths, jitter and reverse-complement are
+        supported, as for SVAR1.
 
         Raises:
-            ValueError: Always.
+            ValueError: For splicing, annotated haplotypes, ``min_af``/``max_af``
+                or the exonic filter.
         """
-        _unsupported("Haplotypes with tracks")
+        self._guard_unsupported()
+        if splice_plan is not None:
+            _unsupported("Spliced haplotypes with tracks")
+        if issubclass(self.kind, RaggedAnnotatedHaps):
+            _unsupported("with_seqs('annotated') with tracks")
 
     def track_realigner(
         self,
@@ -315,12 +326,67 @@ class Svar3Haps(Haps[_H]):
         to_rc: NDArray[np.bool_] | None,
         base_seed: int,
     ) -> TrackRealigner:
-        """Always raises: SVAR3 has no haplotype-realigned tracks yet.
+        """Prepare the per-batch state for realigning tracks from the store.
 
-        Raises:
-            ValueError: Always.
+        The per-contig-group store inputs (fetch windows, haplotypes, shifts,
+        output offsets, reverse mask) do not vary across tracks, so they are
+        computed once here. ``geno_idx``/``keep``/``keep_offsets`` describe
+        SVAR1's stored genotypes and exonic filter, which SVAR3 does not have
+        (:meth:`check_track_realign_support` rejects the exonic filter).
+
+        Args:
+            idx: Flat ``(region, sample)`` dataset indices for the batch.
+            regions: ``(b, 3)`` contig/start/end of each query (jittered).
+            shifts: ``(b, p)`` per-haplotype shifts.
+            geno_idx: Unused; see above.
+            track_lengths: ``(b,)`` reference span each track window covers.
+            out_offsets: ``(b * p + 1,)`` per-haplotype output offsets.
+            keep: Unused; see above.
+            keep_offsets: Unused; see above.
+            to_rc: ``(b,)`` queries whose tracks are reversed, if any.
+            base_seed: Seed for seed-dependent insertion fills.
+
+        Returns:
+            A realigner whose ``fill`` writes one track at a time.
         """
-        _unsupported("Haplotypes with tracks")
+        del geno_idx, keep, keep_offsets
+        regions = np.asarray(regions, np.int32)
+        P = self.ploidy
+        b = len(idx)
+        r_q, haps = self._cells(idx)
+        out_offsets = np.asarray(out_offsets, np.int64)
+        out_lens = np.diff(out_offsets)
+        rc = (
+            None
+            if to_rc is None or not bool(np.asarray(to_rc).any())
+            else np.repeat(np.asarray(to_rc, np.bool_).reshape(b), P)
+        )
+        track_lengths = np.asarray(track_lengths, np.int64)
+        groups: list[_Svar3TrackGroup] = []
+        for ci, qsel in self._contig_groups(regions):
+            rows = (qsel[:, None] * P + np.arange(P)).ravel()
+            g_regions = np.ascontiguousarray(regions[qsel, :3], np.int32)
+            groups.append(
+                _Svar3TrackGroup(
+                    contig=self._ds_to_store[ci],
+                    qsel=qsel,
+                    rows=rows,
+                    regions=g_regions,
+                    windows=self._windows_for(r_q[qsel], haps[qsel]),
+                    haps=np.ascontiguousarray(haps[qsel], np.uint32),
+                    shifts=np.ascontiguousarray(shifts[qsel], np.int32),
+                    track_offsets=lengths_to_offsets(track_lengths[qsel], np.int64),
+                    out_lens=out_lens[rows],
+                    out_offsets=lengths_to_offsets(out_lens[rows], np.int64),
+                    to_rc=None if rc is None else np.ascontiguousarray(rc[rows]),
+                )
+            )
+        return _Svar3TrackRealigner(
+            store=self.store,
+            groups=groups,
+            out_offsets=out_offsets,
+            base_seed=int(base_seed),
+        )
 
     # ---- construction ----
 
@@ -1115,3 +1181,89 @@ def _take_rows(plan: dict[str, NDArray], order: NDArray[np.intp]) -> dict[str, N
     out["row_len"] = np.asarray(plan["row_len"], np.int64)[order]
     out["alt_pool"] = plan["alt_pool"]
     return out
+
+
+@dataclass(slots=True)
+class _Svar3TrackGroup:
+    """One contig group's batch-constant inputs to ``realign_tracks_from_svar3``."""
+
+    contig: str | None
+    qsel: NDArray[np.intp]
+    rows: NDArray[np.intp]
+    regions: NDArray[np.int32]
+    windows: NDArray[np.int32]
+    haps: NDArray[np.uint32]
+    shifts: NDArray[np.int32]
+    track_offsets: NDArray[np.int64]
+    out_lens: NDArray[np.int64]
+    out_offsets: NDArray[np.int64]
+    to_rc: NDArray[np.bool_] | None
+
+
+@dataclass(slots=True)
+class _Svar3TrackRealigner:
+    """SVAR3 :class:`TrackRealigner`, run per contig group.
+
+    Paints the reference-space track windows, realigns them with the store's
+    calls, and scatters the rows to their global ``(b, P)`` positions.
+    """
+
+    store: "Svar3Store"
+    groups: list[_Svar3TrackGroup]
+    out_offsets: NDArray[np.int64]
+    base_seed: int
+
+    def fill(
+        self,
+        out: NDArray[np.float32],
+        o_idx: NDArray[np.integer],
+        intervals: "RaggedIntervals",
+        params: NDArray[np.float64],
+        strategy_id: int,
+    ) -> None:
+        """Write one track's realigned block into ``out`` (see :class:`TrackRealigner`)."""
+        o_idx = np.asarray(o_idx)
+        params = np.ascontiguousarray(params, np.float64)
+        for g in self.groups:
+            ref_tracks = np.empty(int(g.track_offsets[-1]), np.float32)
+            intervals_to_tracks(
+                offset_idxs=o_idx[g.qsel],
+                starts=g.regions[:, 1],
+                itv_starts=intervals.starts.data,
+                itv_ends=intervals.ends.data,
+                itv_values=intervals.values.data,
+                itv_offsets=intervals.starts.offsets,
+                out=ref_tracks,
+                out_offsets=g.track_offsets,
+            )
+            g_data = np.asarray(
+                realign_tracks_from_svar3(
+                    self.store,
+                    g.contig,
+                    g.regions,
+                    g.windows,
+                    g.haps,
+                    g.shifts,
+                    ref_tracks,
+                    g.track_offsets,
+                    g.out_offsets,
+                    params,
+                    int(strategy_id),
+                    np.uint64(self.base_seed),
+                    should_parallelize(int(g.out_offsets[-1]) * 4),
+                    # GLOBAL batch row per local query, so seed-dependent fills
+                    # match one call over the whole batch (issue #267).
+                    query_seed=np.ascontiguousarray(g.qsel, np.int64),
+                    to_rc=g.to_rc,
+                ),
+                np.float32,
+            )
+            if len(self.groups) == 1:
+                out[:] = g_data
+                return
+            # Scatter the group's rows to their global (q * P + p) positions.
+            dst = self.out_offsets[g.rows]
+            within = np.arange(len(g_data), dtype=np.int64) - np.repeat(
+                g.out_offsets[:-1], g.out_lens
+            )
+            out[np.repeat(dst, g.out_lens) + within] = g_data

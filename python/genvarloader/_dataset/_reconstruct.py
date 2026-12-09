@@ -121,6 +121,31 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
         tracks = self.tracks.to_kind(kind[1])
         return cast(HapsTracks[_NewH, _NewT], replace(self, haps=haps, tracks=tracks))
 
+    def _interval_spans(
+        self,
+        idx: NDArray[np.integer],
+        r_idx: NDArray[np.integer],
+        starts: NDArray[np.integer],
+    ) -> NDArray[np.int64]:
+        """``(b,)`` span from each query's start to its last stored interval's end.
+
+        Taken over every active track; 0 for a query with no intervals. Interval ends are sorted within a row, so its last end is the row's maximum.
+        """
+        starts = np.asarray(starts, np.int64)
+        out = np.zeros(len(idx), np.int64)
+        for name, tracktype in self.tracks.active_tracks.items():
+            o_idx = np.asarray(idx if tracktype is TrackType.SAMPLE else r_idx, np.intp)
+            itvs = self.tracks.intervals[name]
+            ends = np.asarray(itvs.ends.data)
+            if len(ends) == 0:
+                continue
+            offsets = np.asarray(itvs.ends.offsets, np.int64)
+            hi = offsets[o_idx + 1]
+            has = hi > offsets[o_idx]
+            span = ends[np.maximum(hi - 1, 0)].astype(np.int64) - starts
+            np.maximum(out, np.where(has, span, 0), out=out)
+        return out
+
     def __call__(
         self,
         idx: NDArray[np.integer],  # (b)
@@ -174,6 +199,14 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
 
             # (b) = lengths (b) + max deletion length across ploidy (b p) -> (b)
             track_lengths = lengths - diffs.clip(max=0).min(1)
+            if isinstance(output_length, int):
+                # A fixed-length haplotype shortened by deletions keeps reading
+                # reference past the region end, through calls the write-time
+                # walk kept there. The stored intervals cover that extension, so
+                # paint each window through every active track's last interval.
+                track_lengths = np.maximum(
+                    track_lengths, self._interval_spans(idx, r_idx, regions[:, 1])
+                )
 
             # (b*p+1)
             out_ofsts_per_t = lengths_to_offsets(out_lengths)

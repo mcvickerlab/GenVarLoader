@@ -2,6 +2,7 @@ pub mod extend;
 pub mod plan;
 pub mod reconstruct;
 pub mod store;
+pub mod tracks;
 pub mod variants;
 
 // genoray's `ContigReader3` batch reads (`region_ilen_batch`,
