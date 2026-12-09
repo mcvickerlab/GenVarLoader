@@ -89,6 +89,48 @@ def lengths_to_offsets(
     return offsets
 
 
+def track_major_to_query_major(
+    buf: NDArray[np.float32], query_offsets: NDArray[np.integer], n_tracks: int
+) -> NDArray[np.float32]:
+    """Reorder a track-major track buffer into query-major order.
+
+    Track kernels fill one track at a time, giving ``[t0: q0 q1 ...][t1: q0 q1 ...]``,
+    where each query's block (all ploidy rows for that query) is contiguous. Ragged
+    track outputs are shaped ``(b, t, [p], l)``, so the buffer must be
+    ``[q0: t0 t1 ...][q1: t0 t1 ...]``.
+
+    Args:
+        buf: Track-major buffer of length ``n_tracks * query_offsets[-1]``.
+        query_offsets: Offsets (length ``b + 1``) of each query's block within one
+            track's section of ``buf``.
+        n_tracks: Number of tracks.
+
+    Returns:
+        ``buf`` unchanged when ``n_tracks == 1``, else a reordered copy.
+    """
+    if n_tracks == 1:
+        return buf
+    n_per_track = int(query_offsets[-1])
+    lengths = np.diff(query_offsets)
+    if len(lengths) == 0 or n_per_track == 0:
+        return buf
+    if (lengths == lengths[0]).all():
+        # Fixed-length blocks: a plain (t, b, l) -> (b, t, l) transpose.
+        return np.ascontiguousarray(
+            buf.reshape(n_tracks, len(lengths), int(lengths[0])).swapaxes(0, 1)
+        ).reshape(-1)
+    # Ragged: gather each (query, track) block from its track-major position.
+    src_starts = (
+        query_offsets[:-1, None] + np.arange(n_tracks)[None, :] * n_per_track
+    ).ravel()  # (b t)
+    block_lens = np.repeat(lengths, n_tracks)  # (b t)
+    dst_starts = lengths_to_offsets(block_lens)[:-1]
+    src_idx = np.repeat(src_starts - dst_starts, block_lens) + np.arange(
+        n_tracks * n_per_track
+    )
+    return buf[src_idx]
+
+
 def idx_like_to_array(idx: Idx, max_len: int) -> NDArray[np.integer]:
     """Convert an index-like object to an array of non-negative indices.
 

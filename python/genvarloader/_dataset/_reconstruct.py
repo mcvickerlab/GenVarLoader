@@ -22,7 +22,7 @@ from typing_extensions import assert_never
 
 from .._flat import _Flat
 from .._ragged import RaggedAnnotatedHaps, RaggedIntervals, RaggedSeqs, RaggedTracks
-from .._utils import lengths_to_offsets
+from .._utils import lengths_to_offsets, track_major_to_query_major
 from ._haps import _H, Haps, ReconstructionRequest, Svar1Haps, _NewH, _Variants
 from ._insertion_fill import Repeat5p
 from ._insertion_fill import lower as _lower_insertion_fills
@@ -241,6 +241,13 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
                     strategy_id=int(strat_ids[track_ofst]),
                 )
 
+            # Filled track-major above; offsets/shape are (b t p l). Each query's
+            # ploidy rows are contiguous within a track, so reorder per query.
+            out = track_major_to_query_major(
+                out,
+                out_ofsts_per_t[:: out_lengths.shape[1]],
+                len(self.tracks.active_tracks),
+            )
             out_shape = (
                 len(idx),
                 len(self.tracks.active_tracks),
