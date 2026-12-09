@@ -1267,6 +1267,83 @@ class Dataset:
         return self._idxer.is_subset
 
     @property
+    def is_region_subset(self) -> bool:
+        """Whether the dataset's regions are a subset (see :meth:`subset_to`)."""
+        return self._idxer.region_subset_idxs is not None
+
+    @property
+    def is_sample_subset(self) -> bool:
+        """Whether the dataset's samples are a subset (see :meth:`subset_to`)."""
+        return self._idxer.sample_subset_idxs is not None
+
+    @property
+    def region_names(self) -> pl.Series | None:
+        """Region names in row order, aligned with :attr:`regions`.
+
+        These are the values of the ``region_names=`` column given to :meth:`Dataset.open`,
+        and they are what string region indices resolve against. ``None`` when the
+        dataset was opened without ``region_names=``.
+        """
+        r2i_map = self._idxer.r2i_map
+        if r2i_map is None:
+            return None
+        names = np.asarray(r2i_map.keys)
+        if self._idxer.region_subset_idxs is not None:
+            names = names[self._idxer.region_subset_idxs]
+        return pl.Series("region_name", names)
+
+    @property
+    def var_filter(self) -> Literal["exonic"] | None:
+        """The active variant filter (set by ``var_filter=`` in :meth:`with_settings`), or ``None``."""
+        if isinstance(self._seqs, Haps):
+            return self._seqs.filter
+        return None
+
+    def with_region_columns(
+        self, *exprs: pl.Expr | pl.Series, **named_exprs: pl.Expr | pl.Series
+    ) -> Self:
+        """Return a copy with columns added to (or replaced in) the regions table.
+
+        The expressions are evaluated with :meth:`polars.DataFrame.with_columns` over
+        **all** regions of the full dataset in on-disk order, ignoring any
+        :meth:`subset_to`, so a row index such as ``pl.int_range(pl.len())`` is a key that
+        stays stable across subsets. The new columns then show up in :attr:`regions`.
+        Region coordinates cannot change: the ``chrom``, ``chromStart``, ``chromEnd``
+        and ``strand`` columns must come out identical.
+
+        Args:
+            *exprs: Polars expressions or Series, as for :meth:`polars.DataFrame.with_columns`.
+            **named_exprs: Named expressions or Series, as for :meth:`polars.DataFrame.with_columns`.
+
+        Returns:
+            A new dataset whose :attr:`regions` include the added columns.
+
+        Raises:
+            ValueError: If the result changes the number of regions or any coordinate column.
+
+        Example:
+            .. code-block:: python
+
+                ds = ds.with_region_columns(region_id=pl.int_range(pl.len(), dtype=pl.UInt32))
+                ds.regions["region_id"]
+        """
+        new_bed = self._full_bed.with_columns(*exprs, **named_exprs)
+        if new_bed.height != self._full_bed.height:
+            raise ValueError(
+                f"with_region_columns changed the number of regions ({self._full_bed.height} -> {new_bed.height})."
+            )
+        for col in ("chrom", "chromStart", "chromEnd", "strand"):
+            if col not in self._full_bed.columns:
+                continue
+            if col not in new_bed.columns or not new_bed[col].equals(
+                self._full_bed[col]
+            ):
+                raise ValueError(
+                    f"with_region_columns cannot change the region coordinate column {col!r}."
+                )
+        return replace(self, _full_bed=new_bed)
+
+    @property
     def is_spliced(self) -> bool:
         """Whether the dataset is spliced."""
         return self._sp_idxer is not None
