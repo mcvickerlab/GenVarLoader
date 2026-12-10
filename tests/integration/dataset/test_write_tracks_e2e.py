@@ -7,7 +7,7 @@ from genvarloader._dataset._track_codec import ENCODING_FILE, load_track_arrays
 
 _ENCODED_FILES = (
     ENCODING_FILE,
-    "offsets.npy",
+    "rows.npy",
     "anchors.npy",
     "gaps.bin",
     "lengths.bin",

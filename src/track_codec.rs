@@ -90,30 +90,36 @@ unsafe fn decode_row<G: Width, L: Width, V: Width>(
     gaps: &IntColumn,
     lengths: &IntColumn,
     values: &ValueColumn,
+    clip: (i64, i64),
     starts: &mut [i32],
     ends: &mut [i32],
     vals: &mut [f32],
 ) {
-    let mut prev_end = anchor;
+    let mut prev_end = 0i64;
     for k in 0..starts.len() {
         let i = lo + k;
-        let g = unsafe { G::read(gaps.bytes, i) };
-        let g = if g == G::MAX {
-            exception(gaps, i, g)
-        } else {
-            g as i64
-        };
         let l = unsafe { L::read(lengths.bytes, i) };
         let l = if l == L::MAX {
             exception(lengths, i, l)
         } else {
             l as i64
         };
-        // the first interval's gap is stored as 0 so it starts at the anchor
-        let s = prev_end + g;
+        // a row's first interval starts at its anchor; its stored gap belongs
+        // to whatever precedes it in the shared stream and is ignored
+        let s = if k == 0 {
+            anchor
+        } else {
+            let g = unsafe { G::read(gaps.bytes, i) };
+            let g = if g == G::MAX {
+                exception(gaps, i, g)
+            } else {
+                g as i64
+            };
+            prev_end + g
+        };
         let e = s + l;
-        starts[k] = s as i32;
-        ends[k] = e as i32;
+        starts[k] = s.max(clip.0) as i32;
+        ends[k] = e.min(clip.1) as i32;
         let code = unsafe { V::read(values.bytes, i) };
         vals[k] = if V::W == 4 {
             f32::from_bits(code)
@@ -124,7 +130,14 @@ unsafe fn decode_row<G: Width, L: Width, V: Width>(
     }
 }
 
-type Job<'a> = (usize, i64, &'a mut [i32], &'a mut [i32], &'a mut [f32]);
+type Job<'a> = (
+    usize,
+    i64,
+    (i64, i64),
+    &'a mut [i32],
+    &'a mut [i32],
+    &'a mut [f32],
+);
 
 fn run_jobs<G: Width, L: Width, V: Width>(
     jobs: Vec<Job>,
@@ -134,8 +147,8 @@ fn run_jobs<G: Width, L: Width, V: Width>(
     parallel: bool,
 ) {
     // SAFETY: decode_rows validated column lengths and the lut size
-    let run = |(lo, anchor, s, e, v): Job| unsafe {
-        decode_row::<G, L, V>(lo, anchor, gaps, lengths, values, s, e, v)
+    let run = |(lo, anchor, clip, s, e, v): Job| unsafe {
+        decode_row::<G, L, V>(lo, anchor, gaps, lengths, values, clip, s, e, v)
     };
     if parallel {
         jobs.into_par_iter().for_each(run);
@@ -171,22 +184,22 @@ const PAR_MIN_INTERVALS: usize = 1 << 18;
 
 /// Decode `rows` into packed `(starts, ends, values, out_offsets)`.
 ///
-/// Returns `Err` on malformed inputs (bad widths, short columns, row out of bounds).
-#[allow(clippy::type_complexity)]
+/// `row_ranges` is the track's flattened `(n_rows, 2)` `[lo, hi)` slices into
+/// the interval stream. When `clip` is non-empty it holds one `[start, end)`
+/// per requested row (flattened) and every decoded interval is clipped to it.
+/// Returns `Err` on malformed inputs (bad widths, short columns, bad rows).
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn decode_rows(
     rows: &[i64],
-    offsets: &[i64],
+    row_ranges: &[i64],
     anchors: &[i32],
     gaps: &IntColumn,
     lengths: &IntColumn,
     values: &ValueColumn,
+    clip: &[i32],
     parallel: bool,
 ) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>, Vec<i64>), String> {
-    for (name, w) in [
-        ("gaps", gaps.width),
-        ("lengths", lengths.width),
-        ("values", values.width),
-    ] {
+    for (name, w) in [("gaps", gaps.width), ("lengths", lengths.width), ("values", values.width)] {
         if !matches!(w, 1 | 2 | 4) {
             return Err(format!("unsupported {name} width {w}"));
         }
@@ -194,18 +207,19 @@ pub fn decode_rows(
     if values.width < 4 && values.lut.len() < 1 << (8 * values.width) {
         return Err("value lookup table too short".into());
     }
-    let n_rows = offsets.len().saturating_sub(1);
-    let n_itv = offsets.last().copied().unwrap_or(0);
-    if n_itv < 0
-        || anchors.len() < n_rows
-        || gaps.bytes.len() < n_itv as usize * gaps.width
-        || lengths.bytes.len() < n_itv as usize * lengths.width
-        || values.bytes.len() < n_itv as usize * values.width
-        || gaps.exc_idx.len() != gaps.exc_val.len()
-        || lengths.exc_idx.len() != lengths.exc_val.len()
-    {
-        return Err("encoded track columns are inconsistent with offsets".into());
+    if gaps.exc_idx.len() != gaps.exc_val.len() || lengths.exc_idx.len() != lengths.exc_val.len() {
+        return Err("exception index/value lengths differ".into());
     }
+    if !clip.is_empty() && clip.len() != 2 * rows.len() {
+        return Err("clip must hold one [start, end) per row".into());
+    }
+    let n_rows = row_ranges.len() / 2;
+    if anchors.len() < n_rows {
+        return Err("anchors shorter than rows".into());
+    }
+    let n_itv = (gaps.bytes.len() / gaps.width)
+        .min(lengths.bytes.len() / lengths.width)
+        .min(values.bytes.len() / values.width) as i64;
 
     let mut out_off = Vec::with_capacity(rows.len() + 1);
     out_off.push(0i64);
@@ -215,9 +229,9 @@ pub fn decode_rows(
             return Err(format!("row {r} out of bounds for {n_rows} rows"));
         }
         let r = r as usize;
-        let (lo, hi) = (offsets[r], offsets[r + 1]);
+        let (lo, hi) = (row_ranges[2 * r], row_ranges[2 * r + 1]);
         if lo < 0 || hi < lo || hi > n_itv {
-            return Err(format!("corrupt offsets at row {r}"));
+            return Err(format!("corrupt row range at row {r}"));
         }
         total += hi - lo;
         out_off.push(total);
@@ -240,7 +254,12 @@ pub fn decode_rows(
             v_rest = vr;
             if n > 0 {
                 let r = r as usize;
-                jobs.push((offsets[r] as usize, anchors[r] as i64, s, e, v));
+                let c = if clip.is_empty() {
+                    (i64::MIN, i64::MAX)
+                } else {
+                    (clip[2 * j] as i64, clip[2 * j + 1] as i64)
+                };
+                jobs.push((row_ranges[2 * r] as usize, anchors[r] as i64, c, s, e, v));
             }
         }
     }
@@ -257,80 +276,64 @@ pub fn decode_rows(
 mod tests {
     use super::*;
 
+    fn col<'a>(b: &'a [u8], exc_idx: &'a [i64], exc_val: &'a [i64]) -> IntColumn<'a> {
+        IntColumn { bytes: b, width: 1, exc_idx, exc_val }
+    }
+
     #[test]
     fn decodes_rows_with_exceptions() {
         // row 0: [10,20) [25, 25+300) ; row 1: empty ; row 2: [5,6)
-        let offsets = [0i64, 2, 2, 3];
+        let ranges = [0i64, 2, 2, 2, 2, 3];
         let anchors = [10i32, 0, 5];
         let gap_bytes = [0u8, 5, 0];
         let len_bytes = [10u8, 255, 1];
-        let gaps = IntColumn {
-            bytes: &gap_bytes,
-            width: 1,
-            exc_idx: &[],
-            exc_val: &[],
-        };
-        let lengths = IntColumn {
-            bytes: &len_bytes,
-            width: 1,
-            exc_idx: &[1],
-            exc_val: &[300],
-        };
         let lut: Vec<f32> = (0..256).map(|q| q as f32 / 10.0).collect();
         let vb = [1u8, 2, 3];
-        let values = ValueColumn {
-            bytes: &vb,
-            width: 1,
-            lut: &lut,
-        };
-        let (s, e, v, off) = decode_rows(
-            &[2, 1, 0],
-            &offsets,
-            &anchors,
-            &gaps,
-            &lengths,
-            &values,
-            false,
-        )
-        .unwrap();
+        let values = ValueColumn { bytes: &vb, width: 1, lut: &lut };
+        let (g, l) = (col(&gap_bytes, &[], &[]), col(&len_bytes, &[1], &[300]));
+        let (s, e, v, off) =
+            decode_rows(&[2, 1, 0], &ranges, &anchors, &g, &l, &values, &[], false).unwrap();
         assert_eq!(off, vec![0, 1, 1, 3]);
         assert_eq!(s, vec![5, 10, 25]);
         assert_eq!(e, vec![6, 20, 325]);
         assert_eq!(v, vec![0.3, 0.1, 0.2]);
-        assert!(decode_rows(&[3], &offsets, &anchors, &gaps, &lengths, &values, false).is_err());
+        assert!(decode_rows(&[3], &ranges, &anchors, &g, &l, &values, &[], false).is_err());
     }
 
     #[test]
-    fn rejects_short_columns_and_lut() {
-        let offsets = [0i64, 2];
+    fn shared_stream_rows_ignore_leading_gap_and_clip() {
+        // stream: [0,10) [12,20) [20,30); row 0 = [0,3), row 1 = [1,3) anchored at 12
+        let ranges = [0i64, 3, 1, 3];
+        let anchors = [0i32, 12];
+        let gb = [0u8, 2, 0];
+        let lb = [10u8, 8, 10];
+        let lut: Vec<f32> = (0..256).map(|q| q as f32).collect();
+        let vb = [1u8, 2, 3];
+        let values = ValueColumn { bytes: &vb, width: 1, lut: &lut };
+        let (g, l) = (col(&gb, &[], &[]), col(&lb, &[], &[]));
+        let (s, e, v, off) =
+            decode_rows(&[1, 0], &ranges, &anchors, &g, &l, &values, &[15, 25, 5, 100], false)
+                .unwrap();
+        assert_eq!(off, vec![0, 2, 5]);
+        assert_eq!(s, vec![15, 20, 5, 12, 20]);
+        assert_eq!(e, vec![20, 25, 10, 20, 30]);
+        assert_eq!(v, vec![2.0, 3.0, 1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn rejects_bad_inputs() {
+        let ranges = [0i64, 2];
         let anchors = [0i32];
         let one = [0u8];
         let two = [0u8, 0];
         let lut = vec![0f32; 256];
-        let ok = IntColumn {
-            bytes: &two,
-            width: 1,
-            exc_idx: &[],
-            exc_val: &[],
-        };
-        let short = IntColumn {
-            bytes: &one,
-            width: 1,
-            exc_idx: &[],
-            exc_val: &[],
-        };
-        let v = ValueColumn {
-            bytes: &two,
-            width: 1,
-            lut: &lut,
-        };
-        assert!(decode_rows(&[0], &offsets, &anchors, &short, &ok, &v, false).is_err());
-        let small_lut = ValueColumn {
-            bytes: &two,
-            width: 1,
-            lut: &lut[..10],
-        };
-        assert!(decode_rows(&[0], &offsets, &anchors, &ok, &ok, &small_lut, false).is_err());
-        assert!(decode_rows(&[0], &offsets, &anchors, &ok, &ok, &v, true).is_ok());
+        let ok = col(&two, &[], &[]);
+        let short = col(&one, &[], &[]);
+        let v = ValueColumn { bytes: &two, width: 1, lut: &lut };
+        assert!(decode_rows(&[0], &ranges, &anchors, &short, &ok, &v, &[], false).is_err());
+        let small_lut = ValueColumn { bytes: &two, width: 1, lut: &lut[..10] };
+        assert!(decode_rows(&[0], &ranges, &anchors, &ok, &ok, &small_lut, &[], false).is_err());
+        assert!(decode_rows(&[0], &ranges, &anchors, &ok, &ok, &v, &[0], false).is_err());
+        assert!(decode_rows(&[0], &ranges, &anchors, &ok, &ok, &v, &[], true).is_ok());
     }
 }

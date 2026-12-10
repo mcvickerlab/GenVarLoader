@@ -229,7 +229,9 @@ fn slice_of<'a, T: numpy::Element>(arr: &'a PyReadonlyArray1<T>, name: &str) -> 
 }
 
 /// Decode rows of an encoded (format 3) track into packed
-/// `(starts i32, ends i32, values f32, offsets i64)`. Columns are passed as raw
+/// `(starts i32, ends i32, values f32, offsets i64)`. `row_ranges` is the
+/// flattened `(n_rows, 2)` `[lo, hi)` slices; `clip` is empty or one flattened
+/// `[start, end)` per requested row. Columns are passed as raw
 /// little-endian bytes (`np.ndarray.view(np.uint8)`) with their element width;
 /// 1/2-byte value columns are mapped through `value_lut`.
 #[pyfunction]
@@ -237,7 +239,7 @@ fn slice_of<'a, T: numpy::Element>(arr: &'a PyReadonlyArray1<T>, name: &str) -> 
 pub fn decode_track_rows<'py>(
     py: Python<'py>,
     rows: PyReadonlyArray1<i64>,
-    offsets: PyReadonlyArray1<i64>,
+    row_ranges: PyReadonlyArray1<i64>,
     anchors: PyReadonlyArray1<i32>,
     gaps: PyReadonlyArray1<u8>,
     gaps_width: usize,
@@ -250,6 +252,7 @@ pub fn decode_track_rows<'py>(
     values: PyReadonlyArray1<u8>,
     values_width: usize,
     value_lut: PyReadonlyArray1<f32>,
+    clip: PyReadonlyArray1<i32>,
     parallel: bool,
 ) -> PyResult<(
     Bound<'py, PyArray1<i32>>,
@@ -276,11 +279,12 @@ pub fn decode_track_rows<'py>(
         lut: slice_of(&value_lut, "value_lut")?,
     };
     let rows_s = slice_of(&rows, "rows")?;
-    let offsets_s = slice_of(&offsets, "offsets")?;
+    let ranges_s = slice_of(&row_ranges, "row_ranges")?;
     let anchors_s = slice_of(&anchors, "anchors")?;
+    let clip_s = slice_of(&clip, "clip")?;
     let res = py.detach(|| {
         decode_rows(
-            rows_s, offsets_s, anchors_s, &gaps, &lengths, &values, parallel,
+            rows_s, ranges_s, anchors_s, &gaps, &lengths, &values, clip_s, parallel,
         )
     });
     let (s, e, v, o) = res.map_err(pyo3::exceptions::PyValueError::new_err)?;

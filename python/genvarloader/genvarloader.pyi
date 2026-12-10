@@ -49,7 +49,7 @@ def bigwig_intervals(
 
 def decode_track_rows(
     rows: NDArray[np.int64],
-    offsets: NDArray[np.int64],
+    row_ranges: NDArray[np.int64],
     anchors: NDArray[np.int32],
     gaps: NDArray[np.uint8],
     gaps_width: int,
@@ -62,6 +62,7 @@ def decode_track_rows(
     values: NDArray[np.uint8],
     values_width: int,
     value_lut: NDArray[np.float32],
+    clip: NDArray[np.int32],
     parallel: bool,
 ) -> tuple[
     NDArray[np.int32], NDArray[np.int32], NDArray[np.float32], NDArray[np.int64]

@@ -28,14 +28,20 @@ def test_encoded_files_present_and_legacy_absent(track_dataset_path):
     assert is_encoded(track_dir)
     for name in (
         ENCODING_FILE,
-        "offsets.npy",
+        "rows.npy",
         "anchors.npy",
         "gaps.bin",
         "lengths.bin",
         "values.bin",
     ):
         assert (track_dir / name).exists(), name
-    for name in ("starts.npy", "ends.npy", "values.npy", "intervals.npy"):
+    for name in (
+        "starts.npy",
+        "ends.npy",
+        "values.npy",
+        "offsets.npy",
+        "intervals.npy",
+    ):
         assert not (track_dir / name).exists(), name
     # the fixture's values are small integers -> stored as one byte each
     meta = json.loads((track_dir / ENCODING_FILE).read_text())

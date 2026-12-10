@@ -8,11 +8,17 @@ An encoded track directory instead holds:
 
 - ``encoding.json`` — how each column below is stored (its presence marks the
   directory as encoded; it is written last).
-- ``offsets.npy`` — unchanged, i64 ``(n_rows + 1,)``.
+- ``rows.npy`` — i64 ``(n_rows, 2)``, each row's ``[lo, hi)`` slice of the
+  interval stream below. Rows may share intervals: BigWig tracks are written
+  as one stream per cluster of overlapping regions and sample, so overlapping
+  regions store their common intervals once.
+- ``bounds.npy`` — optional i32 ``(n_regions, 2)`` ``[start, end)`` per region.
+  When present, decoded intervals are clipped to their row's region, which
+  reproduces exactly what a per-region query returns.
 - ``anchors.npy`` — i32 ``(n_rows,)``, start of each row's first interval (0 for
   an empty row).
-- ``gaps.bin`` — ``start[k] - end[k-1]`` within a row (0 for a row's first
-  interval).
+- ``gaps.bin`` — ``start[k] - end[k-1]`` in the stream; only gaps between two
+  intervals of the same row are read (others are stored as 0).
 - ``lengths.bin`` — ``end - start``.
 - ``values.bin`` — interval values.
 
@@ -24,7 +30,7 @@ index). ``values`` use the narrowest of u8/i8/u16/i16 at a decimal scale
 (``value = int / scale``, scale 1..10⁴) or f16/f32 that reproduces every value
 exactly — e.g. phyloP (3 decimals) → i16 at scale 1000, mappability → u8 at 100.
 
-Decoding reproduces the legacy ``starts``/``ends``/``values`` exactly (a ``-0.0``
+Decoding reproduces the per-row legacy ``starts``/``ends``/``values`` exactly (a ``-0.0``
 value may decode as ``0.0``), so every consumer sees the same intervals.
 Readers decode only the rows a batch asks for (:func:`gather_rows`); legacy
 directories stay zero-copy memmaps.
@@ -42,6 +48,7 @@ from numpy.typing import NDArray
 from seqpro.rag import Ragged
 
 from .._ragged import RaggedIntervals
+from .._utils import lengths_to_offsets
 
 ENCODING_FILE = "encoding.json"
 ENCODING_VERSION = 1
@@ -135,17 +142,46 @@ class _ValueFit:
         return next(enc for enc in _VALUE_ENCODINGS if self.ok[enc])
 
 
-def _chunk_fields(starts, ends, offsets, a: int, b: int):
-    """Gaps and lengths (i64) for intervals ``[a, b)``; gap is 0 at a row's first interval."""
+def _load_rows(d: Path) -> NDArray[np.int64]:
+    """``(n_rows, 2)`` ``[lo, hi)`` row slices of a raw (unencoded) track dir.
+
+    A format 2 / Table / annotation dir has ``offsets.npy`` (disjoint rows); a
+    BigWig dir written as shared streams has ``rows.npy``.
+    """
+    if (d / "offsets.npy").exists():
+        off = np.fromfile(d / "offsets.npy", np.int64)
+        return np.stack([off[:-1], off[1:]], axis=1)
+    return np.fromfile(d / "rows.npy", np.int64).reshape(-1, 2)
+
+
+class _Joined:
+    """Which stream positions ``k`` are preceded, within some row, by ``k - 1``.
+
+    Only those gaps are ever read back; every other gap is stored as 0.
+    """
+
+    def __init__(self, rows: NDArray[np.int64]) -> None:
+        lo, hi = rows[:, 0], rows[:, 1]
+        multi = hi - lo >= 2
+        self.plus = np.sort(lo[multi] + 1)
+        self.minus = np.sort(hi[multi])
+
+    def chunk(self, a: int, b: int) -> NDArray[np.bool_]:
+        carry = int(np.searchsorted(self.plus, a)) - int(np.searchsorted(self.minus, a))
+        p = self.plus[np.searchsorted(self.plus, a) : np.searchsorted(self.plus, b)]
+        m = self.minus[np.searchsorted(self.minus, a) : np.searchsorted(self.minus, b)]
+        diff = np.bincount(p - a, minlength=b - a) - np.bincount(m - a, minlength=b - a)
+        return (carry + np.cumsum(diff)) > 0
+
+
+def _chunk_fields(starts, ends, joined: _Joined, a: int, b: int):
+    """Gaps and lengths (i64) for stream positions ``[a, b)``."""
     s = np.asarray(starts[a:b], np.int64)
     e = np.asarray(ends[a:b], np.int64)
     prev_end = np.empty_like(e)
     prev_end[1:] = e[:-1]
     prev_end[0] = ends[a - 1] if a > 0 else 0
-    idx = np.arange(a, b, dtype=np.int64)
-    row = np.searchsorted(offsets, idx, side="right") - 1
-    first = offsets[row] == idx
-    return np.where(first, 0, s - prev_end), e - s
+    return np.where(joined.chunk(a, b), s - prev_end, 0), e - s
 
 
 class _IntWriter:
@@ -186,7 +222,7 @@ def _memmap(p: Path, dtype) -> NDArray:
 
 
 def _remove_legacy(d: Path) -> None:
-    for name in _LEGACY:
+    for name in (*_LEGACY, "offsets"):
         (d / f"{name}.npy").unlink(missing_ok=True)
 
 
@@ -200,7 +236,8 @@ def encode_track_dir(track_dir: Path) -> None:
     if is_encoded(d):
         _remove_legacy(d)  # leftovers from an interrupted encode
         return
-    offsets = np.fromfile(d / "offsets.npy", np.int64)
+    rows = _load_rows(d)
+    joined = _Joined(rows)
     starts = _memmap(d / "starts.npy", np.int32)
     ends = _memmap(d / "ends.npy", np.int32)
     values = _memmap(d / "values.npy", np.float32)
@@ -210,7 +247,7 @@ def encode_track_dir(track_dir: Path) -> None:
     gap_fit, len_fit, val_fit = _IntFit(), _IntFit(), _ValueFit()
     for a in range(0, n, _CHUNK):
         b = min(a + _CHUNK, n)
-        gaps, lens = _chunk_fields(starts, ends, offsets, a, b)
+        gaps, lens = _chunk_fields(starts, ends, joined, a, b)
         if len(lens) and int(lens.min()) < 0:
             raise ValueError(f"Interval with end < start in {d}.")
         gap_fit.update(gaps)
@@ -219,18 +256,20 @@ def encode_track_dir(track_dir: Path) -> None:
     val_dt, scale = val_fit.best()
 
     # pass 2: write
-    lens_per_row = np.diff(offsets)
-    anchors = np.zeros(len(lens_per_row), np.int32)
-    nonempty = lens_per_row > 0
+    anchors = np.zeros(len(rows), np.int32)
+    nonempty = rows[:, 1] > rows[:, 0]
     if n:
-        anchors[nonempty] = starts[offsets[:-1][nonempty]]
+        anchors[nonempty] = starts[rows[nonempty, 0]]
     anchors.tofile(d / "anchors.npy")
+    rows_tmp = d / "rows.npy.tmp"
+    rows.tofile(rows_tmp)
+    os.replace(rows_tmp, d / "rows.npy")
     gw = _IntWriter(d, "gaps", gap_fit.best())
     lw = _IntWriter(d, "lengths", len_fit.best())
     with open(d / "values.bin", "wb") as fv:
         for a in range(0, n, _CHUNK):
             b = min(a + _CHUNK, n)
-            gaps, lens = _chunk_fields(starts, ends, offsets, a, b)
+            gaps, lens = _chunk_fields(starts, ends, joined, a, b)
             gw.write(gaps, a)
             lw.write(lens, a)
             v = np.asarray(values[a:b])
@@ -294,7 +333,10 @@ class EncodedIntervals:
     tracks — so row ``r * n_samples + s`` is cell ``(r, s)``.
     """
 
-    offsets: NDArray[np.int64]
+    rows: NDArray[np.int64]
+    """``(n_rows, 2)`` ``[lo, hi)`` slices into the interval stream."""
+    bounds: NDArray[np.int32] | None
+    """``(n_regions, 2)`` clip bounds per region, or None if rows are pre-clipped."""
     anchors: NDArray[np.int32]
     gaps: _IntColumn
     lengths: _IntColumn
@@ -302,8 +344,14 @@ class EncodedIntervals:
     shape: tuple
 
     def row_lengths(self, rows: NDArray[np.integer]) -> NDArray[np.int64]:
-        rows = np.asarray(rows, np.int64)
-        return (self.offsets[rows + 1] - self.offsets[rows]).astype(np.int64)
+        r = self.rows[np.asarray(rows, np.int64)]
+        return (r[:, 1] - r[:, 0]).astype(np.int64)
+
+    @property
+    def _n_samples(self) -> int:
+        # bounds are per region; rows are region-major (region * n_samples + sample)
+        assert self.bounds is not None
+        return max(1, len(self.rows) // max(1, len(self.bounds)))
 
     def decode(
         self, rows: NDArray[np.integer]
@@ -315,9 +363,13 @@ class EncodedIntervals:
 
         rows = np.ascontiguousarray(rows, np.int64)
         g, ln, v = self.gaps, self.lengths, self.values
+        if self.bounds is None:
+            clip = np.empty(0, np.int32)
+        else:
+            clip = np.ascontiguousarray(self.bounds[rows // self._n_samples]).ravel()
         return decode_track_rows(
             rows,
-            self.offsets,
+            self.rows.reshape(-1),
             self.anchors,
             _bytes(g.data),
             g.data.dtype.itemsize,
@@ -330,6 +382,7 @@ class EncodedIntervals:
             _bytes(v.data),
             v.data.dtype.itemsize,
             v.lut,
+            clip,
             True,
         )
 
@@ -354,11 +407,15 @@ def open_encoded(track_dir: Path, shape: tuple | None = None) -> EncodedInterval
             f"Track at {d} uses encoding version {meta.get('version')}; this "
             f"genvarloader reads version {ENCODING_VERSION}. Upgrade genvarloader."
         )
-    offsets = np.memmap(d / "offsets.npy", dtype=np.int64, mode="r")
+    rows = _memmap(d / "rows.npy", np.int64).reshape(-1, 2)
+    bounds = None
+    if (d / "bounds.npy").exists():
+        bounds = _memmap(d / "bounds.npy", np.int32).reshape(-1, 2)
     vmeta = meta["values"]
     val_dt = np.dtype(vmeta["dtype"])
     return EncodedIntervals(
-        offsets=offsets,
+        rows=rows,
+        bounds=bounds,
         anchors=_memmap(d / "anchors.npy", np.int32),
         gaps=_open_int_column(d, "gaps", meta["gaps"]),
         lengths=_open_int_column(d, "lengths", meta["lengths"]),
@@ -367,7 +424,7 @@ def open_encoded(track_dir: Path, shape: tuple | None = None) -> EncodedInterval
             int(vmeta["scale"]),
             _value_lut(val_dt, int(vmeta["scale"])),
         ),
-        shape=shape if shape is not None else (len(offsets) - 1, None),
+        shape=shape if shape is not None else (len(rows), None),
     )
 
 
@@ -376,8 +433,9 @@ def decode_track_dir(src: Path, dst: Path) -> None:
     itv = open_encoded(Path(src))
     dst = Path(dst)
     dst.mkdir(parents=True, exist_ok=True)
-    offsets = np.asarray(itv.offsets)
-    n_rows = len(offsets) - 1
+    lens = np.asarray(itv.rows[:, 1] - itv.rows[:, 0])
+    offsets = lengths_to_offsets(lens)
+    n_rows = len(lens)
     with (
         open(dst / "starts.npy", "wb") as fs,
         open(dst / "ends.npy", "wb") as fe,
@@ -443,9 +501,9 @@ def load_track_arrays(
     d = Path(track_dir)
     if is_encoded(d):
         itv = open_encoded(d)
-        n_rows = len(itv.offsets) - 1
-        s, e, v, _ = itv.decode(np.arange(n_rows, dtype=np.int64))
-        return np.array(itv.offsets), s, e, v
+        n_rows = len(itv.rows)
+        s, e, v, off = itv.decode(np.arange(n_rows, dtype=np.int64))
+        return off, s, e, v
     return (
         np.fromfile(d / "offsets.npy", np.int64),
         np.fromfile(d / "starts.npy", np.int32),
