@@ -6,6 +6,7 @@ import genvarloader as gvl
 import numpy as np
 import polars as pl
 import pytest
+from genvarloader._dataset._track_codec import load_track_arrays
 
 # Per-base values on chr1:[0, 40): two runs of 1.0 split by a value change, a
 # gap at [20, 25), then a run of 3.0. Equal runs on each side of the gap must
@@ -61,9 +62,7 @@ def test_touching_equal_runs_merge(tmp_path: Path, source: str):
     gvl.write(path=out, bed=_BED, tracks=tracks)
 
     d = out / "intervals" / "sig"
-    starts = np.fromfile(d / "starts.npy", np.int32)
-    ends = np.fromfile(d / "ends.npy", np.int32)
-    values = np.fromfile(d / "values.npy", np.float32)
+    _, starts, ends, values = load_track_arrays(d)
     got = [(int(s), int(e), float(v)) for s, e, v in zip(starts, ends, values)]
     assert got == _EXPECTED
 

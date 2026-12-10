@@ -23,6 +23,7 @@ from typing_extensions import assert_never
 from .._flat import _Flat
 from .._ragged import RaggedAnnotatedHaps, RaggedIntervals, RaggedSeqs, RaggedTracks
 from .._utils import lengths_to_offsets, track_major_to_query_major
+from ._track_codec import gather_rows
 from ._haps import _H, Haps, ReconstructionRequest, Svar1Haps, _NewH, _Variants
 from ._insertion_fill import Repeat5p
 from ._insertion_fill import lower as _lower_insertion_fills
@@ -134,8 +135,10 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
         starts = np.asarray(starts, np.int64)
         out = np.zeros(len(idx), np.int64)
         for name, tracktype in self.tracks.active_tracks.items():
-            o_idx = np.asarray(idx if tracktype is TrackType.SAMPLE else r_idx, np.intp)
-            itvs = self.tracks.intervals[name]
+            itvs, o_idx = gather_rows(
+                self.tracks.intervals[name],
+                np.asarray(idx if tracktype is TrackType.SAMPLE else r_idx, np.intp),
+            )
             ends = np.asarray(itvs.ends.data)
             if len(ends) == 0:
                 continue
@@ -261,15 +264,14 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
             for track_ofst, (name, tracktype) in enumerate(
                 self.tracks.active_tracks.items()
             ):
-                if tracktype is TrackType.SAMPLE:
-                    o_idx = idx
-                else:
-                    o_idx = r_idx
-
+                intervals, o_idx = gather_rows(
+                    self.tracks.intervals[name],
+                    idx if tracktype is TrackType.SAMPLE else r_idx,
+                )
                 realigner.fill(
                     out=out[track_ofst * n_per_track : (track_ofst + 1) * n_per_track],
                     o_idx=o_idx,
-                    intervals=self.tracks.intervals[name],
+                    intervals=intervals,
                     params=strat_params[track_ofst],
                     strategy_id=int(strat_ids[track_ofst]),
                 )

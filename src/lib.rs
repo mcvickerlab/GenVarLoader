@@ -10,6 +10,7 @@ pub mod reverse;
 pub mod svar2;
 pub mod svar3;
 pub mod tables;
+pub mod track_codec;
 pub mod tracks;
 pub mod variants;
 use numpy::{prelude::*, PyArray1, PyArray2, PyReadonlyArray1};
@@ -36,6 +37,7 @@ fn genvarloader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ragged::ragged_to_padded, m)?)?;
     m.add_function(wrap_pyfunction!(ragged::ragged_reverse_complement, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::intervals_to_tracks, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::decode_track_rows, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::get_diffs_sparse, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::choose_exonic_variants, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::gather_rows_i32, m)?)?;

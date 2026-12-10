@@ -21,6 +21,13 @@ from ._insertion_fill import InsertionFill, Repeat5p
 from ._intervals import intervals_to_tracks
 from ._protocol import Reconstructor
 from ._splice import SplicePlan
+from ._track_codec import (
+    EncodedIntervals,
+    TrackIntervals,
+    gather_rows,
+    is_encoded,
+    open_encoded,
+)
 
 if TYPE_CHECKING:
     from ._haps import Haps
@@ -209,7 +216,7 @@ _NewT = TypeVar("_NewT", RaggedTracks, RaggedIntervals)
 
 @dataclass(slots=True)
 class Tracks(Reconstructor[_T]):
-    intervals: dict[str, RaggedIntervals]
+    intervals: dict[str, TrackIntervals]
     """The intervals in the dataset. This is memory mapped."""
     active_tracks: dict[str, TrackType]
     available_tracks: dict[str, TrackType]
@@ -298,7 +305,7 @@ class Tracks(Reconstructor[_T]):
                 f"Found sample and annotation tracks with the same name: {name_clash}"
             )
 
-        intervals: dict[str, RaggedIntervals] | None = {}
+        intervals: dict[str, TrackIntervals] | None = {}
 
         for track in available_tracks:
             intervals[track] = cls._open_intervals(
@@ -324,11 +331,15 @@ class Tracks(Reconstructor[_T]):
         )
 
     @staticmethod
-    def _open_intervals(path: Path, n_regions: int, n_samples: int) -> RaggedIntervals:
+    def _open_intervals(
+        path: Path, n_regions: int, n_samples: int
+    ) -> RaggedIntervals | EncodedIntervals:
         if n_samples == 0:
             shape = (n_regions, None)
         else:
             shape = (n_regions, n_samples, None)
+        if is_encoded(path):
+            return open_encoded(path, shape)
         starts_data = np.memmap(path / "starts.npy", dtype=np.int32, mode="r")
         ends_data = np.memmap(path / "ends.npy", dtype=np.int32, mode="r")
         values_data = np.memmap(path / "values.npy", dtype=np.float32, mode="r")
@@ -396,14 +407,13 @@ class Tracks(Reconstructor[_T]):
             out_offsets = lengths_to_offsets(out_lens)
 
             for track_ofst, (name, tracktype) in enumerate(self.active_tracks.items()):
-                intervals = self.intervals[name]
                 # (b t l) ragged
                 _out = out[track_ofst * n_per_track : (track_ofst + 1) * n_per_track]
 
-                if tracktype is TrackType.SAMPLE:
-                    o_idx = idx
-                else:
-                    o_idx = r_idx
+                intervals, o_idx = gather_rows(
+                    self.intervals[name],
+                    idx if tracktype is TrackType.SAMPLE else r_idx,
+                )
 
                 intervals_to_tracks(
                     offset_idxs=o_idx,
@@ -458,13 +468,13 @@ class Tracks(Reconstructor[_T]):
             # k_new indices that target this track, in permuted order.
             k_new_idx = np.flatnonzero(mask)
             queries = query_of_k[k_new_idx]  # length M
-            intervals = self.intervals[name]
             o_idx_full = idx if tracktype is TrackType.SAMPLE else r_idx
+            intervals, sub_rows = gather_rows(self.intervals[name], o_idx_full[queries])
             sub_lengths = regions[queries, 2] - regions[queries, 1]
             sub_offsets = lengths_to_offsets(sub_lengths)
             scratch = np.empty(int(sub_offsets[-1]), np.float32)
             intervals_to_tracks(
-                offset_idxs=o_idx_full[queries],
+                offset_idxs=sub_rows,
                 starts=regions[queries, 1],
                 itv_starts=intervals.starts.data,
                 itv_ends=intervals.ends.data,
@@ -517,7 +527,15 @@ class Tracks(Reconstructor[_T]):
         for name, tracktype in self.active_tracks.items():
             # (regions [samples] ~itvs)
             intervals = self.intervals[name]
-            if tracktype is TrackType.SAMPLE:
+            if isinstance(intervals, EncodedIntervals):
+                rows = (
+                    r_idx * self.n_samples + s_idx
+                    if tracktype is TrackType.SAMPLE
+                    else r_idx
+                )
+                # decoded rows are already packed (batch ~itvs)
+                itvs, _ = gather_rows(intervals, rows)
+            elif tracktype is TrackType.SAMPLE:
                 # (batch ~itvs)
                 itvs = intervals[r_idx, s_idx].to_packed()
             else:
@@ -564,7 +582,7 @@ class Tracks(Reconstructor[_T]):
 
 def build_flat_intervals(
     active_tracks: dict[str, TrackType],
-    intervals: dict[str, RaggedIntervals],
+    intervals: "dict[str, TrackIntervals]",
     r_idx: NDArray[np.integer],
     s_idx: NDArray[np.integer],
     n_samples: int,
@@ -583,11 +601,11 @@ def build_flat_intervals(
     tb_values: list[NDArray] = []
     lengths_tb = np.empty((T, B), np.int64)
     for t, (name, tracktype) in enumerate(active_tracks.items()):
-        itv = intervals[name]
         if tracktype is TrackType.SAMPLE:
             g = r_idx * n_samples + s_idx
         else:
             g = r_idx
+        itv, g = gather_rows(intervals[name], g)
         off = np.asarray(itv.starts.offsets)
         lo = off[g]
         lens = (off[g + 1] - lo).astype(np.int64)

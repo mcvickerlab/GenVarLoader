@@ -1,9 +1,18 @@
 from pathlib import Path
 
 import genvarloader as gvl
-import numpy as np
 import polars as pl
 from genvarloader import Table
+from genvarloader._dataset._track_codec import ENCODING_FILE, load_track_arrays
+
+_ENCODED_FILES = (
+    ENCODING_FILE,
+    "offsets.npy",
+    "anchors.npy",
+    "gaps.bin",
+    "lengths.bin",
+    "values.bin",
+)
 
 
 def _make_bed(tmp_path: Path) -> pl.DataFrame:
@@ -36,15 +45,13 @@ def test_write_with_table_only_roundtrip(tmp_path):
     out = tmp_path / "ds.gvl"
     gvl.write(path=out, bed=bed, tracks=table)
 
-    # Sanity: the dataset directory has the expected per-track SoA files.
+    # Sanity: the dataset directory has the expected per-track encoded files.
     sig_dir = out / "intervals" / "signal"
-    for name in ("starts.npy", "ends.npy", "values.npy", "offsets.npy"):
+    for name in _ENCODED_FILES:
         assert (sig_dir / name).exists()
 
     # Read intervals back and confirm values round-trip.
-    starts = np.memmap(sig_dir / "starts.npy", dtype=np.int32, mode="r")
-    ends = np.memmap(sig_dir / "ends.npy", dtype=np.int32, mode="r")
-    values = np.memmap(sig_dir / "values.npy", dtype=np.float32, mode="r")
+    _, starts, ends, values = load_track_arrays(sig_dir)
     # Both samples + both regions should produce 4 intervals total.
     assert len(starts) == 4
     assert len(ends) == 4
@@ -87,7 +94,7 @@ def test_write_with_mixed_bigwigs_and_table(tmp_path, bigwig_dir: Path):
 
     for track_name in ("bw_signal", "tab_signal"):
         track_dir = out / "intervals" / track_name
-        for name in ("starts.npy", "ends.npy", "values.npy", "offsets.npy"):
+        for name in _ENCODED_FILES:
             assert (track_dir / name).exists()
 
 
@@ -122,7 +129,7 @@ def test_write_with_variants_and_tracks(tmp_path, vcf_dir: Path):
 
     assert (out / "genotypes").is_dir()
     sig_dir = out / "intervals" / "signal"
-    for name in ("starts.npy", "ends.npy", "values.npy", "offsets.npy"):
+    for name in _ENCODED_FILES:
         assert (sig_dir / name).exists()
 
     import json

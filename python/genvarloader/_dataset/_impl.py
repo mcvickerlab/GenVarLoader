@@ -22,6 +22,7 @@ from .._ragged import (
 from .._torch import TORCH_AVAILABLE, TorchDataset, get_dataloader
 from .._types import AnnotatedHaps, Idx, StrIdx
 from .._utils import warn_deprecated
+from ._track_codec import row_lengths
 from ._flat_variants import DummyVariant, FlatVariantWindows
 from ._indexing import DatasetIndexer, SpliceIndexer, is_str_arr
 from ._insertion_fill import InsertionFill
@@ -2245,13 +2246,15 @@ class Dataset:
             n_itvs = np.zeros((len(r_idx), len(s_idx)), dtype=np.int32)
         else:
             ls = []
+            n_samples = self._tracks.n_samples
             for name, kind in self._tracks.active_tracks.items():
                 if kind is TrackType.SAMPLE:
-                    ls.append(self._tracks.intervals[name].values.lengths[r_idx, s_idx])
+                    rows = r_idx * n_samples + s_idx
                 elif kind is TrackType.ANNOT:
-                    ls.append(self._tracks.intervals[name].values.lengths[r_idx])
+                    rows = r_idx
                 else:
                     assert_never(kind)
+                ls.append(row_lengths(self._tracks.intervals[name], rows))
             n_itvs = np.stack(ls, axis=-1)
 
         if squeeze:

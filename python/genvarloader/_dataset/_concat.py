@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Sequence
 
@@ -10,6 +11,7 @@ import numpy as np
 import polars as pl
 from numpy.typing import NDArray
 
+from ._track_codec import decode_track_dir, encode_track_dir, is_encoded
 from .._atomic import atomic_dir
 from .._fasta_cache import fingerprint as _bounded_fingerprint
 from ._concat_io import copy_runs, gather_fixed, link_or_copy_buffered
@@ -33,6 +35,23 @@ if TYPE_CHECKING:
     from ._impl import Dataset
 
 __all__ = ["concat"]
+
+
+def _legacy_track_dirs(src_dirs: list[Path], scratch: Path) -> list[Path]:
+    """Track directories in the legacy (format 2) layout, decoding encoded ones.
+
+    Encoded inputs are decoded into ``scratch/<i>`` so the byte-level run copy
+    below works on one layout; the merged output is re-encoded afterwards.
+    """
+    out = []
+    for i, d in enumerate(src_dirs):
+        if is_encoded(d):
+            dst = scratch / str(i)
+            decode_track_dir(d, dst)
+            out.append(dst)
+        else:
+            out.append(d)
+    return out
 
 
 def _merged_bed(
@@ -597,7 +616,10 @@ def concat(
             # trade, not something this hoist avoids.
             t_runs = RunPlan(axis, shapes, 1, order=order)
             for name in ref.tracks:
-                src_dirs = [p / "intervals" / name for p in paths]
+                src_dirs = _legacy_track_dirs(
+                    [p / "intervals" / name for p in paths],
+                    tmp / ".scratch" / "intervals" / name,
+                )
                 out_t = tmp / "intervals" / name
                 out_t.mkdir(parents=True, exist_ok=True)
                 t_offsets = [
@@ -619,6 +641,7 @@ def concat(
                 assert merged_t is not None
                 with open(out_t / "offsets.npy", "wb") as f:
                     merged_t.tofile(f)
+                encode_track_dir(out_t)
 
         # annot tracks: sample-independent, offsets over R only. On the sample
         # axis every input SHOULD have identical track data (same regions, no
@@ -632,7 +655,10 @@ def concat(
             for name in ref.annot_tracks:
                 out_a = tmp / "annot_intervals" / name
                 out_a.mkdir(parents=True, exist_ok=True)
-                src_dirs = [p / "annot_intervals" / name for p in paths]
+                src_dirs = _legacy_track_dirs(
+                    [p / "annot_intervals" / name for p in paths],
+                    tmp / ".scratch" / "annot_intervals" / name,
+                )
                 if axis == "samples":
                     _assert_annot_track_matches(name, src_dirs)
                     for fname in ("starts", "ends", "values", "offsets"):
@@ -660,6 +686,9 @@ def concat(
                     assert merged_a is not None
                     with open(out_a / "offsets.npy", "wb") as f:
                         merged_a.tofile(f)
+                encode_track_dir(out_a)
+
+        shutil.rmtree(tmp / ".scratch", ignore_errors=True)
 
         with open(tmp / "metadata.json", "w") as f:
             f.write(Metadata(**meta).model_dump_json())
