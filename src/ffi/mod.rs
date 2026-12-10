@@ -3152,6 +3152,88 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
     Ok(out.into_pyarray(py))
 }
 
+
+/// Haplotype-realign one track for an SVAR3 contig group (see
+/// [`crate::svar3::tracks::realign_tracks`]). `tracks`/`track_offsets` hold one
+/// reference-space window per query (`n + 1` offsets); the result is laid out
+/// by `out_offsets` (`n * P + 1`). `to_rc` (`n * P`) reverses the marked rows
+/// in place afterwards (values only), as SVAR1's fused track kernel does.
+#[pyfunction]
+#[pyo3(signature = (store, contig, regions, windows, haps, shifts, tracks, track_offsets, out_offsets, params, strategy_id, base_seed, parallel, query_seed=None, to_rc=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn realign_tracks_from_svar3<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar3::store::Svar3Store>,
+    contig: Option<&str>,
+    regions: PyReadonlyArray2<i32>,
+    windows: PyReadonlyArray2<i32>,
+    haps: PyReadonlyArray2<u32>,
+    shifts: PyReadonlyArray2<i32>,
+    tracks: PyReadonlyArray1<f32>,
+    track_offsets: PyReadonlyArray1<i64>,
+    out_offsets: PyReadonlyArray1<i64>,
+    params: PyReadonlyArray1<f64>,
+    strategy_id: i64,
+    base_seed: u64,
+    parallel: bool,
+    query_seed: Option<PyReadonlyArray1<i64>>,
+    to_rc: Option<PyReadonlyArray1<bool>>,
+) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    use pyo3::exceptions::PyValueError;
+    let regions_a = regions.as_array();
+    let windows_a = windows.as_array();
+    let haps_a = haps.as_array();
+    let shifts_a = shifts.as_array();
+    let tracks_s = tracks
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("tracks must be C-contiguous"))?;
+    let t_off_a = track_offsets.as_array();
+    let off_a = out_offsets.as_array();
+    let params_a = params.as_array();
+    let qseed_a = query_seed.as_ref().map(|q| q.as_array());
+    let to_rc_a = to_rc.as_ref().map(|r| r.as_array());
+    let (n, ploidy) = haps_a.dim();
+    if regions_a.dim() != (n, 3) || windows_a.dim() != (n, 3) || shifts_a.dim() != (n, ploidy) {
+        return Err(PyValueError::new_err(
+            "regions and windows must be (n, 3) and shifts (n, P), matching haps (n, P)",
+        ));
+    }
+    if t_off_a.len() != n + 1
+        || t_off_a[0] != 0
+        || t_off_a.windows(2).into_iter().any(|w| w[1] < w[0])
+        || t_off_a[n] as usize != tracks_s.len()
+    {
+        return Err(PyValueError::new_err(
+            "track_offsets must be (n + 1,), start at 0, be non-decreasing and end at len(tracks)",
+        ));
+    }
+    if off_a.len() != n * ploidy + 1 || off_a[0] != 0 || off_a.windows(2).into_iter().any(|w| w[1] < w[0]) {
+        return Err(PyValueError::new_err(
+            "out_offsets must be (n * P + 1,), start at 0 and be non-decreasing",
+        ));
+    }
+    if qseed_a.is_some_and(|q| q.len() != n) {
+        return Err(PyValueError::new_err("query_seed must be (n,)"));
+    }
+    if to_rc_a.is_some_and(|r| r.len() != n * ploidy) {
+        return Err(PyValueError::new_err("to_rc must be (n * P,)"));
+    }
+    let reader = svar3_reader(&store, contig, haps_a)?;
+    let mut out = vec![0f32; off_a[n * ploidy] as usize];
+    py.detach(|| {
+        crate::svar3::with_parallelism(parallel, || {
+            crate::svar3::tracks::realign_tracks(
+                reader, regions_a, windows_a, haps_a, shifts_a, tracks_s, t_off_a, &mut out,
+                off_a, params_a, strategy_id, base_seed, qseed_a, parallel,
+            )
+        })
+    })?
+    .map_err(|e| svar3_recon_err(e, "realign_tracks_from_svar3", contig))?;
+    if let Some(r) = to_rc_a {
+        crate::reverse::reverse_flat_rows_inplace(&mut out, off_a, r);
+    }
+    Ok(out.into_pyarray(py))
+}
 /// Shape/range checks shared by the SVAR3 reconstruct entries.
 #[allow(clippy::too_many_arguments)]
 fn check_svar3_recon_inputs(

@@ -136,7 +136,7 @@ A `.svar3`-backed dataset supports:
 
 Two differences from `.svar` apply to `variants` output and variant windows alike, besides those in [dataset.md](dataset.md#variants-from-an-svar3-store): `var_filter="exonic"` filters them on `.svar3` (a `.svar` dataset ignores it there), and haplotype flanks (`flank_source="haplotype"`) see only the row's own calls (after `var_filter`).
 
-A `.svar3` dataset needs `reference=` at open time. Haplotypes are built from it, and `variants` output reads each deletion's anchor base and the `ref` allele from it. Without one, opening still succeeds, so a tracks-only view works, but `with_seqs("variants")` and indexing raise `ValueError` naming `reference=`. If the dataset also holds tracks, the default haplotype view with tracks raises, so call `with_seqs("reference")` or `with_seqs(None)` before `with_tracks(...)`.
+A `.svar3` dataset needs `reference=` at open time. Haplotypes are built from it, and `variants` output reads each deletion's anchor base and the `ref` allele from it. Without one, opening still succeeds, so a tracks-only view works, but `with_seqs("variants")` and indexing raise `ValueError` naming `reference=`. Haplotype-realigned tracks work as on `.svar` (spliced haplotypes with tracks raise `ValueError`).
 
 These raise `ValueError` in this version:
 
