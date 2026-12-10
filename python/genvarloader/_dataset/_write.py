@@ -1,6 +1,7 @@
 import errno
 from dataclasses import dataclass
 import gc
+import os
 import json
 import shutil
 import warnings
@@ -47,15 +48,21 @@ from .._utils import lengths_to_offsets, normalize_contig_name
 from .._variants._utils import path_is_pgen, path_is_vcf
 from ._indexing import s2i
 from ._svar2_link import Svar2Link
+from ._track_codec import encode_track_dir
 from ._svar2_ranges import ENTRY_DTYPE, _SparseWriter
 from ._svar3_link import Svar3Link, make_svar3_link
 from ._svar_link import SvarLink
 from ._utils import bed_to_regions, regions_to_bed
 
 
-DATASET_FORMAT_VERSION = SemanticVersion.parse("2.0.0")
-"""On-disk layout version for a gvl.write dataset directory. Bump MAJOR only when
-an existing dataset can no longer be read correctly by new code."""
+DATASET_FORMAT_VERSION = SemanticVersion.parse("3.0.0")
+"""On-disk layout version for a gvl.write dataset directory. Bump MAJOR when older
+genvarloader can no longer read what new code writes (3.0: compact track encoding,
+see ``_track_codec``)."""
+
+MIN_READABLE_FORMAT_MAJOR = 2
+"""Oldest format major this genvarloader still reads without migration (format 2
+tracks are the legacy uncompressed layout, read as-is)."""
 
 
 def _check_dataset_format_version(meta: "Metadata", path: Path) -> None:
@@ -66,7 +73,7 @@ def _check_dataset_format_version(meta: "Metadata", path: Path) -> None:
     """
     fv = meta.format_version
     current = DATASET_FORMAT_VERSION
-    if fv is None or fv.major < current.major:
+    if fv is None or fv.major < MIN_READABLE_FORMAT_MAJOR:
         raise ValueError(
             f"Dataset at {path} uses format version {fv} but this genvarloader "
             f"expects {current}. Run `genvarloader.migrate({str(path)!r})` to "
@@ -466,6 +473,7 @@ def update(
             )
 
         meta = Metadata.model_validate_json((path / "metadata.json").read_text())
+        _check_dataset_format_version(meta, path)
         contigs = meta.contigs
         ds_samples = meta.samples
         max_mem_b = parse_memory(max_mem)
@@ -527,6 +535,15 @@ def update(
             jobs.append(_annot_job)
 
         _run_jobs(jobs, max_mem_b)
+        if jobs and (
+            meta.format_version is None
+            or meta.format_version.major < DATASET_FORMAT_VERSION.major
+        ):
+            # new tracks are written encoded: stop older readers from opening it
+            meta.format_version = DATASET_FORMAT_VERSION
+            tmp_meta = path / "metadata.json.tmp"
+            tmp_meta.write_text(meta.model_dump_json())
+            os.replace(tmp_meta, path / "metadata.json")
     finally:
         warnings.simplefilter("default")
 
@@ -1781,6 +1798,17 @@ def _write_annot_track(
     source: "str | Path | pl.DataFrame | pl.LazyFrame",
     max_mem: int,
 ) -> None:
+    """Write an annotation track, then re-encode it compactly (format 3)."""
+    _write_annot_track_legacy(out_dir, regions, source, max_mem)
+    encode_track_dir(out_dir)
+
+
+def _write_annot_track_legacy(
+    out_dir: Path,
+    regions: pl.DataFrame,
+    source: "str | Path | pl.DataFrame | pl.LazyFrame",
+    max_mem: int,
+) -> None:
     if isinstance(source, (str, Path)) and Path(source).suffix.lower() in (
         ".bw",
         ".bigwig",
@@ -1851,6 +1879,18 @@ def _write_track_table(
 
 
 def _write_track(
+    out_dir: Path,
+    bed: pl.DataFrame,
+    track: "IntervalTrack",
+    samples: list[str] | None,
+    max_mem: int,
+) -> None:
+    """Write a per-sample track, then re-encode it compactly (format 3)."""
+    _write_track_legacy(out_dir, bed, track, samples, max_mem)
+    encode_track_dir(out_dir)
+
+
+def _write_track_legacy(
     out_dir: Path,
     bed: pl.DataFrame,
     track: "IntervalTrack",

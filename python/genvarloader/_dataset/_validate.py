@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ._write import DATASET_FORMAT_VERSION, Metadata
+from ._write import DATASET_FORMAT_VERSION, MIN_READABLE_FORMAT_MAJOR, Metadata
 
 __all__ = ["validate_dataset"]
 
@@ -32,7 +32,7 @@ def _check_format_version(metadata: Metadata, path: Path) -> None:
     fmt = metadata.format_version
     if fmt is None:
         return  # legacy dataset: treat as the current layout, load best-effort
-    if fmt.major != DATASET_FORMAT_VERSION.major:
+    if not MIN_READABLE_FORMAT_MAJOR <= fmt.major <= DATASET_FORMAT_VERSION.major:
         raise ValueError(
             f"Dataset at {path} has format version {fmt}, incompatible with this "
             f"genvarloader's format version {DATASET_FORMAT_VERSION}. Regenerate "

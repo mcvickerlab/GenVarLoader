@@ -1,4 +1,4 @@
-"""gvl.migrate: 1.x AoS -> 2.0 SoA round-trip, idempotency, crash-safety (Task 3)."""
+"""gvl.migrate: 1.x AoS -> current (encoded) round-trip, idempotency, crash-safety."""
 
 from __future__ import annotations
 
@@ -7,6 +7,11 @@ import json
 import numpy as np
 
 import genvarloader as gvl
+from genvarloader._dataset._track_codec import (
+    ENCODING_FILE,
+    is_encoded,
+    load_track_arrays,
+)
 from genvarloader._ragged import INTERVAL_DTYPE
 
 
@@ -20,11 +25,9 @@ def _track_dirs(path):
 
 
 def _downgrade_to_aos(path):
-    """Rewrite a fresh 2.0 SoA dataset back to a 1.x AoS dataset in place."""
+    """Rewrite a freshly written dataset back to a 1.x AoS dataset in place."""
     for d in _track_dirs(path):
-        starts = np.memmap(d / "starts.npy", dtype=np.int32, mode="r")
-        ends = np.memmap(d / "ends.npy", dtype=np.int32, mode="r")
-        values = np.memmap(d / "values.npy", dtype=np.float32, mode="r")
+        offsets, starts, ends, values = load_track_arrays(d)
         rec = np.empty(len(starts), dtype=INTERVAL_DTYPE)
         rec["start"] = starts
         rec["end"] = ends
@@ -35,9 +38,15 @@ def _downgrade_to_aos(path):
         out[:] = rec
         out.flush()
         del starts, ends, values, out
-        (d / "starts.npy").unlink()
-        (d / "ends.npy").unlink()
-        (d / "values.npy").unlink()
+        for name in (
+            ENCODING_FILE,
+            "anchors.npy",
+            "gaps.bin",
+            "lengths.bin",
+            "values.bin",
+        ):
+            (d / name).unlink(missing_ok=True)
+        offsets.tofile(d / "offsets.npy")
     meta_path = path / "metadata.json"
     raw = json.loads(meta_path.read_text())
     raw["format_version"] = "1.0.0"
@@ -65,13 +74,12 @@ def test_round_trip_byte_identical(track_dataset_path, reference):
     gvl.migrate(track_dataset_path)
 
     track_dir = track_dataset_path / "intervals" / "cov"
-    assert (track_dir / "starts.npy").exists()
-    assert (track_dir / "ends.npy").exists()
-    assert (track_dir / "values.npy").exists()
+    assert is_encoded(track_dir)
+    assert not (track_dir / "starts.npy").exists()
     assert not (track_dir / "intervals.npy").exists()
     assert (
         json.loads((track_dataset_path / "metadata.json").read_text())["format_version"]
-        == "2.0.0"
+        == "3.0.0"
     )
 
     after = gvl.Dataset.open(track_dataset_path, reference=reference)
@@ -102,7 +110,7 @@ def test_resumable_after_interrupt_before_metadata_bump(track_dataset_path):
     gvl.migrate(track_dataset_path)  # completes the migration
     assert (
         json.loads((track_dataset_path / "metadata.json").read_text())["format_version"]
-        == "2.0.0"
+        == "3.0.0"
     )
     assert not (track_dir / "intervals.npy").exists()
 
@@ -113,7 +121,7 @@ def test_cleans_leftover_aos_after_interrupt_before_delete(track_dataset_path):
     gvl.migrate(track_dataset_path)  # full migration -> SoA + 2.0 metadata
     track_dir = track_dataset_path / "intervals" / "cov"
     # Re-introduce a leftover AoS file (as if delete was interrupted).
-    starts = np.memmap(track_dir / "starts.npy", dtype=np.int32, mode="r")
+    starts = load_track_arrays(track_dir)[1]
     rec = np.zeros(len(starts), dtype=INTERVAL_DTYPE)
     out = np.memmap(
         track_dir / "intervals.npy", dtype=INTERVAL_DTYPE, mode="w+", shape=rec.shape

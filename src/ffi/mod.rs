@@ -222,6 +222,80 @@ pub fn intervals_to_tracks(
     });
 }
 
+fn slice_of<'a, T: numpy::Element>(arr: &'a PyReadonlyArray1<T>, name: &str) -> PyResult<&'a [T]> {
+    arr.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err(format!("`{name}` must be C-contiguous"))
+    })
+}
+
+/// Decode rows of an encoded (format 3) track into packed
+/// `(starts i32, ends i32, values f32, offsets i64)`. `row_ranges` is the
+/// flattened `(n_rows, 2)` `[lo, hi)` slices; `clip` is empty or one flattened
+/// `[start, end)` per requested row. Columns are passed as raw
+/// little-endian bytes (`np.ndarray.view(np.uint8)`) with their element width;
+/// 1/2-byte value columns are mapped through `value_lut`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn decode_track_rows<'py>(
+    py: Python<'py>,
+    rows: PyReadonlyArray1<i64>,
+    row_ranges: PyReadonlyArray1<i64>,
+    anchors: PyReadonlyArray1<i32>,
+    gaps: PyReadonlyArray1<u8>,
+    gaps_width: usize,
+    gaps_exc_idx: PyReadonlyArray1<i64>,
+    gaps_exc_val: PyReadonlyArray1<i64>,
+    lengths: PyReadonlyArray1<u8>,
+    lengths_width: usize,
+    lengths_exc_idx: PyReadonlyArray1<i64>,
+    lengths_exc_val: PyReadonlyArray1<i64>,
+    values: PyReadonlyArray1<u8>,
+    values_width: usize,
+    value_lut: PyReadonlyArray1<f32>,
+    clip: PyReadonlyArray1<i32>,
+    parallel: bool,
+) -> PyResult<(
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<i64>>,
+)> {
+    use crate::track_codec::{decode_rows, IntColumn, ValueColumn};
+    let gaps = IntColumn {
+        bytes: slice_of(&gaps, "gaps")?,
+        width: gaps_width,
+        exc_idx: slice_of(&gaps_exc_idx, "gaps_exc_idx")?,
+        exc_val: slice_of(&gaps_exc_val, "gaps_exc_val")?,
+    };
+    let lengths = IntColumn {
+        bytes: slice_of(&lengths, "lengths")?,
+        width: lengths_width,
+        exc_idx: slice_of(&lengths_exc_idx, "lengths_exc_idx")?,
+        exc_val: slice_of(&lengths_exc_val, "lengths_exc_val")?,
+    };
+    let values = ValueColumn {
+        bytes: slice_of(&values, "values")?,
+        width: values_width,
+        lut: slice_of(&value_lut, "value_lut")?,
+    };
+    let rows_s = slice_of(&rows, "rows")?;
+    let ranges_s = slice_of(&row_ranges, "row_ranges")?;
+    let anchors_s = slice_of(&anchors, "anchors")?;
+    let clip_s = slice_of(&clip, "clip")?;
+    let res = py.detach(|| {
+        decode_rows(
+            rows_s, ranges_s, anchors_s, &gaps, &lengths, &values, clip_s, parallel,
+        )
+    });
+    let (s, e, v, o) = res.map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok((
+        s.into_pyarray(py),
+        e.into_pyarray(py),
+        v.into_pyarray(py),
+        o.into_pyarray(py),
+    ))
+}
+
 /// Exonic keep-mask (see `genotypes::choose_exonic_variants`). Returns
 /// `(keep: bool[n], keep_offsets: i64[n_groups+1])`.
 #[pyfunction]

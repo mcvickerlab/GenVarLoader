@@ -21,6 +21,46 @@ dataset_dir/
 └── intervals/             # or annot_intervals/ when annotated; present iff tracks given
 ```
 
+Each track in `intervals/<track>/` stores one row of intervals per `(region, sample)`
+(region-major; one row per region for `annot_intervals/`). Within a row, intervals are sorted,
+non-overlapping and half-open. Touching intervals with bitwise-equal values are merged at write
+time, so a run of identical per-base values costs one interval.
+
+Since dataset `format_version` 3.0, each track directory uses a compact, lossless encoding. All
+files are raw little-endian arrays with no npy header:
+
+| File | Contents |
+|------|----------|
+| `encoding.json` | Storage dtype of each column below, the value scale, and exception counts. Written last; its presence marks the track as encoded. |
+| `rows.npy` | i64 `(n_rows, 2)`: each row's `[lo, hi)` slice of the interval stream. |
+| `bounds.npy` | i32 `(n_regions, 2)` `[start, end)` per region (BigWig tracks only); decoded intervals are clipped to their row's region. |
+| `anchors.npy` | i32, start of each row's first interval (0 for an empty row). |
+| `gaps.bin` | `start[k] - end[k-1]` in the stream; only gaps between two intervals of the same row are read (others are stored as 0). |
+| `lengths.bin` | `end - start`. |
+| `values.bin` | Interval values. |
+| `{gaps,lengths}_exc_{idx,val}.npy` | i64 index/value pairs for entries that do not fit the column's dtype (present only when needed). |
+
+`gaps` and `lengths` use whichever of u8/u16/u32 minimises total bytes; an entry that does not fit
+(or is negative, e.g. overlapping Table intervals) holds the dtype's max and its true value sits
+in the exception files. `values` use the narrowest of u8/i8/u16/i16 at a decimal scale
+(`value = int / scale`, scale 1 to 10⁴) or f16/f32 that reproduces every value exactly. For
+example, phyloP (3 decimals) is stored as i16 at scale 1000 and mappability as u8 at scale 100.
+Reads decode only the requested rows, bit-for-bit equal to the original f32 values. In practice an
+interval costs about 3 to 4 bytes instead of 12.
+
+BigWig tracks store each interval once per sample even when regions overlap. `gvl.write` groups
+overlapping regions on a contig into clusters spanning at most 1 Mb, queries each cluster once per
+sample, and points every `(region, sample)` row at its slice of that stream. Reads clip each row to
+its region's `bounds`, so they return exactly what a per-region query would. With 4×-overlapping
+sliding windows over phyloP this stores 99M intervals instead of 229M. Table and annotation tracks
+keep one disjoint slice per row, and [`gvl.concat`](api.md#genvarloader.concat) writes its output
+without sharing.
+
+Format 2 track directories (`starts.npy` i32, `ends.npy` i32, `values.npy` f32, `offsets.npy` i64)
+still open. Run `gvl.migrate(path)` to re-encode them in place; adding tracks with `gvl.update`
+also upgrades the dataset to format 3. Older GVL versions refuse format 3 datasets with an
+"upgrade genvarloader" error.
+
 When the dataset was built from an `.svar`, the heavy per-variant arrays (`variant_idxs.npy`,
 `dosages.npy`, `index.arrow`) are **not duplicated** into the dataset. Instead the dataset
 records a back-reference to the source `.svar` in `metadata.json` (see `svar_link` below).
@@ -234,6 +274,7 @@ See the `genvarloader` skill's `.svar2` section for the full narrative and `var_
 | `0.25.0` | `metadata.json` gains `svar_link`; old `genotypes/link.svar` symlink layout deprecated. `Metadata.version` typed as `SemanticVersion` (on-disk JSON unchanged). |
 | `0.37.0` | `metadata.json` gains `svar2_link`; `.svar2` accepted as a `gvl.write` variant source, cached under `genotypes/svar2_ranges/` and read via a read-bound, all-Rust path. |
 | `0.42.0` | `metadata.json` gains `variants_fingerprint`, set when [`gvl.concat`](api.md#genvarloader.concat) hardlinks `variants.arrow` from an input dataset; `Dataset.open` verifies it and raises on mismatch. |
+| `format_version` `3.0.0` | Track directories switch to the compact encoding above (`encoding.json`, `rows.npy`, `anchors.npy`, `gaps.bin`, `lengths.bin`, `values.bin`, and `bounds.npy` for BigWig tracks, whose overlapping regions share one interval stream per sample). Format 2 datasets still open; `gvl.migrate` re-encodes them. |
 | `0.43.0` | `genotypes/svar2_ranges/` switches from the dense `(R, S, P, 2)` `vk_snp_range.npy`/`vk_indel_range.npy` layout to the sparse region-CSR `region_ptr.npy`/`cell_id.npy`/`cell_vk.npy` layout described above. |
 
 > **Upgrading legacy datasets.** A dataset written before `0.25.0` that was built from an
@@ -242,8 +283,8 @@ See the `genvarloader` skill's `.svar2` section for the full narrative and `var_
 > layout in place.
 >
 > **Shrinking a `.svar2` dataset's range cache.** `gvl.migrate` does **not** convert the
-> `0.42.x` dense range-cache layout to `0.43.0`'s sparse one — it only handles the 1.x -> 2.0
-> track array-of-structs to struct-of-arrays migration. To shrink an existing `.svar2`-backed
+> `0.42.x` dense range-cache layout to `0.43.0`'s sparse one — it only migrates track
+> intervals (1.x array-of-structs and format 2 arrays to the format 3 encoding). To shrink an existing `.svar2`-backed
 > dataset, re-run `gvl.write` against the same `bed`/`variants`/`samples`. GVL `<= 0.42.1`
 > cannot open a `0.43.0`-or-later `.svar2` dataset: it fails with a bare `KeyError:
 > 'vk_snp_range'` — loud, not silently wrong, but unhelpful; upgrade GVL to open it instead.
