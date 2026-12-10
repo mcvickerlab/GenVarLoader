@@ -87,7 +87,7 @@ pub fn write_track(
                             .into_iter()
                             .map(|v| v.with_context(|| "Error reading interval value"))
                             .collect::<Result<Vec<_>>>()?;
-                        per_sample.push(vals);
+                        per_sample.push(coalesce_values(vals));
                     }
                     let region_bytes: usize =
                         per_sample.iter().map(|v| v.len()).sum::<usize>() * 12;
@@ -127,6 +127,24 @@ pub fn write_track(
     }
     off_writer.flush()?;
     Ok(())
+}
+
+/// Merge runs of touching intervals with bitwise-equal values (`[a, b) = v`
+/// followed by `[b, c) = v` becomes `[a, c) = v`).
+///
+/// Painting the result writes exactly the bases and values the input does, so
+/// every reader is unaffected; it only shrinks what is stored. BigWigs often
+/// store one interval per base even where the signal is a long run.
+pub fn coalesce_values(mut vals: Vec<Value>) -> Vec<Value> {
+    vals.dedup_by(|cur, prev| {
+        if cur.start == prev.end && cur.value.to_bits() == prev.value.to_bits() {
+            prev.end = cur.end;
+            true
+        } else {
+            false
+        }
+    });
+    vals
 }
 
 pub fn count_intervals(
@@ -354,5 +372,44 @@ mod tests {
         // max_mem = 1 byte -> any region with >=1 interval exceeds it
         let res = write_track(&paths, &contigs, starts.view(), ends.view(), 1, &tmp, false);
         assert!(res.is_err());
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+
+    fn v(start: u32, end: u32, value: f32) -> Value {
+        Value { start, end, value }
+    }
+
+    #[test]
+    fn merges_touching_equal_runs_only() {
+        let got = coalesce_values(vec![
+            v(0, 1, 1.0),
+            v(1, 2, 1.0),
+            v(2, 5, 1.0),
+            v(5, 6, 2.0), // value change
+            v(7, 8, 2.0), // gap
+            v(8, 9, 2.0),
+            v(9, 10, f32::NAN),
+            v(10, 11, f32::NAN), // NaN runs merge (bitwise equal)
+        ]);
+        let got: Vec<(u32, u32, u32)> = got.iter().map(|x| (x.start, x.end, x.value.to_bits())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 5, 1.0f32.to_bits()),
+                (5, 6, 2.0f32.to_bits()),
+                (7, 9, 2.0f32.to_bits()),
+                (9, 11, f32::NAN.to_bits()),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_and_single() {
+        assert!(coalesce_values(vec![]).is_empty());
+        assert_eq!(coalesce_values(vec![v(3, 4, 0.5)]).len(), 1);
     }
 }

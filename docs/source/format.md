@@ -21,6 +21,13 @@ dataset_dir/
 └── intervals/             # or annot_intervals/ when annotated; present iff tracks given
 ```
 
+Each track in `intervals/<track>/` is four raw little-endian arrays (no npy header):
+`starts.npy` (i32), `ends.npy` (i32), `values.npy` (f32) and `offsets.npy` (i64, one row per
+`(region, sample)`, region-major). Within a row, intervals are sorted, non-overlapping and
+half-open. Touching intervals with bitwise-equal values are merged at write time, so a run of
+identical per-base values costs one interval; readers paint identical bases either way, and
+datasets written before this merge remain valid.
+
 When the dataset was built from an `.svar`, the heavy per-variant arrays (`variant_idxs.npy`,
 `dosages.npy`, `index.arrow`) are **not duplicated** into the dataset. Instead the dataset
 records a back-reference to the source `.svar` in `metadata.json` (see `svar_link` below).

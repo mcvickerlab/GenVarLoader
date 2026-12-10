@@ -192,11 +192,24 @@ impl RustTable {
                     let mut idxs: Vec<u32> = Vec::new();
                     tree.query(q_starts[ri], q_ends[ri] - 1, |iv| idxs.push(iv.metadata));
                     idxs.sort_unstable();
-                    start_count = idxs.len() as i64;
+                    let cell_lo = region_rows.len();
                     for &k in &idxs {
                         let k = k as usize;
                         region_rows.push((cell.starts[k], cell.ends[k], cell.values[k]));
                     }
+                    // Merge touching equal-valued runs within this cell only
+                    // (see `crate::bigwig::coalesce_values`).
+                    let mut cell_rows = region_rows.split_off(cell_lo);
+                    cell_rows.dedup_by(|cur, prev| {
+                        if cur.0 == prev.1 && cur.2.to_bits() == prev.2.to_bits() {
+                            prev.1 = cur.1;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    start_count = cell_rows.len() as i64;
+                    region_rows.extend(cell_rows);
                 }
                 per_cell_counts.push(start_count);
             }
