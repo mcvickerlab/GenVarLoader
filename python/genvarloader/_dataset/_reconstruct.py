@@ -194,6 +194,12 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
         :meth:`Haps.check_track_realign_support` and
         :meth:`Haps.track_realigner`.
         """
+        if splice_plan is not None and (
+            hap := [
+                n for n, t in self.tracks.active_tracks.items() if t is TrackType.HAP
+            ]
+        ):
+            raise _hap_track_error(hap)
         ragged_tracks = issubclass(self.tracks.kind, RaggedTracks)
         self.haps.check_track_realign_support(
             output_length=output_length,
@@ -228,9 +234,10 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
             track_lengths = lengths - diffs.clip(max=0).min(1)
             if isinstance(output_length, int):
                 # A fixed-length haplotype shortened by deletions keeps reading
-                # reference past the region end, through calls the write-time
-                # walk kept there. The stored intervals cover that extension, so
-                # paint each window through every active track's last interval.
+                # reference past the region end. Stored intervals reach there only
+                # as far as the write side's `extend_to_length` extended the
+                # window through variants; past that the track reads 0. Paint
+                # each window through every active track's last interval.
                 track_lengths = np.maximum(
                     track_lengths, self._interval_spans(idx, r_idx, regions[:, 1])
                 )
@@ -321,12 +328,52 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
             tracks = _Flat.from_offsets(out, out_shape, out_offsets)
 
         else:
-            # refuses active HAP tracks (served only as realigned float tracks)
+            # active HAP tracks never reach here: _check_hap_tracks refuses them
             tracks = self.tracks._call_intervals(idx)
 
         tracks = cast(_T, tracks)
 
         return cast(_H, haps), tracks
+
+
+def _hap_track_error(hap: list[str]) -> ValueError:
+    return ValueError(
+        f"Per-haplotype track(s) {hap} need haplotype-realigned output:"
+        " use with_seqs('haplotypes') or with_seqs('annotated') with"
+        " with_settings(realign_tracks=True, unphased_union=False) and"
+        " with_tracks(..., kind='tracks'), or drop them with with_tracks(...)."
+    )
+
+
+def _check_hap_tracks(
+    seqs_kind: str | None,
+    active_seqs: "Haps | Ref | None",
+    tracks: Tracks | None,
+    recon: Reconstructor,
+) -> None:
+    """Refuse an active per-haplotype (HAP) track unless it is read realigned onto its haplotype.
+
+    The single guard for every way of building a reconstructor: a HAP track is served
+    only by :class:`HapsTracks` on ``haplotypes``/``annotated`` output, as float tracks,
+    with the stored ploidy intact.
+    """
+    if tracks is None:
+        return
+    hap = [n for n, t in (tracks.active_tracks or {}).items() if t is TrackType.HAP]
+    if not hap:
+        return
+    ok = (
+        isinstance(recon, HapsTracks)
+        and seqs_kind in ("haplotypes", "annotated")
+        and issubclass(tracks.kind, RaggedTracks)
+        and not getattr(active_seqs, "unphased_union", False)
+        and all(
+            tracks.hap_ploidy.get(n) == getattr(active_seqs, "stored_ploidy", None)
+            for n in hap
+        )
+    )
+    if not ok:
+        raise _hap_track_error(hap)
 
 
 def _build_reconstructor(
@@ -338,6 +385,33 @@ def _build_reconstructor(
     | None,
     realign_tracks: bool = True,
 ) -> Reconstructor:
+    """Construct the reconstructor for the view state and check per-haplotype tracks against it.
+
+    See :func:`_build_reconstructor_unchecked`.
+    """
+    if (
+        tracks is not None
+        and any(t is TrackType.HAP for t in (tracks.active_tracks or {}).values())
+        and issubclass(tracks.kind, RaggedIntervals)
+    ):
+        # report the per-haplotype refusal ahead of the generic intervals one
+        _check_hap_tracks(seqs_kind, None, tracks, tracks)  # type: ignore[arg-type]
+    recon, active_seqs = _build_reconstructor_unchecked(
+        seqs, tracks, seqs_kind, realign_tracks
+    )
+    _check_hap_tracks(seqs_kind, active_seqs, tracks, recon)
+    return recon
+
+
+def _build_reconstructor_unchecked(
+    seqs: Haps | Ref | None,
+    tracks: Tracks | None,
+    seqs_kind: Literal[
+        "haplotypes", "reference", "annotated", "variants", "variant-windows"
+    ]
+    | None,
+    realign_tracks: bool = True,
+) -> "tuple[Reconstructor, Haps | Ref | None]":
     """Construct the reconstructor for the given (storage + view) state.
 
     The user's view choice is carried in ``seqs_kind`` (``None`` means "user does
@@ -391,11 +465,11 @@ def _build_reconstructor(
                 "to be active. Got seqs_kind=None and tracks inactive."
             )
         case (Haps() | Ref()) as s, None:
-            return s
+            return s, active_seqs
         case None, Tracks() as t:
-            return t
+            return t, active_seqs
         case Ref() as s, Tracks() as t:
-            return SeqsTracks(seqs=s, tracks=t)
+            return SeqsTracks(seqs=s, tracks=t), active_seqs
         case Haps() as s, Tracks() as t:
             if s.hap_deferred:
                 raise ValueError(
@@ -418,7 +492,7 @@ def _build_reconstructor(
                         " coordinates. Set with_settings(realign_tracks=False) to"
                         " return reference-coordinate (as-is) intervals."
                     )
-                return SeqsTracks(seqs=s, tracks=t)
+                return SeqsTracks(seqs=s, tracks=t), active_seqs
             # Float tracks (RaggedTracks).
             if seqs_kind == "variant-windows":
                 if realign_tracks:
@@ -427,10 +501,10 @@ def _build_reconstructor(
                         " with_settings(realign_tracks=False) (windows are"
                         " reference-oriented; re-alignment is not supported)."
                     )
-                return SeqsTracks(seqs=s, tracks=t)
+                return SeqsTracks(seqs=s, tracks=t), active_seqs
             if realign_tracks:
-                return HapsTracks(haps=s, tracks=t)
-            return SeqsTracks(seqs=s, tracks=t)
+                return HapsTracks(haps=s, tracks=t), active_seqs
+            return SeqsTracks(seqs=s, tracks=t), active_seqs
         case _:
             raise AssertionError(
                 f"unreachable: active_seqs={type(active_seqs).__name__}, "

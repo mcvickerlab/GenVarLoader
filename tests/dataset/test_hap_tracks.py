@@ -358,24 +358,101 @@ def test_hap_dirs_invisible_to_30_scan(toy, monkeypatch):
     assert scan_30 == {"h1", "h2", "unassigned"}
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_hap_track_refused_off_haplotypes(toy, ref, backend):
-    """Off realigned haplotypes an active HAP track refuses instead of serving rows
-    indexed as a per-sample or annotation track."""
-    ds = gvl.Dataset.open(toy[backend], reference=ref).with_tracks("atac")
-    with pytest.raises(NotImplementedError, match="per-haplotype"):
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda ds: ds.with_seqs(None).with_tracks("atac"),
+        lambda ds: ds.with_seqs("reference").with_tracks("atac"),
+        lambda ds: ds.with_seqs("variants").with_tracks("atac"),
+        lambda ds: ds.with_tracks("atac").with_settings(realign_tracks=False),
+        lambda ds: ds.with_tracks("atac", kind="intervals"),
+        lambda ds: ds.with_tracks("atac").with_settings(unphased_union=True),
+    ],
+    ids=[
+        "no-seqs",
+        "reference",
+        "variants",
+        "no-realign",
+        "intervals",
+        "unphased-union",
+    ],
+)
+def test_hap_guard_raises(toy, ref, make):
+    """Off realigned haplotypes an active HAP track refuses, with one message."""
+    ds = gvl.Dataset.open(toy.svar1, reference=ref).with_seqs("haplotypes")
+    with pytest.raises(ValueError, match="Per-haplotype track") as e:
+        make(ds)[0, 0]
+    for want in (
+        "with_seqs('haplotypes')",
+        "realign_tracks=True",
+        "kind='tracks'",
+        "unphased_union=False",
+    ):
+        assert want in str(e.value)
+
+
+def test_hap_guard_n_intervals(toy, ref):
+    ds = gvl.Dataset.open(toy.svar1, reference=ref).with_tracks("atac")
+    with pytest.raises(NotImplementedError, match="Per-haplotype track"):
         ds.n_intervals()
-    # reference view: Tracks._call_float32
-    with pytest.raises(NotImplementedError, match="realigned onto haplotypes"):
-        ds.with_seqs("reference")[0, 0]
-    # haplotypes without realignment: SeqsTracks -> Tracks._call_float32
-    with pytest.raises(NotImplementedError, match="realigned onto haplotypes"):
-        ds.with_seqs("haplotypes").with_settings(realign_tracks=False)[0, 0]
-    # intervals output: Tracks._call_intervals
-    with pytest.raises(NotImplementedError, match="realigned onto haplotypes"):
-        ds.with_seqs("haplotypes").with_settings(realign_tracks=False).with_tracks(
-            "atac", kind="intervals"
-        )[0, 0]
+
+
+def test_hap_guard_spliced(toy, ref):
+    """Splicing is refused upstream for any haplotypes+tracks view; `HapsTracks` also
+    refuses a splice plan with a HAP track active, naming it."""
+    ds = _hap_view(toy.svar1, ref)
+    with pytest.raises(ValueError, match="Per-haplotype track"):
+        ds._recon(
+            np.array([0]),
+            np.array([0]),
+            ds._full_regions[:1],
+            "ragged",
+            0,
+            np.random.default_rng(0),
+            True,
+            splice_plan=object(),
+        )
+
+
+def test_write_transformed_track_rejects_hap(toy, ref):
+    ds = _hap_view(toy.svar1, ref)
+    with pytest.raises(NotImplementedError, match="per-haplotype"):
+        ds.write_transformed_track("new", "atac", lambda r, s, t: t)
+
+
+def test_concat_rejects_hap(toy, tmp_path):
+    with pytest.raises(NotImplementedError, match="per-haplotype"):
+        gvl.concat(tmp_path / "out.gvl", [toy.svar1, toy.svar1], axis="regions")
+
+
+def test_guard_does_not_touch_sample_tracks(toy, ref):
+    ds = gvl.Dataset.open(toy.svar1, reference=ref)
+    ds.with_seqs("reference").with_tracks("unassigned")[0, 0]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_hap_and_sample_track_in_one_view(toy, ref, backend):
+    ds = _hap_view(toy[backend], ref).with_tracks(["atac", "unassigned"])
+    rows = _rows(ds[0, 0][1])  # (t=2, p=2) C-order
+    np.testing.assert_array_equal(rows[0], _exp(backend, "S0", 0).astype(np.float32))
+    np.testing.assert_array_equal(rows[1], _exp(backend, "S0", 1).astype(np.float32))
+    np.testing.assert_array_equal(rows[2], 7.0)
+    np.testing.assert_array_equal(rows[3], 7.0)
+
+
+def test_haps_plain_string_raises(toy_src):
+    with pytest.raises(TypeError, match="haps"):
+        gvl.FigWigs(toy_src.fws, haps={"atac": "hap1"})
+
+
+def test_name_in_annot_and_haps_raises(toy_src, tmp_path):
+    fw = gvl.FigWigs(toy_src.fws, haps={"atac": ("hap1", "hap2")})
+    ann = gvl.FigWigs(toy_src.fws, tracks={"atac": "unassigned"})
+    with pytest.raises(ValueError, match="atac"):
+        gvl.write(tmp_path / "x.gvl", BED, tracks=[fw], annot_tracks=[ann])
+    assert not (tmp_path / "x.gvl").exists() or not any(
+        (tmp_path / "x.gvl").rglob("*.npy")
+    )
 
 
 # ------------------------------------------------- read side: per-ploid realignment
@@ -447,7 +524,9 @@ def test_sample_subset_reads_own_rows(toy, ref, backend):
     ds = _hap_view(toy[backend], ref).subset_to(samples=["S1"])
     rows = _rows(ds[0, 0][1])
     for p in (0, 1):
-        np.testing.assert_array_equal(rows[p], _exp(backend, "S1", p).astype(np.float32))
+        np.testing.assert_array_equal(
+            rows[p], _exp(backend, "S1", p).astype(np.float32)
+        )
 
 
 @pytest.mark.parametrize("backend", ["svar1", "svar3"])  # svar2: ragged/variable only

@@ -17,6 +17,7 @@ from genvarloader._dataset._reconstruct import (
     Ref,
     SeqsTracks,
     Tracks,
+    TrackType,
     _build_reconstructor,
 )
 from genvarloader._ragged import RaggedTracks
@@ -37,7 +38,7 @@ def _ref_mock() -> Ref:
 
 def _tracks_mock() -> Tracks:
     m = Mock(spec=Tracks)
-    m.active_tracks = ["dummy_track"]  # non-None signals "active"
+    m.active_tracks = {"dummy_track": TrackType.SAMPLE}  # non-None signals "active"
     m.kind = RaggedTracks  # real type so issubclass(t.kind, RaggedIntervals) works
     return m
 

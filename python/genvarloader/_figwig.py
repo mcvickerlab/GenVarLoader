@@ -247,6 +247,12 @@ class FigWigs:
             if dups:
                 raise ValueError(f"duplicate names in `tracks`: {dups}")
             tracks = {t: t for t in tracks}
+        if bad_haps := [k for k, v in (haps or {}).items() if isinstance(v, str)]:
+            raise TypeError(
+                f"`haps` values must be sequences of figwig track names, one per"
+                f" haplotype, not a single string: {bad_haps}"
+                " (e.g. ('hap1', 'hap2'))."
+            )
         self._haps = {k: tuple(str(n) for n in v) for k, v in (haps or {}).items()}
         if not tracks and not self._haps:
             raise ValueError(

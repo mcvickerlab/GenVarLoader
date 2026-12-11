@@ -215,19 +215,6 @@ class TrackType(enum.Enum):
     """Per-haplotype track, ``hap_intervals/<name>/``: row ``(r * S + s) * P + p``."""
 
 
-def _reject_hap_tracks(active_tracks: Mapping[str, TrackType]) -> None:
-    """Refuse to read an active HAP track as if it were a per-sample or annotation track.
-
-    Called on every track read path except :class:`HapsTracks`' realigned one.
-    """
-    if hap := [n for n, t in active_tracks.items() if t is TrackType.HAP]:
-        raise NotImplementedError(
-            f"Per-haplotype tracks {hap} can only be read realigned onto haplotypes:"
-            " use with_seqs('haplotypes') with with_settings(realign_tracks=True) and"
-            " with_tracks(kind='tracks'), or drop them with with_tracks(...)."
-        )
-
-
 _T = TypeVar("_T", RaggedTracks, RaggedIntervals)
 _NewT = TypeVar("_NewT", RaggedTracks, RaggedIntervals)
 
@@ -425,7 +412,6 @@ class Tracks(Reconstructor[_T]):
         splice_plan: SplicePlan | None = None,
         to_rc: "NDArray[np.bool_] | None" = None,
     ) -> RaggedTracks:
-        _reject_hap_tracks(self.active_tracks)
         batch_size = len(idx)
 
         if isinstance(output_length, int):
@@ -550,7 +536,6 @@ class Tracks(Reconstructor[_T]):
     def _call_intervals(
         self, idx: NDArray[np.integer], flat: bool = False
     ) -> RaggedIntervals | FlatIntervals:
-        _reject_hap_tracks(self.active_tracks)
         r_idx, s_idx = np.unravel_index(idx, (self.n_regions, self.n_samples))
 
         if flat:

@@ -121,6 +121,26 @@ This writes three tracks, `intervals/atac_unassigned/`, `intervals/atac_total/` 
 - at construction, listing every offender: `tracks` is empty; a selected track lacks `sample_attr`; a `(sample, track)` pair occurs more than once, within or across files; a sample has some but not all requested tracks (there is no zero-fill); files disagree on a contig's length;
 - at write: a track name that is also another source's name (`Duplicate track names`); a region on a contig that is not in every file (`Contig ... not found in figwig source`); a value that `cannot be cast exactly` to float32; in `gvl.update()`, a sample set that differs from the dataset's.
 
+### Per-haplotype tracks (`haps=`)
+
+If each figwig file also holds one track per haplotype (e.g. allele-specific signal), `haps=` maps a gvl track name to one figwig track name per haplotype. The tuple order is the genotype ploid order: `haps[name][i]` is genotype ploid `i`, which is the producer's contract (gvl cannot check it). Each name becomes `hap_intervals/<name>/`, and the dataset's `format_version` becomes 3.1.0 (see [Dataset format](format.md)). `haps=` needs variants and one entry per ploid; a name may not also be a `tracks=` name.
+
+```python
+gvl.write(
+    path="atac.gvl",
+    bed="peaks.bed",
+    variants="all_chroms.svar",
+    tracks=gvl.FigWigs(
+        glob("*.atac.fw"),
+        tracks={"atac_unassigned": "unassigned"},
+        haps={"atac": ("hap1", "hap2")},
+        where={"assay": "atac"},
+    ),
+)
+```
+
+Read them realigned onto their own haplotype with `ds.with_seqs("haplotypes").with_tracks("atac")`; see [Per-haplotype tracks](dataset.md#per-haplotype-tracks). `gvl.update` accepts the same source.
+
 ## Variants from a genoray sparse store (`.svar` / `.svar2`)
 
 Besides BCF/VCF and PGEN, `variants=` also accepts a genoray sparse columnar variant store — either the original `.svar` format or the newer `.svar2` format. Build one from a normalized VCF/BCF with `genoray`:

@@ -2254,7 +2254,8 @@ class Dataset:
                     rows = r_idx
                 elif kind is TrackType.HAP:
                     raise NotImplementedError(
-                        f"n_intervals of per-haplotype track {name!r} is not supported."
+                        f"Per-haplotype track {name!r} has no n_intervals: it has one"
+                        " row per haplotype, not per (region, sample)."
                     )
                 else:
                     assert_never(kind)
@@ -2299,6 +2300,11 @@ class Dataset:
         """
         if self._tracks is None:
             raise ValueError("Dataset has no tracks to transform.")
+        if self._tracks.available_tracks.get(existing_track) is TrackType.HAP:
+            raise NotImplementedError(
+                f"Cannot transform {existing_track!r}: writing transformed"
+                " per-haplotype tracks is not supported."
+            )
 
         new_tracks = self._tracks.write_transformed_track(
             new_track,
