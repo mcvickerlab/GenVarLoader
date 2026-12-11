@@ -179,6 +179,33 @@ ds_itvs = (
 
 In `"flat"` output mode (`with_output_format("flat")`), float tracks return `FlatRagged` and interval tracks (`kind="intervals"`) return [`FlatIntervals`](api.md#genvarloader.FlatIntervals), which carries `.starts`, `.ends`, `.values` as `FlatRagged` fields and converts back via `.to_ragged()` → [`RaggedIntervals`](api.md#genvarloader.RaggedIntervals).
 
+## Per-haplotype tracks
+
+A track written with `FigWigs(..., haps=...)` has one signal per haplotype (`hap_intervals/`, see [Dataset format](format.md)). It is **inactive by default**: `Dataset.open` activates only per-sample and annotation tracks, so name it in `with_tracks`.
+
+```python
+ds = gvl.Dataset.open("atac.gvl", reference="ref.fa").with_seqs("haplotypes").with_tracks("atac")
+haps, tracks = ds[0, 0]  # tracks: (tracks, ploidy, ~length), row p realigned onto haplotype p
+```
+
+Each haplotype's track is realigned along that haplotype's own indels, so the two rows differ. A per-haplotype track is served only when all of these hold; otherwise building the view or reading it raises `ValueError: Per-haplotype track(s) ... need haplotype-realigned output` (except as noted for splicing below):
+
+- `with_seqs('haplotypes')` or `'annotated'` (not `None`, `'reference'`, `'variants'` or `'variant-windows'`);
+- `realign_tracks=True` (the default);
+- `kind='tracks'` (not `'intervals'`);
+- `unphased_union=False` (the default);
+- no splicing active (a `NotImplementedError`, raised upstream).
+
+These are refused separately, each with a `NotImplementedError` naming per-haplotype tracks: `n_intervals()`, `write_transformed_track` and `gvl.concat`. A track whose stored ploidy differs from the dataset's raises a `ValueError` at `Dataset.open`, and so does a missing or corrupt `hap_intervals/<name>/meta.json`.
+
+The producer contract: `haps[i]` in `FigWigs` is genotype ploid `i`. gvl pairs signal `i` with ploid `i` and cannot verify it.
+
+**Limitations.**
+
+- At fixed length (`with_len(n)`), a haplotype with a deletion reads 0 for its trailing bases, because the track is only stored through variants past the region end. This is pre-existing and affects per-sample tracks as well as per-haplotype tracks.
+- SVAR2 refuses fixed-length output with tracks (use ragged or variable length).
+- SVAR2 and SVAR3 stores left-align indels, so an insertion's anchor can sit one base earlier than in the source VCF, which changes which base a `Repeat5p` fill repeats.
+
 ## Variant fields (`var_fields`)
 
 `Dataset.open(..., var_fields=[...])` (and `Dataset.with_settings(var_fields=[...])`) selects which

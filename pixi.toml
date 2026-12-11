@@ -50,6 +50,8 @@ memray = "*"
 pyinstrument = "*"
 patchelf = "*"
 pyrefly = "*"
+# test-only (conda numba); runtime users get it via genvarloader[figwig]
+figwig = ">=0.3.2,<0.4"
 
 [target.linux-64.dependencies]
 plink2 = "*"

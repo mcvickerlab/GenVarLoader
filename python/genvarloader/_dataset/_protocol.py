@@ -64,17 +64,23 @@ class TrackRealigner(Protocol):
         intervals: "RaggedIntervals",
         params: NDArray[np.float64],
         strategy_id: int,
+        per_hap: bool = False,
     ) -> None:
         """Write one track's realigned haplotype block into ``out``.
 
         Args:
             out: The destination slice for this track, laid out on the batch's
                 per-haplotype output offsets. Written in place.
-            o_idx: Per-query row into this track's intervals -- the sample-major
-                index for :attr:`TrackType.SAMPLE` tracks, the region index
-                otherwise.
+            o_idx: Rows into this track's intervals. Without ``per_hap``, one per
+                query: the sample-major index for :attr:`TrackType.SAMPLE`
+                tracks, the region index for :attr:`TrackType.ANNOT`. With
+                ``per_hap``, ``b * P`` rows in ``(q, p)`` C-order, one per
+                haplotype (:attr:`TrackType.HAP`).
             intervals: This track's stored intervals.
             params: The lowered insertion-fill parameters for this track.
             strategy_id: The lowered insertion-fill strategy for this track.
+            per_hap: Whether haplotype ``p`` of query ``q`` reads its own
+                reference-space window ``o_idx[q * P + p]`` instead of sharing
+                the query's window.
         """
         ...

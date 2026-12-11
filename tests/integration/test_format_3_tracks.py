@@ -18,9 +18,9 @@ from genvarloader._dataset._write import DATASET_FORMAT_VERSION
 
 
 def test_dataset_version_is_3(track_dataset_path):
-    assert str(DATASET_FORMAT_VERSION) == "3.0.0"
+    assert str(DATASET_FORMAT_VERSION) == "3.1.0"
     meta = json.loads((track_dataset_path / "metadata.json").read_text())
-    assert meta["format_version"] == "3.0.0"
+    assert meta["format_version"] == str(DATASET_FORMAT_VERSION)
 
 
 def test_encoded_files_present_and_legacy_absent(track_dataset_path):
@@ -94,7 +94,9 @@ def test_update_bumps_format_2_dataset(track_dataset_path, tmp_path):
     gvl.update(v2, annot_tracks={"a": annot})
     assert is_encoded(v2 / "annot_intervals" / "a")
     assert not is_encoded(v2 / "intervals" / "cov")  # untouched legacy track
-    assert json.loads((v2 / "metadata.json").read_text())["format_version"] == "3.0.0"
+    assert json.loads((v2 / "metadata.json").read_text())["format_version"] == str(
+        DATASET_FORMAT_VERSION
+    )
     gvl.Dataset.open(v2)  # mixed legacy + encoded tracks open fine
 
 
@@ -103,4 +105,6 @@ def test_migrate_compacts_format_2(track_dataset_path, tmp_path):
     _to_format_2(track_dataset_path, v2)
     gvl.migrate(v2)
     assert is_encoded(v2 / "intervals" / "cov")
-    assert json.loads((v2 / "metadata.json").read_text())["format_version"] == "3.0.0"
+    assert json.loads((v2 / "metadata.json").read_text())["format_version"] == str(
+        DATASET_FORMAT_VERSION
+    )

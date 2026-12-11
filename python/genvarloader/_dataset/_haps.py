@@ -1406,6 +1406,12 @@ class Svar1Haps(Haps[_H]):
             track_offsets=np.ascontiguousarray(
                 lengths_to_offsets(track_lengths), np.int64
             ),
+            # One window per (query, hap) row for per-haplotype tracks: each
+            # hap's window spans its query's track length.
+            hap_track_offsets=np.ascontiguousarray(
+                lengths_to_offsets(np.repeat(track_lengths, self.stored_ploidy)),
+                np.int64,
+            ),
             keep=None if keep is None else np.ascontiguousarray(keep, np.bool_),
             keep_offsets=None
             if keep_offsets is None
@@ -1738,6 +1744,9 @@ class _Svar1TrackRealigner:
     geno_offsets: NDArray[np.int64]
     out_offsets: NDArray[np.int64]
     track_offsets: NDArray[np.int64]
+    """``(b + 1,)`` offsets of the per-query reference-space windows."""
+    hap_track_offsets: NDArray[np.int64]
+    """``(b * P + 1,)`` offsets of the per-(query, hap) windows (``per_hap``)."""
     keep: NDArray[np.bool_] | None
     keep_offsets: NDArray[np.int64] | None
     to_rc: NDArray[np.bool_] | None
@@ -1750,6 +1759,7 @@ class _Svar1TrackRealigner:
         intervals: RaggedIntervals,
         params: NDArray[np.float64],
         strategy_id: int,
+        per_hap: bool = False,
     ) -> None:
         """Fill one track's block via the fused intervals->realign kernel.
 
@@ -1757,6 +1767,8 @@ class _Svar1TrackRealigner:
         ``shift_and_realign_tracks_sparse`` sequence with a single FFI crossing
         that writes in place into ``out`` (a contiguous slice of the caller's
         pre-allocated buffer, so no ``ascontiguousarray`` is needed for it).
+        With ``per_hap``, ``o_idx`` holds one row per ``(query, hap)`` and each
+        haplotype is realigned from its own window (see :class:`TrackRealigner`).
         """
         stat = self.haps.ffi_static
         intervals_and_realign_track_fused(
@@ -1774,7 +1786,7 @@ class _Svar1TrackRealigner:
             itv_ends=_ffi_array(intervals.ends.data, np.int32, "itv_ends"),
             itv_values=_ffi_array(intervals.values.data, np.float32, "itv_values"),
             itv_offsets=_ffi_array(intervals.starts.offsets, np.int64, "itv_offsets"),
-            track_offsets=self.track_offsets,
+            track_offsets=self.hap_track_offsets if per_hap else self.track_offsets,
             params=np.ascontiguousarray(params, np.float64),
             strategy_id=int(strategy_id),
             base_seed=int(self.base_seed),
@@ -1782,6 +1794,7 @@ class _Svar1TrackRealigner:
             keep_offsets=self.keep_offsets,
             to_rc=self.to_rc,
             parallel=should_parallelize(int(self.out_offsets[-1]) * 4),
+            per_hap=per_hap,
         )
 
 

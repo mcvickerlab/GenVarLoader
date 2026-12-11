@@ -114,6 +114,10 @@ def load_inputs(paths: list[Path]) -> list[ConcatInput]:
             raise NotImplementedError(
                 f"gvl.concat is not supported for SVAR3 (.svar3) datasets yet: {p}"
             )
+        if any(d.is_dir() for d in (p / "hap_intervals").glob("*")):
+            raise NotImplementedError(
+                f"gvl.concat does not support per-haplotype tracks (hap_intervals/): {p}"
+            )
         bed = pl.read_ipc(p / "input_regions.arrow")
         tracks = sorted(d.name for d in (p / "intervals").glob("*") if d.is_dir())
         annot = sorted(d.name for d in (p / "annot_intervals").glob("*") if d.is_dir())

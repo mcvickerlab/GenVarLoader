@@ -376,6 +376,9 @@ class Svar3Haps(Haps[_H]):
                     haps=np.ascontiguousarray(haps[qsel], np.uint32),
                     shifts=np.ascontiguousarray(shifts[qsel], np.int32),
                     track_offsets=lengths_to_offsets(track_lengths[qsel], np.int64),
+                    hap_track_offsets=lengths_to_offsets(
+                        np.repeat(track_lengths[qsel], P), np.int64
+                    ),
                     out_lens=out_lens[rows],
                     out_offsets=lengths_to_offsets(out_lens[rows], np.int64),
                     to_rc=None if rc is None else np.ascontiguousarray(rc[rows]),
@@ -1195,6 +1198,9 @@ class _Svar3TrackGroup:
     haps: NDArray[np.uint32]
     shifts: NDArray[np.int32]
     track_offsets: NDArray[np.int64]
+    """``(n + 1,)`` offsets of the per-query reference-space windows."""
+    hap_track_offsets: NDArray[np.int64]
+    """``(n * P + 1,)`` offsets of the per-(query, hap) windows (``per_hap``)."""
     out_lens: NDArray[np.int64]
     out_offsets: NDArray[np.int64]
     to_rc: NDArray[np.bool_] | None
@@ -1220,21 +1226,35 @@ class _Svar3TrackRealigner:
         intervals: "RaggedIntervals",
         params: NDArray[np.float64],
         strategy_id: int,
+        per_hap: bool = False,
     ) -> None:
-        """Write one track's realigned block into ``out`` (see :class:`TrackRealigner`)."""
+        """Write one track's realigned block into ``out`` (see :class:`TrackRealigner`).
+
+        With ``per_hap``, each group paints one window per ``(query, hap)`` row,
+        at the query's start, and each haplotype is realigned from its own.
+        """
         o_idx = np.asarray(o_idx)
         params = np.ascontiguousarray(params, np.float64)
         for g in self.groups:
-            ref_tracks = np.empty(int(g.track_offsets[-1]), np.float32)
+            P = g.haps.shape[1]
+            if per_hap:
+                g_o_idx = o_idx.reshape(-1, P)[g.qsel].ravel()
+                g_starts = np.repeat(g.regions[:, 1], P)
+                g_track_offsets = g.hap_track_offsets
+            else:
+                g_o_idx = o_idx[g.qsel]
+                g_starts = g.regions[:, 1]
+                g_track_offsets = g.track_offsets
+            ref_tracks = np.empty(int(g_track_offsets[-1]), np.float32)
             intervals_to_tracks(
-                offset_idxs=o_idx[g.qsel],
-                starts=g.regions[:, 1],
+                offset_idxs=g_o_idx,
+                starts=g_starts,
                 itv_starts=intervals.starts.data,
                 itv_ends=intervals.ends.data,
                 itv_values=intervals.values.data,
                 itv_offsets=intervals.starts.offsets,
                 out=ref_tracks,
-                out_offsets=g.track_offsets,
+                out_offsets=g_track_offsets,
             )
             g_data = np.asarray(
                 realign_tracks_from_svar3(
@@ -1245,7 +1265,7 @@ class _Svar3TrackRealigner:
                     g.haps,
                     g.shifts,
                     ref_tracks,
-                    g.track_offsets,
+                    g_track_offsets,
                     g.out_offsets,
                     params,
                     int(strategy_id),
@@ -1255,6 +1275,7 @@ class _Svar3TrackRealigner:
                     # match one call over the whole batch (issue #267).
                     query_seed=np.ascontiguousarray(g.qsel, np.int64),
                     to_rc=g.to_rc,
+                    per_hap=per_hap,
                 ),
                 np.float32,
             )

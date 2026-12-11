@@ -943,6 +943,7 @@ class Svar2Haps(Haps[_H]):
         params: NDArray[np.float64],
         strategy_id: int,
         base_seed: int,
+        per_hap: bool = False,
     ) -> tuple[NDArray[np.float32], NDArray[np.int64]]:
         """Haplotype-realign ONE track for a query block, returning a flat f32 buffer + offsets in global ``(b, P)`` C-order (row = ``q * P + p``).
 
@@ -959,9 +960,12 @@ class Svar2Haps(Haps[_H]):
            contig group EXACTLY like :meth:`get_haps_and_shifts` slices for haps.
 
         ``o_idx`` selects the interval row per query (``idx`` for SAMPLE tracks,
-        ``r_idx`` otherwise). Per-hap output length is ``ref_len + diff`` (the
-        kernel's native sizing), so the stitched offsets equal the haps'
-        ``hap_lengths`` in the same order.
+        ``r_idx`` otherwise). With ``per_hap`` (a per-haplotype track) it holds
+        ``b * P`` rows in ``(q, p)`` C-order instead, and step 1 paints one window
+        per ``(query, hap)`` row (each at its query's start and track length), so
+        each haplotype is realigned from its own window. Per-hap output length is
+        ``ref_len + diff`` (the kernel's native sizing), so the stitched offsets
+        equal the haps' ``hap_lengths`` in the same order.
         """
         if self.filter == "exonic":
             raise NotImplementedError(
@@ -975,18 +979,21 @@ class Svar2Haps(Haps[_H]):
         params_c = np.ascontiguousarray(params, np.float64)
         o_idx = np.asarray(o_idx)
         track_lengths = np.asarray(track_lengths, np.int64)
+        # windows per query: one, or one per hap for a per-haplotype track
+        w = P if per_hap else 1
+        o_idx_q = o_idx.reshape(b, w)
 
         cat_data: list[NDArray[np.float32]] = []
         cat_lens: list[NDArray[np.int64]] = []
         cat_query_order: list[NDArray[np.intp]] = []
         for ci, qsel, gi in self._gathered_groups(idx, regions, P):
             # (1) materialize ref-space track windows for this group's queries.
-            tl_g = track_lengths[qsel]
+            tl_g = np.repeat(track_lengths[qsel], w)
             track_ofsts_g = lengths_to_offsets(tl_g, np.int64)
             tracks_buf = np.empty(int(track_ofsts_g[-1]), np.float32)
             intervals_to_tracks(
-                offset_idxs=o_idx[qsel],
-                starts=regions[qsel, 1],
+                offset_idxs=o_idx_q[qsel].ravel(),
+                starts=np.repeat(regions[qsel, 1], w),
                 itv_starts=intervals.starts.data,
                 itv_ends=intervals.ends.data,
                 itv_values=intervals.values.data,
@@ -1021,6 +1028,7 @@ class Svar2Haps(Haps[_H]):
                 # call byte-for-byte (issue #267).
                 np.ascontiguousarray(qsel, np.int64),
                 should_parallelize(g_total * 4),
+                per_hap=per_hap,
             )
             cat_data.append(np.asarray(out_data, np.float32))
             cat_lens.append(np.diff(np.asarray(out_off, np.int64)))
@@ -1946,8 +1954,9 @@ class _Svar2TrackRealigner:
         intervals: RaggedIntervals,
         params: NDArray[np.float64],
         strategy_id: int,
+        per_hap: bool = False,
     ) -> None:
-        """Fill one track's block from the read-bound realign kernels."""
+        """Fill one track's block from the read-bound realign kernels (``per_hap``: see :class:`TrackRealigner`)."""
         block_data, _block_off = self.haps.realign_track_block(
             idx=self.idx,
             o_idx=o_idx,
@@ -1958,6 +1967,7 @@ class _Svar2TrackRealigner:
             params=np.ascontiguousarray(params, np.float64),
             strategy_id=int(strategy_id),
             base_seed=int(self.base_seed),
+            per_hap=per_hap,
         )
         # block_data is (b, P) C-ordered with per-hap lengths == hap_lengths, so
         # its offsets equal the caller's per-track offsets; copy into the slice.

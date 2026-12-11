@@ -81,6 +81,66 @@ gvl.write(
 
 This dataset would have both haplotypes and two tracks (`pos` and `neg`) available for samples that exist in both `all_chroms.bcf` and the BigWig tables (i.e. `gvl.write()` performs an inner join on samples).
 
+## FigWig tracks
+
+figwig files hold many tracks per file, each with attributes. [`gvl.FigWigs`](api.md#genvarloader.FigWigs) is one source that writes several gvl tracks, so `tracks=` takes it next to `BigWigs` and `Table`, in both `gvl.write()` and `gvl.update()`. It needs the optional extra:
+
+```bash
+pip install 'genvarloader[figwig]'
+```
+
+For example, with one `{sample}.atac.fw` file per sample whose float32 tracks are `hap1, hap2, unassigned, assignable, total`:
+
+```python
+from glob import glob
+
+gvl.write(
+    path="atac.gvl",
+    bed="peaks.bed",
+    variants="all_chroms.bcf",
+    tracks=gvl.FigWigs(
+        glob("*.atac.fw"),
+        tracks={
+            "atac_unassigned": "unassigned",
+            "atac_total": "total",
+            "atac_assignable": "assignable",
+        },
+        where={"assay": "atac"},
+    ),
+)
+```
+
+This writes three tracks, `intervals/atac_unassigned/`, `intervals/atac_total/` and `intervals/atac_assignable/`. `tracks=` maps gvl track names to figwig track names; a plain list such as `["total"]` keeps the figwig names.
+
+**How tracks are matched to samples.** Every file's track table is read (metadata only). A track is keyed by `(track[sample_attr], track[name_attr])`, after the `where` filter (`str(track.get(k)) == v` for every item). File names are never used, so one-sample and multi-sample files are handled alike: for a file whose track names are `S0.total`, `S1.total`, ..., give each track a `sample` and a `track` attribute and pass `name_attr="track"`. [`FigWigs.from_table()`](api.md#genvarloader.FigWigs.from_table) takes a table with a `path` column; its optional `sample` column is only a cross-check. The source's contigs are those present in every file.
+
+**Dtypes.** gvl stores float32 values (and narrows them losslessly on disk), so each figwig track is read in its own dtype and cast to float32 only if exact: float32 as is; integer tracks (such as `uint16` counts) if every value read has `|v| <= 2**24`; float64 tracks only if every value round-trips through float32. NaN (e.g. past a contig's end) becomes 0.
+
+**Errors** (`ValueError` unless noted):
+
+- at construction, listing every offender: both `tracks` and `haps` are empty; a name in both `tracks` and `haps`; `haps` tuples of unequal length, an empty tuple, or a tuple that repeats a figwig track (a plain string instead of a tuple is a `TypeError`); a selected track lacks `sample_attr`; a `(sample, track)` pair occurs more than once, within or across files; a sample has some but not all requested tracks (there is no zero-fill); files disagree on a contig's length;
+- at write: a track name that is also another source's name (`Duplicate track names`); a region on a contig that is not in every file (`Contig ... not found in figwig source`); a value that `cannot be cast exactly` to float32; in `gvl.update()`, a sample set that differs from the dataset's.
+
+### Per-haplotype tracks (`haps=`)
+
+If each figwig file also holds one track per haplotype (e.g. allele-specific signal), `haps=` maps a gvl track name to one figwig track name per haplotype. The tuple order is the genotype ploid order: `haps[name][i]` is genotype ploid `i`, which is the producer's contract (gvl cannot check it). Each name becomes `hap_intervals/<name>/`, and the dataset's `format_version` becomes 3.1.0 (see [Dataset format](format.md)). `haps=` needs variants and one entry per ploid; a name may not also be a `tracks=` name.
+
+```python
+gvl.write(
+    path="atac.gvl",
+    bed="peaks.bed",
+    variants="all_chroms.svar",
+    tracks=gvl.FigWigs(
+        glob("*.atac.fw"),
+        tracks={"atac_unassigned": "unassigned"},
+        haps={"atac": ("hap1", "hap2")},
+        where={"assay": "atac"},
+    ),
+)
+```
+
+Read them realigned onto their own haplotype with `ds.with_seqs("haplotypes").with_tracks("atac")`; see [Per-haplotype tracks](dataset.md#per-haplotype-tracks). `gvl.update` accepts the same source.
+
 ## Variants from a genoray sparse store (`.svar` / `.svar2`)
 
 Besides BCF/VCF and PGEN, `variants=` also accepts a genoray sparse columnar variant store — either the original `.svar` format or the newer `.svar2` format. Build one from a normalized VCF/BCF with `genoray`:
