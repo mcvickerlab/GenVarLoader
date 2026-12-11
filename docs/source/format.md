@@ -18,7 +18,8 @@ dataset_dir/
 │   ├── variants.arrow     # variant table; absent when sourced from .svar or .svar2
 │   ├── svar2_ranges/      # present iff source was .svar2 — see "svar2_ranges layout" below
 │   └── svar3_meta.json    # present iff source was .svar3 — see "`.svar3` sources" below
-└── intervals/             # or annot_intervals/ when annotated; present iff tracks given
+├── intervals/             # or annot_intervals/ when annotated; present iff tracks given
+└── hap_intervals/         # optional (format 3.1): per-haplotype tracks, one dir per track
 ```
 
 Each track in `intervals/<track>/` stores one row of intervals per `(region, sample)`
@@ -70,6 +71,19 @@ under `genotypes/svar2_ranges/` — the bulk variant data stays in the `.svar2` 
 "`genotypes/svar2_ranges/` layout" below for the on-disk size of this cache; it scales with
 variants observed inside regions rather than with `regions x samples`, so it is small at
 cohort scale.
+
+### Per-haplotype tracks (`hap_intervals/`)
+
+`hap_intervals/<name>/` has the same compact encoding as `intervals/<name>/`, plus a
+`meta.json` of `{"ploidy": P, "source_names": [...]}`. It stores one row per
+`(region, sample, haplotype)`: row `(r * S + s) * P + p` for region `r`, sample `s` of `S`,
+and genotype ploid `p` of `P`. `Dataset.open` raises if `P` differs from the dataset's ploidy.
+
+**Version bump.** Every dataset written by this release (`gvl.write`, `gvl.concat`, `gvl.migrate`) is stamped `format_version` 3.1.0, whether or not it has per-haplotype tracks. Only `gvl.update` is conditional: it raises an older dataset to 3.1.0 when it adds a `hap_intervals/` track. So 3.1.0 does not by itself mean a dataset has per-haplotype tracks; check for `hap_intervals/`. Because this is a minor bump, an older 3.0
+genvarloader still opens the dataset and does not see `hap_intervals/`. That has two
+consequences: `gvl.update` from 3.0 can add a per-sample track whose name clashes with a
+per-haplotype track (it cannot see the clash), and `gvl.concat` from 3.0 silently drops the
+hap tracks from its output. Use a genvarloader that knows 3.1 for those operations.
 
 ## `metadata.json` schema
 
@@ -275,6 +289,7 @@ See the `genvarloader` skill's `.svar2` section for the full narrative and `var_
 | `0.37.0` | `metadata.json` gains `svar2_link`; `.svar2` accepted as a `gvl.write` variant source, cached under `genotypes/svar2_ranges/` and read via a read-bound, all-Rust path. |
 | `0.42.0` | `metadata.json` gains `variants_fingerprint`, set when [`gvl.concat`](api.md#genvarloader.concat) hardlinks `variants.arrow` from an input dataset; `Dataset.open` verifies it and raises on mismatch. |
 | `format_version` `3.0.0` | Track directories switch to the compact encoding above (`encoding.json`, `rows.npy`, `anchors.npy`, `gaps.bin`, `lengths.bin`, `values.bin`, and `bounds.npy` for BigWig tracks, whose overlapping regions share one interval stream per sample). Format 2 datasets still open; `gvl.migrate` re-encodes them. |
+| `format_version` `3.1.0` | Optional `hap_intervals/<name>/` per-haplotype track directories (see the Per-haplotype section above). 3.0 readers ignore the directory. |
 | `0.43.0` | `genotypes/svar2_ranges/` switches from the dense `(R, S, P, 2)` `vk_snp_range.npy`/`vk_indel_range.npy` layout to the sparse region-CSR `region_ptr.npy`/`cell_id.npy`/`cell_vk.npy` layout described above. |
 
 > **Upgrading legacy datasets.** A dataset written before `0.25.0` that was built from an

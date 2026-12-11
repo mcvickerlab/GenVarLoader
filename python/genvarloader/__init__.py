@@ -32,6 +32,7 @@ from ._dataset._migrate import migrate
 from ._dataset._svar_link import migrate_svar_link
 from ._dataset._write import get_splice_bed, update, write
 from ._dummy import get_dummy_dataset
+from ._figwig import FigWigs
 from ._flat import _Flat as FlatRagged
 from ._flat import _FlatAnnotatedHaps as FlatAnnotatedHaps
 from ._ragged import FlatIntervals, RaggedAnnotatedHaps, RaggedIntervals
@@ -78,6 +79,7 @@ __all__ = [
     "DatasetWithSites",
     "DeviceHaps",
     "DummyVariant",
+    "FigWigs",
     "FlankSample",
     "FlatAlleles",
     "FlatAnnotatedHaps",
