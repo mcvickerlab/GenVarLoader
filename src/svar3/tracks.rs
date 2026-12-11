@@ -27,11 +27,13 @@ use crate::tracks::shift_and_realign_track_core;
 /// - `windows`, `haps`, `shifts`: as for
 ///   [`super::reconstruct::reconstruct_haplotypes`].
 /// - `tracks` / `track_offsets`: one reference-space track window per query
-///   (`n + 1` offsets), shared by the query's haplotypes.
+///   (`n + 1` offsets), shared by the query's haplotypes; or, when `per_hap`,
+///   one window per `(query, hap)` row (`n * P + 1` offsets, row `k`).
 /// - `params`, `strategy_id`, `base_seed`: the insertion-fill strategy.
 /// - `query_seed`: optional `(n,)` global batch row per local query, used as
 ///   the seed-dependent fills' `query` component (GenVarLoader #267), so a
 ///   per-contig-group call matches one call over the whole batch.
+/// - `per_hap`: row `k = q * P + p` reads track window `k` instead of `q`.
 ///
 /// Errors on a store read failure.
 #[allow(clippy::too_many_arguments)]
@@ -49,6 +51,7 @@ pub fn realign_tracks(
     strategy_id: i64,
     base_seed: u64,
     query_seed: Option<ArrayView1<i64>>,
+    per_hap: bool,
     parallel: bool,
 ) -> Result<(), ReconError> {
     let ploidy = haps.ncols();
@@ -73,7 +76,8 @@ pub fn realign_tracks(
             Some(qs) => qs[q] as u64,
             None => q as u64,
         };
-        let (t_s, t_e) = (track_offsets[q] as usize, track_offsets[q + 1] as usize);
+        let t = if per_hap { k } else { q };
+        let (t_s, t_e) = (track_offsets[t] as usize, track_offsets[t + 1] as usize);
         let (lo, n_kept) = calls.spans[k];
         let pos = &calls.pos[lo..lo + n_kept];
         let ilen = &calls.ilen[lo..lo + n_kept];
@@ -102,4 +106,61 @@ pub fn realign_tracks(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::{array, Array1};
+
+    /// One query, ploidy 2, a contig the store lacks (`reader = None`, so no
+    /// calls and each row is its reference window), region [0, 4).
+    fn run(tracks: &[f32], track_offsets: &[i64], per_hap: bool, parallel: bool) -> Vec<f32> {
+        let regions = array![[0i32, 0, 4]];
+        let windows = array![[0i32, 4, 4]];
+        let haps = array![[0u32, 1]];
+        let shifts = array![[0i32, 0]];
+        let track_offsets = Array1::from(track_offsets.to_vec());
+        let out_offsets = array![0i64, 4, 8];
+        let params = array![0.0f64];
+        let mut out = vec![0f32; 8];
+        realign_tracks(
+            None,
+            regions.view(),
+            windows.view(),
+            haps.view(),
+            shifts.view(),
+            tracks,
+            track_offsets.view(),
+            &mut out,
+            out_offsets.view(),
+            params.view(),
+            0,
+            0,
+            None,
+            per_hap,
+            parallel,
+        )
+        .unwrap();
+        out
+    }
+
+    /// `per_hap` makes hap `p` of query `q` read track window `q * P + p`;
+    /// without it both haps share the query's window.
+    #[test]
+    fn per_hap_reads_own_window_svar3() {
+        let tracks = [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        for parallel in [false, true] {
+            assert_eq!(
+                run(&tracks, &[0, 4, 8], true, parallel),
+                [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
+                "per_hap=true, parallel={parallel}"
+            );
+            assert_eq!(
+                run(&tracks[..4], &[0, 4], false, parallel),
+                [1.0f32, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
+                "per_hap=false, parallel={parallel}"
+            );
+        }
+    }
 }

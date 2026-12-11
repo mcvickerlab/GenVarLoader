@@ -1774,6 +1774,7 @@ pub fn hap_diffs_from_svar2_readbound<'py>(
 /// flattened region-major, sample-minor); see
 /// `python/genvarloader/_dataset/_svar2_store_py.py::build_readbound_tracks`.
 #[pyfunction]
+#[pyo3(signature = (store, contig, region_starts, orig_samples, vk_snp_range, vk_indel_range, dense_snp_range, dense_indel_range, region_bounds, shifts, tracks, track_offsets, params, strategy_id, base_seed, global_query, parallel, per_hap=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn shift_and_realign_tracks_from_svar2_readbound<'py>(
     py: Python<'py>,
@@ -1794,6 +1795,7 @@ pub fn shift_and_realign_tracks_from_svar2_readbound<'py>(
     base_seed: u64,
     global_query: PyReadonlyArray1<i64>,
     parallel: bool,
+    per_hap: bool,
 ) -> PyResult<(Bound<'py, PyArray1<f32>>, Bound<'py, PyArray1<i64>>)> {
     use crate::svar2;
     use crate::tracks;
@@ -1923,6 +1925,7 @@ pub fn shift_and_realign_tracks_from_svar2_readbound<'py>(
             strategy_id,
             base_seed,
             Some(global_query_a),
+            per_hap,
             parallel,
         );
 
@@ -2222,6 +2225,7 @@ pub fn shift_and_realign_tracks_from_svar2<'py>(
             // Single fused call over the whole batch: `k / ploidy` IS the global
             // row, so the FlankSample seed needs no remap (issue #267).
             None,
+            false, // per_hap
             parallel,
         );
 
@@ -2763,6 +2767,7 @@ pub fn shift_and_realign_tracks_sparse(
             keep_offsets_a,
             strategy_id,
             base_seed,
+            false, // per_hap
             parallel,
         );
     });
@@ -2819,7 +2824,13 @@ pub fn tracks_to_intervals<'py>(
 ///
 /// ``offset_idxs`` is the per-query index array into ``itv_offsets`` (shape
 /// ``(b,)``); ``itv_offsets`` is 1-D ``(n_samples*n_regions + 1)`` int64.
+///
+/// ``per_hap`` (default ``False``): one reference-space track window per
+/// ``(query, hap)`` row instead of per query. ``offset_idxs`` must then be
+/// ``(b*p,)`` and ``track_offsets`` ``(b*p + 1,)``; row ``k = q*p + h`` is
+/// painted at query start ``regions[q, 1]`` and realigned along hap ``h``.
 #[pyfunction]
+#[pyo3(signature = (out, out_offsets, regions, shifts, geno_offset_idx, geno_v_idxs, geno_offsets, v_starts, ilens, offset_idxs, itv_starts, itv_ends, itv_values, itv_offsets, track_offsets, params, strategy_id, base_seed, keep, keep_offsets, to_rc, parallel, per_hap=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn intervals_and_realign_track_fused(
     py: Python<'_>,
@@ -2847,9 +2858,11 @@ pub fn intervals_and_realign_track_fused(
     keep_offsets: Option<PyReadonlyArray1<i64>>,
     to_rc: Option<PyReadonlyArray1<bool>>,
     parallel: bool,
+    per_hap: bool,
 ) -> PyResult<()> {
     use crate::intervals;
     use crate::tracks;
+    use pyo3::exceptions::PyValueError;
 
     let go = geno_offsets.as_array();
     let go_starts = go.row(0);
@@ -2874,6 +2887,23 @@ pub fn intervals_and_realign_track_fused(
     let keep_offsets_a = keep_offsets.as_ref().map(|ko| ko.as_array());
     let to_rc_a = to_rc.as_ref().map(|a| a.as_array());
 
+    // Number of scratch track windows: one per query, or one per (query, hap)
+    // row when `per_hap`.
+    let (n_q, ploidy) = geno_offset_idx_a.dim();
+    let n_t = if per_hap { n_q * ploidy } else { n_q };
+    if offset_idxs_a.len() != n_t || track_offsets_a.len() != n_t + 1 {
+        let (oi, to) = if per_hap {
+            ("(b*p,)", "(b*p + 1,)")
+        } else {
+            ("(b,)", "(b + 1,)")
+        };
+        return Err(PyValueError::new_err(format!(
+            "offset_idxs must be {oi} and track_offsets {to} (b={n_q}, p={ploidy}, per_hap={per_hap}); got {} and {}",
+            offset_idxs_a.len(),
+            track_offsets_a.len()
+        )));
+    }
+
     py.detach(move || {
         // Determine scratch buffer size from track_offsets.
         let scratch_len = track_offsets_a[track_offsets_a.len() - 1] as usize;
@@ -2887,7 +2917,17 @@ pub fn intervals_and_realign_track_fused(
         // regions_a.column(1) is a non-contiguous view (row-major storage); we
         // must own/contiguify it before passing to intervals_to_tracks which
         // expects a contiguous ArrayView1<i32>.
-        let q_starts: ndarray::Array1<i32> = regions_a.column(1).to_owned();
+        // With `per_hap`, each query start is repeated once per hap so window
+        // `k = q*p + h` is painted at `regions[q, 1]`.
+        let q_starts: ndarray::Array1<i32> = if per_hap {
+            regions_a
+                .column(1)
+                .iter()
+                .flat_map(|&s| std::iter::repeat_n(s, ploidy))
+                .collect()
+        } else {
+            regions_a.column(1).to_owned()
+        };
 
         // Step 1: paint reference-coordinate intervals into scratch (reuses intervals core).
         intervals::intervals_to_tracks(
@@ -2921,6 +2961,7 @@ pub fn intervals_and_realign_track_fused(
             keep_offsets_a,
             strategy_id,
             base_seed,
+            per_hap,
             parallel,
         );
 
@@ -3229,11 +3270,12 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
 
 /// Haplotype-realign one track for an SVAR3 contig group (see
 /// [`crate::svar3::tracks::realign_tracks`]). `tracks`/`track_offsets` hold one
-/// reference-space window per query (`n + 1` offsets); the result is laid out
+/// reference-space window per query (`n + 1` offsets), or per `(query, hap)`
+/// row (`n * P + 1`) when `per_hap`; the result is laid out
 /// by `out_offsets` (`n * P + 1`). `to_rc` (`n * P`) reverses the marked rows
 /// in place afterwards (values only), as SVAR1's fused track kernel does.
 #[pyfunction]
-#[pyo3(signature = (store, contig, regions, windows, haps, shifts, tracks, track_offsets, out_offsets, params, strategy_id, base_seed, parallel, query_seed=None, to_rc=None))]
+#[pyo3(signature = (store, contig, regions, windows, haps, shifts, tracks, track_offsets, out_offsets, params, strategy_id, base_seed, parallel, query_seed=None, to_rc=None, per_hap=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn realign_tracks_from_svar3<'py>(
     py: Python<'py>,
@@ -3252,6 +3294,7 @@ pub fn realign_tracks_from_svar3<'py>(
     parallel: bool,
     query_seed: Option<PyReadonlyArray1<i64>>,
     to_rc: Option<PyReadonlyArray1<bool>>,
+    per_hap: bool,
 ) -> PyResult<Bound<'py, PyArray1<f32>>> {
     use pyo3::exceptions::PyValueError;
     let regions_a = regions.as_array();
@@ -3272,14 +3315,18 @@ pub fn realign_tracks_from_svar3<'py>(
             "regions and windows must be (n, 3) and shifts (n, P), matching haps (n, P)",
         ));
     }
-    if t_off_a.len() != n + 1
+    // One track window per query, or per (query, hap) row when `per_hap`.
+    let n_t = n * (if per_hap { ploidy } else { 1 });
+    if t_off_a.len() != n_t + 1
         || t_off_a[0] != 0
         || t_off_a.windows(2).into_iter().any(|w| w[1] < w[0])
-        || t_off_a[n] as usize != tracks_s.len()
+        || t_off_a[n_t] as usize != tracks_s.len()
     {
-        return Err(PyValueError::new_err(
-            "track_offsets must be (n + 1,), start at 0, be non-decreasing and end at len(tracks)",
-        ));
+        return Err(PyValueError::new_err(if per_hap {
+            "track_offsets must be (n * P + 1,) with per_hap, start at 0, be non-decreasing and end at len(tracks)"
+        } else {
+            "track_offsets must be (n + 1,), start at 0, be non-decreasing and end at len(tracks)"
+        }));
     }
     if off_a.len() != n * ploidy + 1 || off_a[0] != 0 || off_a.windows(2).into_iter().any(|w| w[1] < w[0]) {
         return Err(PyValueError::new_err(
@@ -3298,7 +3345,7 @@ pub fn realign_tracks_from_svar3<'py>(
         crate::svar3::with_parallelism(parallel, || {
             crate::svar3::tracks::realign_tracks(
                 reader, regions_a, windows_a, haps_a, shifts_a, tracks_s, t_off_a, &mut out,
-                off_a, params_a, strategy_id, base_seed, qseed_a, parallel,
+                off_a, params_a, strategy_id, base_seed, qseed_a, per_hap, parallel,
             )
         })
     })?
