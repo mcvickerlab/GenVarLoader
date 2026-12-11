@@ -167,7 +167,8 @@ gvl.write(
 
 Notable:
 - `bed`: path or polars DataFrame with `chrom, chromStart, chromEnd` (0-based). Optional `strand` (`+`/`-`/`.`) controls reverse-complement on read. Extra columns are preserved on `Dataset.regions`.
-- `tracks`: a `gvl.BigWigs` (or a list of them), or a `gvl.Table`. Each must have a unique `.name`. BigWigs need a sample→path mapping (dict or table with `sample`, `path` columns; see `BigWigs.from_table`). `gvl.Table` is a core interval-track source backed by a Rust COITrees overlap engine (zero-based half-open coordinates); pass it directly as a `tracks=` or `annot_tracks=` source in `gvl.write`.
+- `tracks`: a `gvl.BigWigs` (or a list of them), or a `gvl.Table`. Each must have a unique `.name`. BigWigs need a sample→path mapping (dict or table with `sample`, `path` columns; see `BigWigs.from_table`). `gvl.Table` is a core interval-track source backed by a Rust COITrees overlap engine (zero-based half-open coordinates); pass it directly as a `tracks=` or `annot_tracks=` source in `gvl.write`. A `gvl.FigWigs` (see below) is one source of **several** tracks; track names must be unique across all sources.
+- `gvl.FigWigs(paths, tracks={gvl_name: figwig_name} | [names], where={attr: value}, sample_attr="sample", name_attr="name")` (extra: `pip install 'genvarloader[figwig]'`): reads every figwig file's track table and keys each track by `(track[sample_attr], track[name_attr])` after the `where` filter; file names are never used. Each gvl name becomes `<path>/intervals/<name>/`. Values are read in each track's own dtype and cast to float32 only if exact (integers `|v| <= 2**24`, float64 that round-trips), else `ValueError: ... cannot be cast exactly`. `FigWigs.from_table(table, ...)` takes a `path` column (a `sample` column is only a cross-check). Also accepted by `gvl.update`.
 - `annot_tracks`: `dict[str, str | Path | pl.DataFrame | pl.LazyFrame] | None` — sample-independent annotation tracks, written to `<path>/annot_intervals/<name>/`. Each value is either a path to an interval table/bigWig file, or a polars DataFrame/LazyFrame with BED-like columns (`chrom`, `chromStart`, `chromEnd`, `score`). Annotation tracks are sample-independent and can be read without a per-sample variant source.
 - `max_jitter`: max read-time jitter; pads stored data on both sides of every region by this many bases so `Dataset.with_settings(jitter=j)` works for any `j <= max_jitter`.
 - `extend_to_length=True` keeps reading past the BED end until every haplotype is ≥ the region length (matters when deletions would shorten output); set `False` for faster writes if shorter haps are acceptable. **Not supported for a `.svar2` variant source** — `extend_to_length=False` raises `NotImplementedError` there; only BCF/PGEN/`.svar` sources may disable it.
@@ -189,7 +190,7 @@ Source: `python/genvarloader/_dataset/_write.py`.
 ```python
 gvl.update(
     dataset,          # str | Path | Dataset
-    tracks=None,      # BigWigs | Table | Sequence[BigWigs | Table] | None
+    tracks=None,      # BigWigs | Table | FigWigs | Sequence[BigWigs | Table | FigWigs] | None
     annot_tracks=None,  # dict[str, str | Path | pl.DataFrame | pl.LazyFrame] | None
     *,
     overwrite=False,
@@ -200,7 +201,7 @@ gvl.update(
 Adds tracks to an **existing** on-disk GVL dataset without rewriting it from scratch.
 
 - `dataset`: path to a dataset directory, or an opened `Dataset` (its `.path` is used). A live dataset can be read during `update`; it will not observe the new track until reopened.
-- `tracks`: per-sample `BigWigs` or `Table` sources. The track's sample set must match the dataset's **exactly** (no missing, no extra); samples are reordered to dataset order automatically. Written to `<path>/intervals/<track>/`.
+- `tracks`: per-sample `BigWigs`, `Table` or `FigWigs` sources (a `FigWigs` adds one track per name, all published together). The track's sample set must match the dataset's **exactly** (no missing, no extra); samples are reordered to dataset order automatically. Written to `<path>/intervals/<track>/`.
 - `annot_tracks`: sample-independent sources, identical to `gvl.write`'s `annot_tracks` (path to interval table, path to bigWig, or polars DataFrame/LazyFrame with BED-like columns). Written to `<path>/annot_intervals/<name>/`.
 - `overwrite=True`: replace a same-named existing track; `False` (default) raises `FileExistsError` if the name already exists.
 - `max_mem`: approximate memory budget, divided across concurrently-running categories.
@@ -586,6 +587,7 @@ See `docs/source/format.md` for the full schema, versioning, and SVAR-link detai
 
 - **Pre-2.0 datasets must be migrated once before opening.** `Dataset.open` rejects any dataset written by genvarloader < 2.0 (or unversioned) with a `ValueError` pointing at `gvl.migrate(path)`. Run it once (in place, idempotent, crash-safe). A dataset written by a *newer* major raises a different `ValueError` asking you to upgrade genvarloader. Note `gvl.migrate` (format upgrade) is **not** the same as `gvl.migrate_svar_link` (SVAR symlink-layout upgrade).
 - **`gvl.update` does not hot-reload open datasets.** A `Dataset` instance that was opened before `gvl.update` ran will not see the new track; reopen the dataset to pick it up. The update itself is safe to run while readers are active — each track is published atomically so a reader never sees a half-written track.
+- **One `gvl.FigWigs` makes several tracks, and a missing track raises.** `tracks={"a": "total", "b": "unassigned"}` writes `intervals/a/` and `intervals/b/`; a name that collides with another source's (e.g. a `BigWigs("a", ...)`) raises `Duplicate track names`. A sample that has some but not all requested figwig tracks raises at construction (no zero-fill, no silent drop). For a multi-sample file whose track names are e.g. `S0.total`, give each track `sample` and `track` attributes and pass `name_attr="track"`, `tracks=["total"]`.
 - **`Dataset.write_annot_tracks` has been removed.** Use `gvl.update(dataset, annot_tracks={"name": source})` instead, or pass `annot_tracks=` to `gvl.write` at creation time.
 - **`gvl.Table` is a core public API.** No extra install required. It uses a Rust COITrees overlap engine and is CI-covered. Import it as `gvl.Table` (re-exported from the top-level package).
 - **Symbolic / breakend variants are rejected, not skipped.** Remove them before `gvl.write` — e.g. `bcftools view -e 'ALT~"<" || ALT~"\["'` (drop SVs and breakends), or construct the genoray reader with `filter=genoray.exprs.is_biallelic & ~genoray.exprs.is_symbolic & ~genoray.exprs.is_breakend`. SVAR inputs must be built from an already-filtered source, since gvl validates but cannot re-filter a materialized `.svar`. For `.svar2` the same variants are rejected **upstream at `.svar2` conversion time** (genoray), not at `gvl.write` time — the store format cannot represent them at all.

@@ -90,6 +90,53 @@ def _to_f32_exact(values: NDArray, track: str) -> NDArray[np.float32]:
     )
 
 
+class _LegacyAppender:
+    """Append interval chunks to a legacy (unencoded) track directory.
+
+    Writes raw (header-less) `starts.npy`, `ends.npy` (int32) and `values.npy`
+    (float32), appended per chunk, and on `close` `offsets.npy` (int64, `n_rows + 1`):
+    the byte layout of `_write_ragged_intervals`, which `encode_track_dir` reads.
+
+    Args:
+        out_dir: the track directory; it must exist.
+    """
+
+    def __init__(self, out_dir: Path) -> None:
+        self.out_dir = Path(out_dir)
+        self._files = {
+            name: open(self.out_dir / f"{name}.npy", "wb")
+            for name in ("starts", "ends", "values")
+        }
+        self._counts: list[NDArray[np.int64]] = []
+
+    def append(
+        self,
+        starts: NDArray[np.int32],
+        ends: NDArray[np.int32],
+        values: NDArray[np.float32],
+        counts: NDArray[np.int64],
+    ) -> None:
+        """Append one chunk: intervals of `len(counts)` rows, `counts[i]` in row `i`."""
+        np.ascontiguousarray(starts, dtype=np.int32).tofile(self._files["starts"])
+        np.ascontiguousarray(ends, dtype=np.int32).tofile(self._files["ends"])
+        np.ascontiguousarray(values, dtype=np.float32).tofile(self._files["values"])
+        self._counts.append(np.asarray(counts, dtype=np.int64))
+
+    def abort(self) -> None:
+        """Close the streams without writing `offsets.npy` (on error)."""
+        for f in self._files.values():
+            f.close()
+
+    def close(self) -> None:
+        """Close the streams and write `offsets.npy`."""
+        from ._utils import lengths_to_offsets
+
+        for f in self._files.values():
+            f.close()
+        counts = np.concatenate(self._counts) if self._counts else np.empty(0, np.int64)
+        lengths_to_offsets(counts, np.int64).tofile(self.out_dir / "offsets.npy")
+
+
 class FigWigs:
     """Many tracks of many samples from figwig files, discovered by track attributes.
 
@@ -282,6 +329,126 @@ class FigWigs:
             raise ValueError(
                 f"figwig files disagree on the length of contigs {mismatched}."
             )
+
+    def _write_tracks(
+        self,
+        dirs: dict[str, Path],
+        bed: pl.DataFrame,
+        samples: list[str],
+        max_mem: int,
+    ) -> None:
+        """Write each gvl track to `dirs[name]` as an encoded track directory.
+
+        Each directory gets one row per `(region, sample)`, region-major
+        (`r * len(samples) + s`) in `bed` row order. Zero-valued bases are not stored.
+        Each used figwig file is opened once; regions are read in chunks that fit in
+        `max_mem`, grouped by width, one read per file, dtype and width.
+
+        Args:
+            dirs: gvl track name -> existing output directory.
+            bed: regions, with columns `chrom`, `chromStart` and `chromEnd`.
+            samples: the samples to write, in dataset order.
+            max_mem: approximate memory budget for the dense per-base buffers.
+
+        Raises:
+            ValueError: if a region's contig is not in every file, a sample has no
+                tracks here, or a value cannot be cast exactly to float32.
+        """
+        from genoray._contigs import ContigNormalizer
+
+        from ._dataset._intervals import tracks_to_intervals
+        from ._dataset._track_codec import encode_track_dir
+        from ._utils import lengths_to_offsets
+
+        figwig = _require_figwig()
+
+        if missing := (set(samples) - set(self.samples)):
+            raise ValueError(f"Samples {missing} not found in figwig source.")
+        if self.hap_names:
+            raise NotImplementedError("per-haplotype figwig tracks are not supported.")
+        names = list(self.names)
+        n_samples = len(samples)
+
+        cnorm = ContigNormalizer(list(self.contigs))
+        bed_chroms = bed["chrom"].to_list()
+        norm = cnorm.norm(bed_chroms)
+        if any(c is None for c in norm):
+            bad = next(c for n, c in zip(norm, bed_chroms) if n is None)
+            files = ", ".join(str(p) for p in self.paths)
+            raise ValueError(
+                f"Contig {bad!r} not found in figwig source (files: {files})."
+            )
+        chroms = np.array([str(c) for c in norm])
+        starts = bed["chromStart"].to_numpy().astype(np.int64)
+        widths = bed["chromEnd"].to_numpy().astype(np.int64) - starts
+
+        # (file, dtype) -> figwig track index -> the (gvl name, sample index) it fills
+        groups: dict[tuple[int, np.dtype], dict[int, list[tuple[str, int]]]] = {}
+        for name in names:
+            fw_name = self._tracks[name]
+            for s_i, s in enumerate(samples):
+                f, t, dt = self._where[(s, fw_name)]
+                groups.setdefault((f, dt), {}).setdefault(t, []).append((name, s_i))
+        group_keys = sorted(groups, key=lambda k: (k[0], k[1].str))
+        readers = {
+            f: figwig.FigWigReader(self.paths[f])
+            for f in sorted({f for f, _ in groups})
+        }
+
+        bytes_per_base = (
+            n_samples
+            * (len(names) + (self.hap_ploidy or 0) * len(self.hap_names))
+            * np.dtype(np.float32).itemsize
+        )
+        appenders = {name: _LegacyAppender(dirs[name]) for name in names}
+        try:
+            for sl in _chunks(widths, bytes_per_base, max_mem):
+                c_chroms, c_starts, c_widths = chroms[sl], starts[sl], widths[sl]
+                n_reg = len(c_widths)
+                row_off = lengths_to_offsets(np.repeat(c_widths, n_samples), np.int64)
+                bufs = {name: np.zeros(int(row_off[-1]), np.float32) for name in names}
+                for w in np.unique(c_widths).tolist():
+                    if w <= 0:
+                        continue
+                    sel = np.flatnonzero(c_widths == w)
+                    # figwig rejects windows that start before 0: read from 0, shift right
+                    rd_starts = np.maximum(c_starts[sel], 0)
+                    pads = rd_starts - c_starts[sel]
+                    pos = np.arange(w)
+                    for key in group_keys:
+                        slots = groups[key]
+                        t_idx = list(slots)
+                        arr = readers[key[0]].read(
+                            c_chroms[sel], rd_starts, w, tracks=t_idx
+                        )
+                        arr = np.asarray(arr).reshape(len(sel), len(t_idx), w)
+                        for j in np.flatnonzero(pads).tolist():
+                            p = int(min(pads[j], w))
+                            arr[j, :, p:] = arr[j, :, : w - p].copy()
+                            arr[j, :, :p] = 0
+                        for k, t in enumerate(t_idx):
+                            for name, s_i in slots[t]:
+                                vals = _to_f32_exact(arr[:, k], name)
+                                rows = sel * n_samples + s_i
+                                bufs[name][row_off[rows][:, None] + pos] = vals
+                regions = np.zeros((n_reg * n_samples, 3), np.int32)
+                regions[:, 1] = np.repeat(c_starts, n_samples)
+                regions[:, 2] = np.repeat(c_starts + c_widths, n_samples)
+                for name in names:
+                    s, e, v, off = tracks_to_intervals(regions, bufs[name], row_off)
+                    keep = v != 0
+                    cum = np.concatenate([[0], np.cumsum(keep, dtype=np.int64)])
+                    counts = cum[off[1:]] - cum[off[:-1]]
+                    appenders[name].append(s[keep], e[keep], v[keep], counts)
+                del bufs
+        except BaseException:
+            for ap in appenders.values():
+                ap.abort()
+            raise
+        del readers  # figwig 0.3.2's FigWigReader has no close()
+        for name in names:
+            appenders[name].close()
+            encode_track_dir(dirs[name])
 
     @classmethod
     def from_table(

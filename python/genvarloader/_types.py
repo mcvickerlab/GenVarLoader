@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, TypeVar
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol, TypeGuard, TypeVar
 
 import numpy as np
 import polars as pl
@@ -11,7 +12,7 @@ from numpy.typing import ArrayLike, DTypeLike, NDArray
 if TYPE_CHECKING:
     from ._ragged import RaggedIntervals
 
-__all__ = ["IntervalTrack", "Reader"]
+__all__ = ["IntervalTrack", "MultiTrackSource", "Reader", "is_multi_track"]
 
 
 DTYPE = TypeVar("DTYPE", bound=np.generic)
@@ -156,3 +157,33 @@ class IntervalTrack(Protocol):
         is undefined. Use :meth:`count_intervals` to obtain valid offsets.
         """
         ...
+
+
+class MultiTrackSource(Protocol):
+    """Structural protocol for a source that writes several per-sample tracks at once (e.g. :class:`FigWigs`).
+
+    Accepted by :func:`gvl.write() <genvarloader.write>` and :func:`gvl.update()
+    <genvarloader.update>` next to :class:`IntervalTrack` sources. Each of ``names`` (and
+    ``hap_names``) becomes ``<path>/intervals/<name>/``.
+    """
+
+    names: list[str]
+    hap_names: list[str]
+    hap_ploidy: int | None
+    samples: list[str]
+    contigs: Mapping[str, int]
+
+    def _write_tracks(
+        self,
+        dirs: dict[str, Path],
+        bed: pl.DataFrame,
+        samples: list[str],
+        max_mem: int,
+    ) -> None:
+        """Write every track to ``dirs[name]``, one row per ``(region, sample)``, region-major."""
+        ...
+
+
+def is_multi_track(tr: object) -> TypeGuard[MultiTrackSource]:
+    """Whether ``tr`` is a :class:`MultiTrackSource` (it has ``_write_tracks``)."""
+    return hasattr(tr, "_write_tracks")

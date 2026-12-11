@@ -5,6 +5,7 @@ import os
 import json
 import shutil
 import warnings
+from contextlib import ExitStack
 from collections.abc import Callable, Iterator, Sequence
 from importlib.metadata import version
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from .._bigwig import BigWigs
     from .._table import Table
-    from .._types import IntervalTrack
+    from .._types import IntervalTrack, MultiTrackSource
     from .._ragged import RaggedIntervals
     from ._impl import Dataset
     from genoray import SparseVar3
@@ -124,7 +125,7 @@ def write(
     path: str | Path,
     bed: str | Path | pl.DataFrame,
     variants: "str | Path | VCF | PGEN | SparseVar | SparseVar2 | SparseVar3 | None" = None,
-    tracks: "IntervalTrack | Sequence[IntervalTrack] | None" = None,
+    tracks: "IntervalTrack | MultiTrackSource | Sequence[IntervalTrack | MultiTrackSource] | None" = None,
     annot_tracks: "dict[str, str | Path | pl.DataFrame | pl.LazyFrame] | None" = None,
     samples: list[str] | None = None,
     max_jitter: int | None = None,
@@ -148,9 +149,10 @@ def write(
             A path to a pre-built genoray sparse store is also accepted: a ``.svar``, ``.svar2`` or ``.svar3`` directory (or the matching
             :code:`SparseVar`, :code:`SparseVar2` or :code:`SparseVar3` instance). A ``.svar3`` source supports haplotype output only (see
             the write guide) and must not be appended to after this call.
-        tracks: An :class:`IntervalTrack` (e.g. :class:`BigWigs`, :class:`Table`) or a
-            sequence of them. Each track must have a unique ``name``; the on-disk
-            layout writes to ``<path>/intervals/<track.name>/``.
+        tracks: An :class:`IntervalTrack` (e.g. :class:`BigWigs`, :class:`Table`), a
+            :class:`FigWigs` (one source of several tracks), or a sequence of them. Every
+            track name must be unique across all sources (a :class:`FigWigs` contributes
+            each of its ``names``); each track is written to ``<path>/intervals/<name>/``.
         annot_tracks: Sample-independent annotation tracks, as a mapping of track name to source.
             Each source is a path to an interval table, a path to a bigWig, or a polars
             DataFrame/LazyFrame interpreted as a BED-like interval table (columns ``chrom``,
@@ -218,7 +220,7 @@ def write(
             tracks = list(tracks)
 
         if tracks is not None:
-            names = [t.name for t in tracks]
+            names = [n for t in tracks for n in _source_names(t)]
             if len(set(names)) != len(names):
                 raise ValueError(
                     f"Duplicate track names: {names}. Each track must have a unique `name`."
@@ -400,9 +402,7 @@ def write(
                     mm: int, _tracks: list = _tracks, _bed: pl.DataFrame = _bed
                 ) -> None:
                     for tr in _tracks:
-                        _write_track(
-                            path / "intervals" / tr.name, _bed, tr, samples, mm
-                        )
+                        _write_source(path, tr, _bed, samples, mm, atomic=False)
 
                 jobs.append(_tracks_job)
 
@@ -437,7 +437,7 @@ def write(
 
 def update(
     dataset: "str | Path | Dataset",
-    tracks: "IntervalTrack | Sequence[IntervalTrack] | None" = None,
+    tracks: "IntervalTrack | MultiTrackSource | Sequence[IntervalTrack | MultiTrackSource] | None" = None,
     annot_tracks: "dict[str, str | Path | pl.DataFrame | pl.LazyFrame] | None" = None,
     *,
     overwrite: bool = False,
@@ -449,10 +449,11 @@ def update(
         dataset: Path to a dataset directory, or an opened :class:`Dataset` (its ``.path`` is used).
             A live dataset can be read while it is being updated; it will not observe the new
             track until reopened.
-        tracks: Per-sample :class:`IntervalTrack` source(s) (:class:`BigWigs`, :class:`Table`),
-            written to ``<path>/intervals/<name>/``. The track's sample set must match the
-            dataset's exactly (no missing, no extra); samples are reordered to the dataset
-            order automatically.
+        tracks: Per-sample :class:`IntervalTrack` source(s) (:class:`BigWigs`, :class:`Table`)
+            and/or :class:`FigWigs` sources, each track written to
+            ``<path>/intervals/<name>/`` (a :class:`FigWigs` writes one directory per name in
+            its ``names``). A source's sample set must match the dataset's exactly (no
+            missing, no extra); samples are reordered to the dataset order automatically.
         annot_tracks: Sample-independent sources, identical to :func:`write`'s ``annot_tracks``, written
             to ``<path>/annot_intervals/<name>/``.
         overwrite: Replace a track of the same name if present; otherwise adding a duplicate name
@@ -482,7 +483,7 @@ def update(
             tracks = [tracks]
         _tracks = list(tracks) if tracks is not None else []
 
-        names = [tr.name for tr in _tracks]
+        names = [n for tr in _tracks for n in _source_names(tr)]
         if len(set(names)) != len(names):
             raise ValueError(
                 f"Duplicate track names: {names}. Each track must have a unique `name`."
@@ -494,7 +495,8 @@ def update(
                 missing = set(ds_samples) - set(tr.samples)
                 extra = set(tr.samples) - set(ds_samples)
                 raise ValueError(
-                    f"Track {tr.name!r} samples must exactly match the dataset's. "
+                    f"Track {', '.join(_source_names(tr))!r} samples must exactly match"
+                    " the dataset's. "
                     f"missing={missing or '{}'} extra={extra or '{}'}"
                 )
 
@@ -505,17 +507,21 @@ def update(
         jobs: list[Callable[[int], None]] = []
 
         if _tracks:
-            (path / "intervals").mkdir(exist_ok=True)
             _tr = _tracks
 
             def _tracks_job(
                 mm: int, _tr: list = _tr, _bed: pl.DataFrame = sample_bed
             ) -> None:
                 for tr in _tr:
-                    with atomic_dir(
-                        path / "intervals" / tr.name, overwrite=overwrite
-                    ) as tmp:
-                        _write_track(tmp, _bed, tr, ds_samples, mm)
+                    _write_source(
+                        path,
+                        tr,
+                        _bed,
+                        ds_samples,
+                        mm,
+                        atomic=True,
+                        overwrite=overwrite,
+                    )
 
             jobs.append(_tracks_job)
 
@@ -1888,6 +1894,65 @@ def _write_track(
     """Write a per-sample track, then re-encode it compactly (format 3)."""
     _write_track_legacy(out_dir, bed, track, samples, max_mem)
     encode_track_dir(out_dir)
+
+
+def _source_names(tr: "IntervalTrack | MultiTrackSource") -> list[str]:
+    """The track names a source writes: ``names + hap_names`` for a multi-track source."""
+    from .._types import is_multi_track
+
+    if is_multi_track(tr):
+        return [*tr.names, *tr.hap_names]
+    return [cast("IntervalTrack", tr).name]
+
+
+def _source_dirs(root: Path, tr: "IntervalTrack | MultiTrackSource") -> dict[str, Path]:
+    """The output directory of each track name of a source, under dataset ``root``."""
+    return {n: root / "intervals" / n for n in _source_names(tr)}
+
+
+def _write_source(
+    root: Path,
+    tr: "IntervalTrack | MultiTrackSource",
+    bed: pl.DataFrame,
+    samples: list[str],
+    max_mem: int,
+    *,
+    atomic: bool,
+    overwrite: bool = False,
+) -> None:
+    """Write every track of one source under dataset ``root``.
+
+    With ``atomic``, each track directory is built in a private temp dir and published
+    by :func:`atomic_dir` (a multi-track source's directories publish together, after
+    every one is written); otherwise they are written in place.
+    """
+    from .._types import is_multi_track
+
+    dirs = _source_dirs(root, tr)
+    if not is_multi_track(tr):
+        (out_dir,) = dirs.values()
+        track = cast("IntervalTrack", tr)
+        if atomic:
+            # atomic_dir's FileLock sits next to the destination
+            out_dir.parent.mkdir(parents=True, exist_ok=True)
+            with atomic_dir(out_dir, overwrite=overwrite) as tmp:
+                _write_track(tmp, bed, track, samples, max_mem)
+        else:
+            _write_track(out_dir, bed, track, samples, max_mem)
+        return
+    if missing := (set(samples) - set(tr.samples)):
+        raise ValueError(f"Samples {missing} not found in track.")
+    with ExitStack() as stack:
+        if atomic:
+            tmp_dirs: dict[str, Path] = {}
+            for n, d in dirs.items():
+                d.parent.mkdir(parents=True, exist_ok=True)
+                tmp_dirs[n] = stack.enter_context(atomic_dir(d, overwrite=overwrite))
+        else:
+            tmp_dirs = dirs
+            for d in dirs.values():
+                d.mkdir(parents=True)
+        tr._write_tracks(tmp_dirs, bed, samples, max_mem)
 
 
 def _write_track_legacy(
