@@ -192,7 +192,11 @@ pub(crate) fn reconstruct_haplotype_core<'a, S: HapSink>(
     if ref_idx < 0 {
         let pad_len_raw = -ref_idx;
         shifted = shift.min(pad_len_raw);
-        let pad_len = pad_len_raw - shifted;
+        // The leading pad can be longer than the output (e.g. a region at the
+        // contig start jittered left by more than `length`). Clamp it, as the
+        // Python reference's `out[out_idx : out_idx + pad_len]` slice does; the
+        // whole haplotype is then pad and the loop below writes nothing.
+        let pad_len = (pad_len_raw - shifted).min(length);
         sink.pad(pad_len as usize, false);
         out_idx += pad_len;
         ref_idx = 0;
@@ -1028,6 +1032,32 @@ mod tests {
             "leading pad annot_ref_pos must be -1"
         );
         assert_eq!(&ap[2..], &[0i32, 1, 2]);
+    }
+
+    // -------------------------------------------------------------------------
+    // Leading pad longer than the output (jittered region at the contig start):
+    // ref_start=-10, out_len=7, a SNP at pos 0 → the whole output is pad.
+    // Previously panicked writing a 10-byte pad into a 7-byte output.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn leading_pad_longer_than_output() {
+        let (out, av, ap) = run(
+            &[0],
+            &[0], // SNP at pos 0
+            &[0],
+            0,
+            &[84u8],
+            &[0i64, 1],
+            &[1, 2, 3, 4, 5],
+            -10, // ref_start: 10-byte leading pad
+            7,
+            9,
+            None,
+            true,
+        );
+        assert_eq!(out, vec![9; 7]);
+        assert_eq!(av, vec![-1; 7]);
+        assert_eq!(ap, vec![-1; 7]);
     }
 
     // -------------------------------------------------------------------------
