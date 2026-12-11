@@ -134,7 +134,8 @@ class FigWigs:
         samples: sorted; every sample that has all requested tracks.
         contigs: contigs present in every file, with their lengths, in the first file's
             order.
-        dtypes: gvl track name -> the figwig track's declared dtype.
+        dtypes: gvl track name -> the common dtype (`np.result_type`) of the figwig
+            tracks' declared dtypes across samples.
         paths: the figwig files.
     """
 
@@ -256,20 +257,14 @@ class FigWigs:
             )
         self.samples = sorted(by_sample)
 
-        # dtypes per gvl name: one declared dtype across samples
-        self.dtypes = {}
-        conflicts = []
-        for gvl_name, fw_name in self._tracks.items():
-            dts = {self._where[(s, fw_name)][2] for s in self.samples}
-            if len(dts) > 1:
-                conflicts.append(f"{fw_name!r}: {sorted(map(str, dts))}")
-            else:
-                self.dtypes[gvl_name] = dts.pop()
-        if conflicts:
-            raise ValueError(
-                "figwig tracks declare different dtypes across samples: "
-                + "; ".join(conflicts)
+        # dtypes per gvl name: the common dtype of the samples' declared dtypes (each
+        # pair is still read in its own dtype and cast to float32 only if exact)
+        self.dtypes = {
+            gvl_name: np.result_type(
+                *{self._where[(s, fw_name)][2] for s in self.samples}
             )
+            for gvl_name, fw_name in self._tracks.items()
+        }
 
         # contigs: intersection, in the first file's order
         used_files = sorted({f for f, _, _ in self._where.values()})
@@ -301,8 +296,9 @@ class FigWigs:
 
         Args:
             table: a `.csv`, `.tsv` or `.txt` (tab-separated) file, or a DataFrame, with
-                column `path`. An optional column `sample` is only a cross-check: each
-                file's selected tracks must all carry that sample, else raise.
+                column `path`. An optional column `sample` is only a cross-check: a file
+                whose selected tracks carry any other sample raises. A file with no
+                selected tracks (e.g. filtered out by `where`) passes.
             tracks: as in `FigWigs`.
             where: as in `FigWigs`.
             sample_attr: as in `FigWigs`.
@@ -334,10 +330,11 @@ class FigWigs:
             for i, (p, s) in enumerate(zip(paths, table["sample"])):
                 if s is None:
                     continue
-                if per_file[i] != {str(s)}:
+                others = per_file[i] - {str(s)}
+                if others:
                     bad.append(
-                        f"{p!r}: table says {str(s)!r}, selected tracks carry"
-                        f" {sorted(per_file[i])}"
+                        f"row {i} {p!r}: table says {str(s)!r}, selected tracks also"
+                        f" carry {sorted(others)}"
                     )
             if bad:
                 raise ValueError(

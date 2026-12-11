@@ -110,13 +110,60 @@ def test_from_table_sample_cross_check(tmp_path, c3_files):
         gvl.FigWigs.from_table(df, tracks=["total"])
 
 
-def test_name_attr_multi_sample(tmp_path):
+def test_from_table_where_skips_unselected_file(tmp_path):
+    files = [
+        write_fw(tmp_path / "S0.atac.fw", SIZES, _signals(), sample="S0"),
+        write_fw(tmp_path / "S0.rna.fw", SIZES, _signals(), sample="S0", assay="rna"),
+        write_fw(tmp_path / "S1.atac.fw", SIZES, _signals(), sample="S1"),
+    ]
+    df = pl.DataFrame({"sample": ["S0", "S0", "S1"], "path": [str(p) for p in files]})
+    fw = gvl.FigWigs.from_table(df, tracks=["total"], where={"assay": "atac"})
+    assert fw.samples == ["S0", "S1"]
+
+
+def _multi_sample_file(tmp_path):
     sig = _signals(names=("S0.total", "S1.total"))
     extra = {
         "S0.total": {"sample": "S0", "track": "total"},
         "S1.total": {"sample": "S1", "track": "total"},
     }
-    p = write_fw(tmp_path / "multi.fw", SIZES, sig, sample=None, extra=extra)
+    return write_fw(tmp_path / "multi.fw", SIZES, sig, sample=None, extra=extra)
+
+
+def test_from_table_multi_sample_file_selecting_one_sample(tmp_path):
+    p = _multi_sample_file(tmp_path)
+    df = pl.DataFrame({"sample": ["S0"], "path": [str(p)]})
+    fw = gvl.FigWigs.from_table(
+        df, tracks=["total"], where={"sample": "S0"}, name_attr="track"
+    )
+    assert fw.samples == ["S0"]
+
+
+def test_from_table_cross_check_lists_every_row(tmp_path, c3_files):
+    df = pl.DataFrame({"sample": ["S1", "S0"], "path": [str(p) for p in c3_files]})
+    with pytest.raises(ValueError, match="row 0.*'S1'.*row 1.*'S0'"):
+        gvl.FigWigs.from_table(df, tracks=["total"])
+
+
+def test_dtypes_common_across_samples(tmp_path):
+    sizes = {"chr1": 100}
+    files = [
+        write_fw(
+            tmp_path / f"{s}.fw",
+            sizes,
+            {"cnt": {"chr1": np.arange(100) % (200 if s == "S0" else 1000)}},
+            sample=s,
+            dtypes={"cnt": dt},
+        )
+        for s, dt in [("S0", "uint8"), ("S1", "uint16")]
+    ]
+    fw = gvl.FigWigs(files, tracks=["cnt"])
+    assert fw.dtypes == {"cnt": np.dtype("uint16")}
+    assert fw._where[("S0", "cnt")][2] == np.dtype("uint8")
+
+
+def test_name_attr_multi_sample(tmp_path):
+    p = _multi_sample_file(tmp_path)
     fw = gvl.FigWigs([p], tracks=["total"], name_attr="track")
     assert fw.samples == ["S0", "S1"]
     assert fw._where[("S0", "total")][:2] == (0, 0)
