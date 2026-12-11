@@ -209,16 +209,6 @@ def test_bigwig_figwig_parity(
 ):
     path, max_jitter = written
     jitter = max_jitter if at_max_jitter else 0
-    if (
-        view == "haplotypes"
-        and deterministic
-        and isinstance(output_length, int)
-        and output_length < jitter
-    ):
-        # Pre-existing, track-independent: SVAR1 haplotype reconstruction panics
-        # ("range end index 10 out of range for slice of length 7",
-        # src/reconstruct/mod.rs:95) for with_len(L < jitter), deterministic.
-        pytest.skip("haplotype reconstruction panics for output_length < jitter")
     da = _ds(path, ref, view, output_length, jitter, deterministic).with_tracks("bw")
     db = _ds(path, ref, view, output_length, jitter, deterministic).with_tracks("fw")
     # Two batches: the second draws from an advanced RNG on both sides.
