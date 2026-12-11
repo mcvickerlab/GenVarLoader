@@ -49,6 +49,7 @@ cli = ["genvarloader-cli>=0.1.0"]
 tbb = ['tbb']
 pyomp = ['pyomp']
 gpu = ["torch>=2", "triton>=3"]
+figwig = ["figwig>=0.3.2,<0.4"]
 
 [project.urls]
 source = "https://github.com/mcvickerlab/GenVarLoader"
