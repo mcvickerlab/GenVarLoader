@@ -216,11 +216,15 @@ class TrackType(enum.Enum):
 
 
 def _reject_hap_tracks(active_tracks: Mapping[str, TrackType]) -> None:
-    """Refuse to read an active HAP track as if it were a per-sample or annotation track."""
+    """Refuse to read an active HAP track as if it were a per-sample or annotation track.
+
+    Called on every track read path except :class:`HapsTracks`' realigned one.
+    """
     if hap := [n for n, t in active_tracks.items() if t is TrackType.HAP]:
         raise NotImplementedError(
-            f"Reading per-haplotype tracks {hap} is not supported here: they are served"
-            " only on realigned haplotypes."
+            f"Per-haplotype tracks {hap} can only be read realigned onto haplotypes:"
+            " use with_seqs('haplotypes') with with_settings(realign_tracks=True) and"
+            " with_tracks(kind='tracks'), or drop them with with_tracks(...)."
         )
 
 

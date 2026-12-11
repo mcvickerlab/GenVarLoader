@@ -77,7 +77,9 @@ class OpenRequest:
         self._warn_truncated_tracks(metadata, regions)
         reference = self._resolve_reference(metadata.contigs)
         seqs = self._build_seqs(metadata, reference, regions)
-        tracks = self._build_tracks(len(regions), len(metadata.samples))
+        tracks = self._build_tracks(
+            len(regions), len(metadata.samples), metadata.ploidy
+        )
 
         if seqs is None and tracks is None:
             raise RuntimeError(
@@ -248,10 +250,23 @@ class OpenRequest:
             return Ref(reference=reference)
         return None
 
-    def _build_tracks(self, n_regions: int, n_samples: int) -> Tracks | None:
+    def _build_tracks(
+        self, n_regions: int, n_samples: int, ploidy: int | None
+    ) -> Tracks | None:
         if not self._has_intervals():
             return None
         tracks = Tracks.from_path(self.path, n_regions, n_samples)
+        # a per-haplotype track's rows are (r*S + s)*P + p: its stored ploidy must be
+        # the dataset's, or every row past the first sample would be misread
+        if bad := {n: p for n, p in tracks.hap_ploidy.items() if p != ploidy}:
+            raise ValueError(
+                "Per-haplotype tracks do not match the dataset's ploidy"
+                f" {ploidy}: "
+                + ", ".join(
+                    f"{n!r} has ploidy {p} (hap_intervals/{n}/meta.json)"
+                    for n, p in bad.items()
+                )
+            )
         # per-haplotype tracks are served only on realigned haplotypes: they stay
         # inactive until named in `with_tracks`
         return tracks.with_tracks(

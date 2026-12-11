@@ -3,8 +3,13 @@
 Toy: chr1 (40 bp, `_SVAR2_REF`), samples S0 and S1, ploidy 2. S0 carries a 3 bp deletion
 (0-based 6..8) on hap 1 only and a 2 bp insertion after 0-based 12 on hap 2 only; S1 is
 reference. Each sample's figwig file holds per-base ramps `hap1`, `hap2` (S0: 100 + i,
-200 + i; S1: 300 + i, 400 + i) and `unassigned = 7`. The same hap1/hap2 ramps are also
-written as bigWigs, the per-sample oracle tracks `h1`/`h2` of the same dataset.
+200 + i; S1: 300 + i, 400 + i) and a per-sample constant `unassigned` (S0: 7, S1: 9).
+The same hap1/hap2 ramps are also written as bigWigs, the per-sample oracle tracks
+`h1`/`h2` of the same dataset.
+
+The SVAR2 and SVAR3 stores left-align the insertion: POS 13 T>TTT becomes POS 12 G>GTT.
+The haplotype is the same, but the insertion's anchor moves from 0-based 12 to 11, so a
+Repeat5p fill repeats the value at 11 instead of 12 (`_exp`). SVAR1 keeps POS 13.
 """
 
 from __future__ import annotations
@@ -29,6 +34,8 @@ from tests.conftest import _SVAR2_REF as _REF  # noqa: E402
 SAMPLES = ["S0", "S1"]
 SIZES = {"chr1": len(_REF)}
 _BASE = {"S0": (100.0, 200.0), "S1": (300.0, 400.0)}
+_UNASSIGNED = {"S0": 7.0, "S1": 9.0}
+BACKENDS = ["svar1", "svar2", "svar3"]
 BED = pl.DataFrame(
     {
         "chrom": ["chr1", "chr1"],
@@ -56,7 +63,7 @@ def _ramps(sample: str) -> dict[str, dict[str, np.ndarray]]:
     return {
         "hap1": {"chr1": b1 + i},
         "hap2": {"chr1": b2 + i},
-        "unassigned": {"chr1": np.full(len(_REF), 7.0, np.float32)},
+        "unassigned": {"chr1": np.full(len(_REF), _UNASSIGNED[sample], np.float32)},
     }
 
 
@@ -192,6 +199,13 @@ def test_hap_layout_on_disk(toy, backend):
     np.testing.assert_array_equal(
         _paint(itv, (1 * 2 + 1) * 2 + 0, 20, 40), np.arange(320, 340, dtype=np.float32)
     )
+    # per-sample rows of the same FigWigs, row r*S + s, by value (S0 7, S1 9)
+    un = open_encoded(root / "intervals" / "unassigned", (2, 2, None))
+    for r, (a, b) in enumerate([(0, 20), (20, 40)]):
+        for s_i, s in enumerate(SAMPLES):
+            np.testing.assert_array_equal(
+                _paint(un, r * 2 + s_i, a, b), np.full(b - a, _UNASSIGNED[s])
+            )
     meta = json.loads((root / "metadata.json").read_text())
     assert meta["format_version"] == "3.1.0"
 
@@ -318,7 +332,7 @@ def test_old_format_dataset_still_opens(toy_src, stores, ref, tmp_path):
     assert len(want) == len(got) == 2  # (haplotypes, tracks)
     for a, b in zip(want, got):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
-    np.testing.assert_array_equal(np.asarray(got[1])[..., :17], 7.0)
+    np.testing.assert_array_equal(np.asarray(got[1])[..., :17], _UNASSIGNED["S0"])
 
 
 def test_hap_dirs_invisible_to_30_scan(toy, monkeypatch):
@@ -344,11 +358,331 @@ def test_hap_dirs_invisible_to_30_scan(toy, monkeypatch):
     assert scan_30 == {"h1", "h2", "unassigned"}
 
 
-def test_hap_track_read_not_wired_yet(toy, ref):
-    """Until the read path lands, an active HAP track refuses instead of serving rows
-    indexed as an annotation track (n_intervals and the Tracks reader both)."""
-    ds = gvl.Dataset.open(toy.svar1, reference=ref).with_tracks("atac")
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_hap_track_refused_off_haplotypes(toy, ref, backend):
+    """Off realigned haplotypes an active HAP track refuses instead of serving rows
+    indexed as a per-sample or annotation track."""
+    ds = gvl.Dataset.open(toy[backend], reference=ref).with_tracks("atac")
     with pytest.raises(NotImplementedError, match="per-haplotype"):
         ds.n_intervals()
-    with pytest.raises(NotImplementedError, match="per-haplotype"):
+    # reference view: Tracks._call_float32
+    with pytest.raises(NotImplementedError, match="realigned onto haplotypes"):
         ds.with_seqs("reference")[0, 0]
+    # haplotypes without realignment: SeqsTracks -> Tracks._call_float32
+    with pytest.raises(NotImplementedError, match="realigned onto haplotypes"):
+        ds.with_seqs("haplotypes").with_settings(realign_tracks=False)[0, 0]
+    # intervals output: Tracks._call_intervals
+    with pytest.raises(NotImplementedError, match="realigned onto haplotypes"):
+        ds.with_seqs("haplotypes").with_settings(realign_tracks=False).with_tracks(
+            "atac", kind="intervals"
+        )[0, 0]
+
+
+# ------------------------------------------------- read side: per-ploid realignment
+
+
+def _exp(backend: str, s: str, p: int, first: int = 100, second: int = 200):
+    """Hand-derived ragged output, region 0 [0, 20), jitter 0, Repeat5p.
+
+    `first`/`second` are the ramp bases on GT ploid 0 / 1 of S0 (swap them for the
+    swapped-haps dataset). Ploid 0 of S0 skips the deleted 0-based 6..8 (len 17);
+    ploid 1 of S0 repeats the insertion anchor's value twice (len 22). The anchor is
+    0-based 12 as written (SVAR1), 11 after the SVAR2/SVAR3 stores' left-alignment.
+    """
+    if s == "S1":
+        return np.r_[300:320] if p == 0 else np.r_[400:420]
+    if p == 0:
+        return np.r_[first : first + 6, first + 9 : first + 20]
+    a = 12 if backend == "svar1" else 11  # SVAR2/SVAR3 stores left-align it
+    b = second
+    return np.r_[b : b + a + 1, b + a, b + a, b + a + 1 : b + 20]
+
+
+def _rows(x) -> list[np.ndarray]:
+    """Rows of a `(b, t, p, l)` track output, C-order over `(b, t, p)`."""
+    if isinstance(x, np.ndarray):
+        return list(x.reshape(-1, x.shape[-1]))
+    off = np.asarray(x.offsets).ravel()
+    data = np.asarray(x.data)
+    return [data[a:b] for a, b in zip(off[:-1].tolist(), off[1:].tolist())]
+
+
+def _hap_view(path, ref, track="atac"):
+    return (
+        gvl.Dataset.open(path, reference=ref)
+        .with_seqs("haplotypes")
+        .with_len("ragged")
+        .with_tracks(track)
+    )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_each_hap_gets_own_signal(toy, ref, backend):
+    ds = _hap_view(toy[backend], ref)
+    for s_i, s in enumerate(SAMPLES):
+        t = ds[0, s_i][1]  # (t=1, p=2, ~l)
+        assert t.shape == (1, 2, None)
+        rows = _rows(t)
+        for p in (0, 1):
+            np.testing.assert_array_equal(
+                rows[p], _exp(backend, s, p).astype(np.float32)
+            )
+    # a batch over both regions and samples: each (q, p) row reads its own window
+    rows = _rows(ds[:, :][1])
+    assert len(rows) == 2 * 2 * 2
+    i = np.arange(40, dtype=np.float32)
+    for q, (r, s_i) in enumerate([(0, 0), (0, 1), (1, 0), (1, 1)]):
+        for p in (0, 1):
+            got = rows[q * 2 + p]
+            if r == 0:
+                want = _exp(backend, SAMPLES[s_i], p).astype(np.float32)
+            else:  # region 1 carries no variants
+                want = _BASE[SAMPLES[s_i]][p] + i[20:40]
+            np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_sample_subset_reads_own_rows(toy, ref, backend):
+    """A sample-subset view still reads hap rows `(r*S + s)*P + p` of the full dataset."""
+    ds = _hap_view(toy[backend], ref).subset_to(samples=["S1"])
+    rows = _rows(ds[0, 0][1])
+    for p in (0, 1):
+        np.testing.assert_array_equal(rows[p], _exp(backend, "S1", p).astype(np.float32))
+
+
+@pytest.mark.parametrize("backend", ["svar1", "svar3"])  # svar2: ragged/variable only
+def test_fixed_length_hap_tracks(toy, ref, backend):
+    """Fixed length 20: the deletion haplotype reads 3 bases past the region end, which
+    the stored window does not cover (0), the same as the per-sample `h1` track."""
+    ds = _hap_view(toy[backend], ref).with_len(20)
+    t = np.asarray(ds[0, 0][1])  # (t=1, p=2, 20)
+    want0 = np.r_[np.r_[100:106, 109:120], 0, 0, 0].astype(np.float32)
+    np.testing.assert_array_equal(t[0, 0], want0)
+    np.testing.assert_array_equal(
+        t[0, 1], _exp(backend, "S0", 1)[:20].astype(np.float32)
+    )
+    h1 = np.asarray(_hap_view(toy[backend], ref, "h1").with_len(20)[0, 0][1])
+    np.testing.assert_array_equal(h1[0, 0], want0)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_swapped_haps_swap_outputs(tmp_path, toy_src, stores, ref, backend):
+    p = tmp_path / "ds.gvl"
+    gvl.write(
+        p,
+        BED,
+        variants=stores[backend],
+        tracks=_toy_tracks(toy_src, haps={"atac": ("hap2", "hap1")}),
+    )
+    rows = _rows(_hap_view(p, ref)[0, 0][1])
+    for ploid in (0, 1):
+        np.testing.assert_array_equal(
+            rows[ploid],
+            _exp(backend, "S0", ploid, first=200, second=100).astype(np.float32),
+        )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_matches_per_sample_oracle(toy, ref, backend):
+    """Ploid p of `atac` equals ploid p of the per-sample oracle track `h{p+1}`."""
+    ols: list = ["ragged", "variable"]
+    if backend != "svar2":
+        ols += [20, 7]
+    for ol in ols:
+        views = {
+            n: gvl.Dataset.open(toy[backend], reference=ref, rng=7)
+            .with_seqs("haplotypes")
+            .with_len(ol)
+            .with_tracks(n)
+            for n in ("atac", "h1", "h2")
+        }
+        cells = [(slice(None), slice(None)), (0, 0), ([1, 0, 1], [0, 1, 1])]
+        for cell in cells:
+            got = {n: _rows(v[cell][1]) for n, v in views.items()}
+            n_rows = len(got["atac"])
+            assert n_rows == len(got["h1"]) and n_rows % 2 == 0
+            for k in range(n_rows):
+                oracle = got["h1" if k % 2 == 0 else "h2"][k]
+                a = np.asarray(got["atac"][k])
+                assert a.shape == oracle.shape, (ol, cell, k)
+                assert np.array_equal(a.view("u1"), np.asarray(oracle).view("u1")), (
+                    ol,
+                    cell,
+                    k,
+                )
+
+
+def test_hap_only_dataset_opens(tmp_path, toy_src, stores, ref):
+    p = tmp_path / "ds.gvl"
+    gvl.write(
+        p,
+        BED,
+        variants=stores["svar1"],
+        tracks=gvl.FigWigs(toy_src.fws, haps={"atac": ("hap1", "hap2")}),
+    )
+    assert gvl.Dataset.open(p).active_tracks == []
+    ds = gvl.Dataset.open(p, reference=ref)
+    assert ds.active_tracks == []
+    t = ds.with_seqs("haplotypes").with_tracks("atac")[0, 0][1]
+    assert t.shape == (1, 2, None)
+    rows = _rows(t)
+    for ploid in (0, 1):
+        np.testing.assert_array_equal(
+            rows[ploid], _exp("svar1", "S0", ploid).astype(np.float32)
+        )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_per_sample_rows_by_value(toy, ref, backend):
+    """Per-sample rows of a mixed `tracks=`+`haps=` FigWigs, realigned: S0 7, S1 9."""
+    ds = _hap_view(toy[backend], ref, "unassigned")
+    for s_i, s in enumerate(SAMPLES):
+        rows = _rows(ds[0, s_i][1])
+        for ploid in (0, 1):
+            got = rows[ploid]
+            assert len(got) == len(_exp(backend, s, ploid))
+            np.testing.assert_array_equal(got, _UNASSIGNED[s])
+
+
+def test_hap_ploidy_mismatch_on_open_raises(toy, ref, tmp_path):
+    p = tmp_path / "ds.gvl"
+    shutil.copytree(toy.svar1, p)
+    m = p / "hap_intervals" / "atac" / "meta.json"
+    meta = json.loads(m.read_text())
+    meta["ploidy"] = 3
+    m.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="ploidy 3.*'atac'|'atac'.*ploidy 3"):
+        gvl.Dataset.open(p, reference=ref)
+
+
+def test_svar2_readbound_track_offsets_length_checked(toy, ref, monkeypatch):
+    """The read-bound FFI rejects a `track_offsets` of the wrong length (ValueError)."""
+    from genvarloader._dataset import _svar2_haps
+
+    real = _svar2_haps.shift_and_realign_tracks_from_svar2_readbound
+
+    def short_offsets(*args, **kw):
+        args = list(args)
+        args[11] = args[11][:-1]  # track_offsets
+        return real(*args, **kw)
+
+    monkeypatch.setattr(
+        _svar2_haps, "shift_and_realign_tracks_from_svar2_readbound", short_offsets
+    )
+    for track in ("atac", "h1"):  # per_hap and per-query
+        with pytest.raises(ValueError, match="track_offsets"):
+            _hap_view(toy.svar2, ref, track)[0, 0]
+
+
+# ------------------------------------- identical haps == per-sample, every fill/mode
+
+
+_FILLS = {
+    "repeat5p": gvl.Repeat5p(),
+    "repeat5p_norm": gvl.Repeat5pNormalized(),
+    "constant": gvl.Constant(-1.0),
+    "flank": gvl.FlankSample(flank_width=2),
+    "interpolate": gvl.Interpolate(order=1),
+}
+
+
+@pytest.fixture(scope="module")
+def written_rich(tmp_path_factory):
+    """The svar3-parity BED/VCF (3 contigs, 3 samples, many indels), max_jitter 3,
+    written per backend with `BigWigs("bw")` and `FigWigs(haps={"hx": ("h1", "h2")})`
+    where h1 == h2 == the bw signal (distinct per base and sample, with gaps)."""
+    from genoray import VCF, SparseVar, SparseVar3, _core
+    from genoray._pipeline_args import FieldSpec, PlanSettings, RegionSpec
+
+    from tests.dataset.test_svar3_dataset import _BED as RBED
+    from tests.dataset.test_svar3_dataset import _MAX_JITTER
+    from tests.dataset.test_svar3_dataset import _REF as RREF
+    from tests.dataset.test_svar3_dataset import _vcf_text as rich_vcf
+
+    d = tmp_path_factory.mktemp("hap_rich")
+    ref = d / "ref.fa"
+    ref.write_text("".join(f">{c}\n{s}\n" for c, s in RREF.items()))
+    subprocess.run(["samtools", "faidx", str(ref)], check=True)
+    vcf = d / "in.vcf"
+    vcf.write_text(rich_vcf())
+    bcf = d / "in.bcf"
+    subprocess.run(
+        ["bcftools", "norm", "-f", str(ref), "-Ob", "-o", str(bcf), str(vcf)],
+        check=True,
+    )
+    subprocess.run(["bcftools", "index", str(bcf)], check=True)
+    samples = ["S0", "S1", "S2"]
+    sizes = {c: len(s) for c, s in RREF.items()}
+    bws, fws = {}, []
+    for i, s in enumerate(samples):
+        sig = {}
+        for ci, (c, seq) in enumerate(RREF.items()):
+            j = np.arange(len(seq))
+            v = (1000 * ci + j + 0.25 * i + 1).astype(np.float32)
+            v[j % 7 == 3] = 0  # gaps
+            sig[c] = v
+        bws[s] = str(write_bw(d / f"{s}.bw", sizes, sig))
+        fws.append(write_fw(d / f"{s}.fw", sizes, {"h1": sig, "h2": sig}, sample=s))
+
+    s1 = d / "store.svar"
+    SparseVar.from_vcf(s1, VCF(bcf), max_mem="64m", overwrite=True)
+    s2 = d / "store.svar2"
+    _core.run_conversion_pipeline(
+        vcf_path=str(bcf),
+        reference_path=str(ref),
+        output_dir=str(s2),
+        regions=RegionSpec(chroms=list(RREF), samples=samples),
+        fields=FieldSpec(),
+        plan=PlanSettings(
+            chunk_size=25_000, max_threads=1, long_allele_capacity=8 * 1024 * 1024
+        ),
+        ploidy=2,
+    )
+    s3 = d / "store.svar3"
+    SparseVar3.from_vcf(s3, bcf, reference=ref, samples=None, overwrite=True)
+    out = {}
+    for backend, store in {"svar1": s1, "svar2": s2, "svar3": s3}.items():
+        p = d / f"{backend}.gvl"
+        gvl.write(
+            p,
+            RBED,
+            variants=store,
+            tracks=[
+                gvl.BigWigs("bw", bws),
+                gvl.FigWigs(fws, haps={"hx": ("h1", "h2")}),
+            ],
+            max_jitter=_MAX_JITTER,
+        )
+        out[backend] = p
+    return out, ref
+
+
+@pytest.mark.parametrize("fill", list(_FILLS))
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_identical_haps_byte_identical_to_per_sample(written_rich, backend, fill):
+    """With h1 == h2 == bw, the HAP track equals the per-sample track byte for byte
+    over every output length, jitter, rc_neg and determinism (svar2: ragged/variable,
+    rc_neg False only). The jitter is at most 3 (max_jitter 3), so the SVAR1 short
+    output panic at jitter 10 (#458) is not reached and nothing is skipped."""
+    from tests.dataset.test_svar3_dataset import _assert_same
+
+    paths, ref = written_rich
+    ols: list = ["ragged", "variable"] + ([] if backend == "svar2" else [50, 7])
+    rcs = [False] if backend == "svar2" else [True, False]
+    for ol in ols:
+        for jitter in (0, 3):
+            for rc_neg in rcs:
+                for det in (True, False):
+                    bw, hx = (
+                        gvl.Dataset.open(paths[backend], reference=ref, rng=1234)
+                        .with_seqs("haplotypes")
+                        .with_settings(jitter=jitter, deterministic=det, rc_neg=rc_neg)
+                        .with_len(ol)
+                        .with_tracks(n)
+                        .with_insertion_fill(_FILLS[fill])
+                        for n in ("bw", "hx")
+                    )
+                    for _ in range(2):  # the second batch draws from an advanced rng
+                        _assert_same(bw[:, :][1], hx[:, :][1])
+                    idx = [1, 9, 11, 14]
+                    _assert_same(bw[idx, [0, 2, 1, 0]][1], hx[idx, [0, 2, 1, 0]][1])

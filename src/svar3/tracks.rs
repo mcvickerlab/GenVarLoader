@@ -163,4 +163,43 @@ mod tests {
             );
         }
     }
+
+    /// Two queries, ploidy 2, four distinct windows: row `k = q * P + p` reads
+    /// window `k`. A `t = hap` regression would give windows 0, 1, 0, 1 and a
+    /// hap-major layout (`t = p * n + q`) 0, 2, 1, 3.
+    #[test]
+    fn per_hap_two_queries_four_windows_svar3() {
+        let tracks: Vec<f32> = (1..=4)
+            .flat_map(|w| (0..4).map(move |i| (10 * w + i) as f32))
+            .collect();
+        for parallel in [false, true] {
+            let regions = array![[0i32, 0, 4], [0, 0, 4]];
+            let windows = array![[0i32, 4, 4], [0, 4, 4]];
+            let haps = array![[0u32, 1], [0, 1]];
+            let shifts = array![[0i32, 0], [0, 0]];
+            let track_offsets = array![0i64, 4, 8, 12, 16];
+            let out_offsets = array![0i64, 4, 8, 12, 16];
+            let params = array![0.0f64];
+            let mut out = vec![0f32; 16];
+            realign_tracks(
+                None,
+                regions.view(),
+                windows.view(),
+                haps.view(),
+                shifts.view(),
+                &tracks,
+                track_offsets.view(),
+                &mut out,
+                out_offsets.view(),
+                params.view(),
+                0,
+                0,
+                None,
+                true,
+                parallel,
+            )
+            .unwrap();
+            assert_eq!(out, tracks, "parallel={parallel}");
+        }
+    }
 }

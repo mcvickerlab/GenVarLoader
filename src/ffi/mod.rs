@@ -1830,13 +1830,28 @@ pub fn shift_and_realign_tracks_from_svar2_readbound<'py>(
     // `tracks` is `.as_slice().expect("tracks must be contiguous (C-order)")`'d inside
     // `tracks::shift_and_realign_tracks_from_svar2` (src/tracks/mod.rs) — a
     // non-contiguous `tracks` (e.g. `tracks[::2]`) panics there. `track_offsets` and
-    // `params` are only ever indexed directly (`track_offsets[query]`, `params[0]`),
-    // which is stride-safe, so neither is gated here.
+    // `params` are only ever indexed directly (`track_offsets[t]` with `t` the query,
+    // or the `(query, hap)` row when `per_hap`; `params[0]`), which is stride-safe,
+    // so neither needs to be contiguous. `track_offsets`' length is checked below.
     require_contiguous_1d(&tracks, "tracks")?;
 
     let tracks_a = tracks.as_array();
     let track_offsets_a = track_offsets.as_array();
     let params_a = params.as_array();
+    // One track window per query, or per (query, hap) row when `per_hap`: the
+    // kernel reads `track_offsets[t + 1]`, so a short array would panic there.
+    let n_t = if per_hap { n_q * ploidy } else { n_q };
+    if track_offsets_a.len() != n_t + 1 {
+        let want = if per_hap {
+            "(n_q * P + 1,)"
+        } else {
+            "(n_q + 1,)"
+        };
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "track_offsets must be {want} (n_q={n_q}, P={ploidy}, per_hap={per_hap}); got {}",
+            track_offsets_a.len()
+        )));
+    }
     // (n_q,) LOCAL query -> GLOBAL batch row map for the FlankSample fill seed;
     // the read-bound path calls this kernel once per contig group, so the local
     // `k / ploidy` index would otherwise diverge from the single fused SVAR1 call
@@ -2844,12 +2859,12 @@ pub fn intervals_and_realign_track_fused(
     v_starts: PyReadonlyArray1<i32>, // (tot_v)
     ilens: PyReadonlyArray1<i32>,    // (tot_v)
     // intervals (reference-coordinate, for this track)
-    offset_idxs: PyReadonlyArray1<i64>, // (b) — per-query index into itv_offsets
+    offset_idxs: PyReadonlyArray1<i64>, // (b), or (b*p) with per_hap — row index into itv_offsets
     itv_starts: PyReadonlyArray1<i32>,  // (n_intervals)
     itv_ends: PyReadonlyArray1<i32>,    // (n_intervals)
     itv_values: PyReadonlyArray1<f32>,  // (n_intervals)
     itv_offsets: PyReadonlyArray1<i64>, // (n_samples*n_regions + 1)
-    track_offsets: PyReadonlyArray1<i64>, // (b+1) — out_offsets for scratch buffer
+    track_offsets: PyReadonlyArray1<i64>, // (b+1), or (b*p+1) with per_hap — scratch window offsets
     // insertion-fill strategy
     params: PyReadonlyArray1<f64>,
     strategy_id: i64,

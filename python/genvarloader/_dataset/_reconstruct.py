@@ -37,7 +37,6 @@ from ._tracks import (
     Tracks,
     TrackType,
     _NewT,
-    _reject_hap_tracks,
 )  # noqa: F401
 
 
@@ -123,6 +122,22 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
         tracks = self.tracks.to_kind(kind[1])
         return cast(HapsTracks[_NewH, _NewT], replace(self, haps=haps, tracks=tracks))
 
+    def _track_rows(
+        self,
+        tracktype: TrackType,
+        idx: NDArray[np.integer],
+        r_idx: NDArray[np.integer],
+    ) -> NDArray[np.intp]:
+        """Stored rows a track is read at: ``(b,)``, or ``(b * P,)`` in ``(q, p)`` C-order for a HAP track."""
+        if tracktype is TrackType.SAMPLE:
+            return np.asarray(idx, np.intp)
+        if tracktype is TrackType.ANNOT:
+            return np.asarray(r_idx, np.intp)
+        if tracktype is TrackType.HAP:
+            P = self.haps.stored_ploidy
+            return (np.asarray(idx, np.intp)[:, None] * P + np.arange(P)).ravel()
+        assert_never(tracktype)
+
     def _interval_spans(
         self,
         idx: NDArray[np.integer],
@@ -131,23 +146,31 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
     ) -> NDArray[np.int64]:
         """``(b,)`` span from each query's start to its last stored interval's end.
 
-        Taken over every active track; 0 for a query with no intervals. Interval ends are sorted within a row, so its last end is the row's maximum.
+        Taken over every active track (and, for a HAP track, every haplotype row of
+        the query); 0 for a query with no intervals. Interval ends are sorted within
+        a row, so its last end is the row's maximum.
         """
         starts = np.asarray(starts, np.int64)
-        out = np.zeros(len(idx), np.int64)
+        b = len(idx)
+        out = np.zeros(b, np.int64)
+        if b == 0:
+            return out
         for name, tracktype in self.tracks.active_tracks.items():
-            itvs, o_idx = gather_rows(
-                self.tracks.intervals[name],
-                np.asarray(idx if tracktype is TrackType.SAMPLE else r_idx, np.intp),
-            )
+            rows = self._track_rows(tracktype, idx, r_idx)
+            itvs, o_idx = gather_rows(self.tracks.intervals[name], rows)
             ends = np.asarray(itvs.ends.data)
             if len(ends) == 0:
                 continue
             offsets = np.asarray(itvs.ends.offsets, np.int64)
             hi = offsets[o_idx + 1]
             has = hi > offsets[o_idx]
-            span = ends[np.maximum(hi - 1, 0)].astype(np.int64) - starts
-            np.maximum(out, np.where(has, span, 0), out=out)
+            # (b * rows_per_query,) last end per row, 0 for an empty row
+            last = np.where(has, ends[np.maximum(hi - 1, 0)].astype(np.int64), 0)
+            # a HAP track has P rows per query: the query's span is their maximum
+            last = last.reshape(b, -1)
+            has_q = has.reshape(b, -1).any(1)
+            span = np.where(has_q, last.max(1) - starts, 0)
+            np.maximum(out, span, out=out)
         return out
 
     def __call__(
@@ -171,8 +194,6 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
         :meth:`Haps.check_track_realign_support` and
         :meth:`Haps.track_realigner`.
         """
-        # per-haplotype tracks need the per-ploid read path, not this per-sample one
-        _reject_hap_tracks(self.tracks.active_tracks)
         ragged_tracks = issubclass(self.tracks.kind, RaggedTracks)
         self.haps.check_track_realign_support(
             output_length=output_length,
@@ -267,9 +288,11 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
             for track_ofst, (name, tracktype) in enumerate(
                 self.tracks.active_tracks.items()
             ):
+                # A HAP track is read at one row per (query, hap), each realigned
+                # along its own haplotype; SAMPLE/ANNOT tracks at one row per query.
                 intervals, o_idx = gather_rows(
                     self.tracks.intervals[name],
-                    idx if tracktype is TrackType.SAMPLE else r_idx,
+                    self._track_rows(tracktype, idx, r_idx),
                 )
                 realigner.fill(
                     out=out[track_ofst * n_per_track : (track_ofst + 1) * n_per_track],
@@ -277,6 +300,7 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
                     intervals=intervals,
                     params=strat_params[track_ofst],
                     strategy_id=int(strat_ids[track_ofst]),
+                    per_hap=tracktype is TrackType.HAP,
                 )
 
             # Filled track-major above; offsets/shape are (b t p l). Each query's
@@ -297,6 +321,7 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
             tracks = _Flat.from_offsets(out, out_shape, out_offsets)
 
         else:
+            # refuses active HAP tracks (served only as realigned float tracks)
             tracks = self.tracks._call_intervals(idx)
 
         tracks = cast(_T, tracks)
