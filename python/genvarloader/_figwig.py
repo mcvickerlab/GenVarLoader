@@ -90,6 +90,13 @@ def _to_f32_exact(values: NDArray, track: str) -> NDArray[np.float32]:
     )
 
 
+_FIGWIG_MAX_DENSE_BYTES = 1 << 33
+"""Largest dense `FigWigReader.read` output figwig allows without `out=` (8 GiB).
+
+figwig 0.3.2 raises past this (`figwig.figwig._MAX_DENSE_BYTES`, private, so mirrored
+here); `FigWigs._write_tracks` splits its reads to stay under it."""
+
+
 class _LegacyAppender:
     """Append interval chunks to a legacy (unencoded) track directory.
 
@@ -103,10 +110,13 @@ class _LegacyAppender:
 
     def __init__(self, out_dir: Path) -> None:
         self.out_dir = Path(out_dir)
-        self._files = {
-            name: open(self.out_dir / f"{name}.npy", "wb")
-            for name in ("starts", "ends", "values")
-        }
+        self._files = {}
+        try:
+            for name in ("starts", "ends", "values"):
+                self._files[name] = open(self.out_dir / f"{name}.npy", "wb")
+        except BaseException:
+            self.abort()
+            raise
         self._counts: list[NDArray[np.int64]] = []
 
     def append(
@@ -395,13 +405,21 @@ class FigWigs:
             for f in sorted({f for f, _ in groups})
         }
 
+        # Budget per base of a chunk: the float32 output buffers plus the largest dense
+        # figwig read (one (file, dtype) group, every track it serves, native dtype).
+        read_bpb = max(len(groups[k]) * k[1].itemsize for k in group_keys)
         bytes_per_base = (
             n_samples
             * (len(names) + (self.hap_ploidy or 0) * len(self.hap_names))
             * np.dtype(np.float32).itemsize
+            + read_bpb
         )
-        appenders = {name: _LegacyAppender(dirs[name]) for name in names}
+        # each single read also stays under figwig's own dense-output limit
+        read_cap = max(1, min(max_mem, _FIGWIG_MAX_DENSE_BYTES))
+        appenders: dict[str, _LegacyAppender] = {}
         try:
+            for name in names:
+                appenders[name] = _LegacyAppender(dirs[name])
             for sl in _chunks(widths, bytes_per_base, max_mem):
                 c_chroms, c_starts, c_widths = chroms[sl], starts[sl], widths[sl]
                 n_reg = len(c_widths)
@@ -410,27 +428,33 @@ class FigWigs:
                 for w in np.unique(c_widths).tolist():
                     if w <= 0:
                         continue
-                    sel = np.flatnonzero(c_widths == w)
-                    # figwig rejects windows that start before 0: read from 0, shift right
-                    rd_starts = np.maximum(c_starts[sel], 0)
-                    pads = rd_starts - c_starts[sel]
+                    sel_w = np.flatnonzero(c_widths == w)
                     pos = np.arange(w)
                     for key in group_keys:
+                        f, dt = key
                         slots = groups[key]
-                        t_idx = list(slots)
-                        arr = readers[key[0]].read(
-                            c_chroms[sel], rd_starts, w, tracks=t_idx
-                        )
-                        arr = np.asarray(arr).reshape(len(sel), len(t_idx), w)
-                        for j in np.flatnonzero(pads).tolist():
-                            p = int(min(pads[j], w))
-                            arr[j, :, p:] = arr[j, :, : w - p].copy()
-                            arr[j, :, :p] = 0
-                        for k, t in enumerate(t_idx):
-                            for name, s_i in slots[t]:
-                                vals = _to_f32_exact(arr[:, k], name)
-                                rows = sel * n_samples + s_i
-                                bufs[name][row_off[rows][:, None] + pos] = vals
+                        t_all = list(slots)
+                        per_track = w * dt.itemsize
+                        tb = int(min(len(t_all), max(1, read_cap // per_track)))
+                        for t0 in range(0, len(t_all), tb):
+                            t_idx = t_all[t0 : t0 + tb]
+                            rb = max(1, read_cap // (per_track * len(t_idx)))
+                            for r0 in range(0, len(sel_w), rb):
+                                sel = sel_w[r0 : r0 + rb]
+                                self._read_into(
+                                    bufs,
+                                    readers[f],
+                                    f,
+                                    slots,
+                                    t_idx,
+                                    c_chroms[sel],
+                                    c_starts[sel],
+                                    w,
+                                    sel * n_samples,
+                                    row_off,
+                                    pos,
+                                    samples,
+                                )
                 regions = np.zeros((n_reg * n_samples, 3), np.int32)
                 regions[:, 1] = np.repeat(c_starts, n_samples)
                 regions[:, 2] = np.repeat(c_starts + c_widths, n_samples)
@@ -449,6 +473,47 @@ class FigWigs:
         for name in names:
             appenders[name].close()
             encode_track_dir(dirs[name])
+
+    def _read_into(
+        self,
+        bufs: dict[str, NDArray[np.float32]],
+        reader,
+        file_idx: int,
+        slots: dict[int, list[tuple[str, int]]],
+        t_idx: list[int],
+        chroms: NDArray[np.str_],
+        starts: NDArray[np.int64],
+        w: int,
+        row_base: NDArray[np.int64],
+        row_off: NDArray[np.int64],
+        pos: NDArray[np.int64],
+        samples: list[str],
+    ) -> None:
+        """Read one dense figwig block and scatter it into the float32 row buffers.
+
+        Windows `[starts[j], starts[j] + w)` on `chroms[j]` of tracks `t_idx`; row `j`
+        of sample `s_i` lands at buffer row `row_base[j] + s_i`.
+        """
+        # figwig rejects windows that start before 0: read from 0, shift right
+        rd_starts = np.maximum(starts, 0)
+        pads = rd_starts - starts
+        arr = reader.read(chroms, rd_starts, w, tracks=t_idx)
+        arr = np.asarray(arr).reshape(len(starts), len(t_idx), w)
+        for j in np.flatnonzero(pads).tolist():
+            p = int(min(pads[j], w))
+            arr[j, :, p:] = arr[j, :, : w - p].copy()
+            arr[j, :, :p] = 0
+        for k, t in enumerate(t_idx):
+            for name, s_i in slots[t]:
+                try:
+                    vals = _to_f32_exact(arr[:, k], name)
+                except ValueError as e:
+                    raise ValueError(
+                        f"{e} (file {str(self.paths[file_idx])!r}, track index {t},"
+                        f" sample {samples[s_i]!r})"
+                    ) from e
+                rows = row_base + s_i
+                bufs[name][row_off[rows][:, None] + pos] = vals
 
     @classmethod
     def from_table(

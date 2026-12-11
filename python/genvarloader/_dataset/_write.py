@@ -1923,8 +1923,9 @@ def _write_source(
     """Write every track of one source under dataset ``root``.
 
     With ``atomic``, each track directory is built in a private temp dir and published
-    by :func:`atomic_dir` (a multi-track source's directories publish together, after
-    every one is written); otherwise they are written in place.
+    by :func:`atomic_dir`. A multi-track source's directories are published only after
+    every one is written, one ``os.replace`` each: each is atomic, the set is not.
+    Otherwise they are written in place.
     """
     from .._types import is_multi_track
 

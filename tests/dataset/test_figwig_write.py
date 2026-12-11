@@ -1,9 +1,12 @@
 """`gvl.FigWigs` through `gvl.write` and `gvl.update` (the `MultiTrackSource` path).
 
 The parity fixture reuses the SVAR3 parity BED and VCF: mixed widths, three contigs,
-`-` strands, and regions that run past chr2's end (and before 0) once jitter is
-applied. Every sample gets the same per-base signal in a figwig file and in a bigWig,
-so the decoded `bw` and `fw` tracks must be byte-identical.
+`-` strands, and regions that run past each contig's end (and before 0) once
+`max_jitter` (3 and 10) is applied. Every sample gets the same per-base signal in a
+figwig file and in a bigWig, so the decoded `bw` and `fw` tracks must be
+byte-identical, including at read-time jitter that reaches those padded edges (the
+on-disk track directories differ in layout). The first and last three bases of every
+contig are nonzero, so a wrong left zero-fill or past-end value shows.
 """
 
 from __future__ import annotations
@@ -39,6 +42,8 @@ def _signal(i: int, ci: int, n: int) -> np.ndarray:
     v = (1000 * ci + j + 0.25 * i + 1).astype(np.float32)
     v[j % 7 == 0] = 0
     v[20:30] = 7.0
+    v[:3] = [11.0, 12.0, 13.0]  # contig edges nonzero: the padded windows read them
+    v[-3:] = [21.0, 22.0, 23.0]
     return v
 
 
@@ -110,20 +115,22 @@ def c3_files(tmp_path_factory) -> tuple[list[Path], dict[str, str]]:
     return fws, bws
 
 
-@pytest.fixture(scope="module")
-def written(src, svar1, c3_files, tmp_path_factory) -> Path:
+@pytest.fixture(scope="module", params=[_MAX_JITTER, 10], ids=lambda m: f"mj{m}")
+def written(request, src, svar1, c3_files, tmp_path_factory) -> tuple[Path, int]:
+    """BigWigs `bw` and FigWigs `fw` of the same signal, at max_jitter 3 and 10."""
     from genoray import SparseVar
 
     fws, bws = c3_files
+    max_jitter = request.param
     p = tmp_path_factory.mktemp("fw_written") / "ds.gvl"
     gvl.write(
         p,
         _BED,
         variants=SparseVar(svar1),
         tracks=[gvl.BigWigs("bw", bws), gvl.FigWigs(fws, tracks={"fw": "total"})],
-        max_jitter=_MAX_JITTER,
+        max_jitter=max_jitter,
     )
-    return p
+    return p, max_jitter
 
 
 @pytest.fixture(scope="module")
@@ -153,11 +160,21 @@ def written_cnt(c3_files, tmp_path_factory) -> Path:
     return p
 
 
-def _ds(path: Path, ref: Path, view: str | None, output_length):
+def _ds(
+    path: Path,
+    ref: Path,
+    view: str | None,
+    output_length,
+    jitter: int = 0,
+    deterministic: bool = True,
+):
     ds = gvl.Dataset.open(path, reference=ref, rng=1234)
     if view is None:
-        return ds.with_seqs(None).with_len(output_length)
-    return _configure(ds, output_length, 0, True, True)
+        ds = ds.with_seqs(None).with_settings(
+            jitter=jitter, deterministic=deterministic
+        )
+        return ds.with_len(output_length)
+    return _configure(ds, output_length, jitter, deterministic, True)
 
 
 def _tree(root: Path) -> dict[str, bytes]:
@@ -183,15 +200,61 @@ def _write_tracks_only(p: Path, fw, **kw) -> Path:
 # ---------------------------------------------------------------- tests
 
 
+@pytest.mark.parametrize("deterministic", [True, False])
+@pytest.mark.parametrize("at_max_jitter", [False, True], ids=["jit0", "jitmax"])
 @pytest.mark.parametrize("view", ["haplotypes", None])
 @pytest.mark.parametrize("output_length", ["ragged", "variable", 50, 7])
-def test_bigwig_figwig_parity(written, ref, view, output_length):
-    a = _ds(written, ref, view, output_length).with_tracks("bw")[:, :]
-    b = _ds(written, ref, view, output_length).with_tracks("fw")[:, :]
-    ta, tb = (a, b) if view is None else (a[1], b[1])
-    _assert_same(ta, tb)
-    data = tb if isinstance(tb, np.ndarray) else tb.data
-    assert np.any(np.asarray(data) != 0), "the parity check compared all-zero tracks"
+def test_bigwig_figwig_parity(
+    written, ref, view, output_length, at_max_jitter, deterministic
+):
+    path, max_jitter = written
+    jitter = max_jitter if at_max_jitter else 0
+    if (
+        view == "haplotypes"
+        and deterministic
+        and isinstance(output_length, int)
+        and output_length < jitter
+    ):
+        # Pre-existing, track-independent: SVAR1 haplotype reconstruction panics
+        # ("range end index 10 out of range for slice of length 7",
+        # src/reconstruct/mod.rs:95) for with_len(L < jitter), deterministic.
+        pytest.skip("haplotype reconstruction panics for output_length < jitter")
+    da = _ds(path, ref, view, output_length, jitter, deterministic).with_tracks("bw")
+    db = _ds(path, ref, view, output_length, jitter, deterministic).with_tracks("fw")
+    # Two batches: the second draws from an advanced RNG on both sides.
+    for _ in range(2):
+        a, b = da[:, :], db[:, :]
+        ta, tb = (a, b) if view is None else (a[1], b[1])
+        _assert_same(ta, tb)
+        data = tb if isinstance(tb, np.ndarray) else tb.data
+        assert np.any(np.asarray(data) != 0), "parity compared all-zero tracks"
+
+
+def test_parity_reads_padded_edges(written, ref):
+    """Random max-jitter windows reach before 0 and past the contig end; fw == bw."""
+    path, max_jitter = written
+
+    def ds(track: str):
+        d = gvl.Dataset.open(path, reference=ref, rng=11).with_seqs(None)
+        d = d.with_settings(jitter=max_jitter, rc_neg=False).with_len("ragged")
+        return d.with_tracks(track)
+
+    da, db = ds("bw"), ds("fw")
+    regions = list(db.regions.iter_rows(named=True))
+    left = right = 0
+    for _ in range(30):
+        a, b = da[:, :], db[:, :]
+        _assert_same(a, b)
+        for r, row in enumerate(regions):
+            v = np.asarray(b[r, 0]).ravel()
+            # window starts before 0: zero-filled pad, then the contig's first base
+            if row["chromStart"] == 0 and v[0] == 0 and 11.0 in v[1 : max_jitter + 1]:
+                left += 1
+            # window ends past the contig end: last base 23.0, then zeros
+            if row["chromEnd"] >= SIZES[row["chrom"]] - 1 and 23.0 in v[:-1]:
+                if v[-1] == 0:
+                    right += 1
+    assert left > 0 and right > 0, (left, right)
 
 
 def test_three_tracks_one_source(written_multi):
@@ -278,9 +341,42 @@ def test_inexact_int_raises(tmp_path):
 def test_inexact_float64_raises(tmp_path):
     v = np.zeros(100, np.float64)
     v[10] = 0.1
-    fw = gvl.FigWigs([_single_fw(tmp_path, v, "float64")], tracks=["t"])
-    with pytest.raises(ValueError, match="cannot be cast exactly"):
+    p = _single_fw(tmp_path, v, "float64")
+    fw = gvl.FigWigs([p], tracks=["t"])
+    with pytest.raises(ValueError, match="cannot be cast exactly") as e:
         gvl.write(tmp_path / "ds.gvl", _SMALL_BED, tracks=fw)
+    # the error names the file and the sample, not only the track
+    assert str(p) in str(e.value) and "'S0'" in str(e.value)
+
+
+def test_reads_split_under_figwig_dense_limit(tmp_path, c3_files, monkeypatch):
+    """A large max_mem still writes when figwig's dense-read limit is small.
+
+    figwig 0.3.2 refuses a dense read over its limit (8 GiB); a multi-sample file serves
+    every sample in one read, so the writer must split reads to stay under it. The
+    limit is scaled down to 2 KiB here (in figwig and in gvl's mirror of it).
+    """
+    import figwig.figwig as ff
+
+    import genvarloader._figwig as gfw
+
+    fws, _ = c3_files
+    multi = write_fw(
+        tmp_path / "multi.fw",
+        SIZES,
+        {f"{s}.total": _signals(i)["total"] for i, s in enumerate(SAMPLES)},
+        sample=None,
+        extra={f"{s}.total": {"sample": s, "track": "total"} for s in SAMPLES},
+    )
+    a = _write_tracks_only(tmp_path / "a.gvl", gvl.FigWigs(fws, tracks=["total"]))
+    monkeypatch.setattr(ff, "_MAX_DENSE_BYTES", 2048)
+    monkeypatch.setattr(gfw, "_FIGWIG_MAX_DENSE_BYTES", 2048, raising=False)
+    b = _write_tracks_only(
+        tmp_path / "b.gvl",
+        gvl.FigWigs([multi], tracks=["total"], name_attr="track"),
+        max_mem=10**9,
+    )
+    _assert_intervals_identical(a, b)
 
 
 def test_name_collision_across_sources_raises(tmp_path, c3_files):

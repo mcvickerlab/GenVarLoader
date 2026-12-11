@@ -201,7 +201,7 @@ gvl.update(
 Adds tracks to an **existing** on-disk GVL dataset without rewriting it from scratch.
 
 - `dataset`: path to a dataset directory, or an opened `Dataset` (its `.path` is used). A live dataset can be read during `update`; it will not observe the new track until reopened.
-- `tracks`: per-sample `BigWigs`, `Table` or `FigWigs` sources (a `FigWigs` adds one track per name, all published together). The track's sample set must match the dataset's **exactly** (no missing, no extra); samples are reordered to dataset order automatically. Written to `<path>/intervals/<track>/`.
+- `tracks`: per-sample `BigWigs`, `Table` or `FigWigs` sources (a `FigWigs` adds one track per name; each track dir is atomic and none is published until all are written, but the set is not atomic: a crash between publishes can leave some, so re-run with `overwrite=True`). The track's sample set must match the dataset's **exactly** (no missing, no extra); samples are reordered to dataset order automatically. Written to `<path>/intervals/<track>/`.
 - `annot_tracks`: sample-independent sources, identical to `gvl.write`'s `annot_tracks` (path to interval table, path to bigWig, or polars DataFrame/LazyFrame with BED-like columns). Written to `<path>/annot_intervals/<name>/`.
 - `overwrite=True`: replace a same-named existing track; `False` (default) raises `FileExistsError` if the name already exists.
 - `max_mem`: approximate memory budget, divided across concurrently-running categories.
