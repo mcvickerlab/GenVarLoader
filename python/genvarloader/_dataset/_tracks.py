@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import enum
 import itertools
+import json
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -207,7 +208,20 @@ def _ragged_stack_tracks(tracks: "list[Ragged]") -> "Ragged":
 
 class TrackType(enum.Enum):
     SAMPLE = enum.auto()
+    """Per-sample track, ``intervals/<name>/``: row ``r * S + s``."""
     ANNOT = enum.auto()
+    """Sample-independent track, ``annot_intervals/<name>/``: row ``r``."""
+    HAP = enum.auto()
+    """Per-haplotype track, ``hap_intervals/<name>/``: row ``(r * S + s) * P + p``."""
+
+
+def _reject_hap_tracks(active_tracks: Mapping[str, TrackType]) -> None:
+    """Refuse to read an active HAP track as if it were a per-sample or annotation track."""
+    if hap := [n for n, t in active_tracks.items() if t is TrackType.HAP]:
+        raise NotImplementedError(
+            f"Reading per-haplotype tracks {hap} is not supported here: they are served"
+            " only on realigned haplotypes."
+        )
 
 
 _T = TypeVar("_T", RaggedTracks, RaggedIntervals)
@@ -225,6 +239,8 @@ class Tracks(Reconstructor[_T]):
     n_samples: int
     insertion_fill: dict[str, InsertionFill] = field(default_factory=dict)
     """Per-track insertion fill strategy. Defaults to Repeat5p for every active track."""
+    hap_ploidy: dict[str, int] = field(default_factory=dict)
+    """Ploidy of each per-haplotype (:attr:`TrackType.HAP`) track."""
 
     def with_tracks(self, tracks: str | Iterable[str] | None) -> Tracks:
         if tracks is None:
@@ -269,6 +285,7 @@ class Tracks(Reconstructor[_T]):
     ) -> Tracks[_T]:
         strack_dir = path / "intervals"
         atrack_dir = path / "annot_intervals"
+        htrack_dir = path / "hap_intervals"
 
         def _is_track_dir(p: Path) -> bool:
             return (
@@ -278,34 +295,40 @@ class Tracks(Reconstructor[_T]):
                 and not p.name.endswith(".lock")
             )
 
-        available_tracks: list[str] = []
-        if strack_dir.exists():
-            for p in strack_dir.iterdir():
-                if not _is_track_dir(p):
-                    continue
-                if len(list(p.iterdir())) == 0:
-                    p.rmdir()
-                else:
-                    available_tracks.append(p.name)
-            available_tracks.sort()
+        def _scan(d: Path) -> list[str]:
+            names: list[str] = []
+            if d.exists():
+                for p in d.iterdir():
+                    if not _is_track_dir(p):
+                        continue
+                    if len(list(p.iterdir())) == 0:
+                        p.rmdir()
+                    else:
+                        names.append(p.name)
+            return sorted(names)
 
-        available_annots: list[str] = []
-        if atrack_dir.exists():
-            for p in atrack_dir.iterdir():
-                if not _is_track_dir(p):
-                    continue
-                if len(list(p.iterdir())) == 0:
-                    p.rmdir()
-                else:
-                    available_annots.append(p.name)
-            available_annots.sort()
+        available_tracks = _scan(strack_dir)
+        available_annots = _scan(atrack_dir)
+        available_haps = _scan(htrack_dir)
 
-        if name_clash := set(available_tracks) & set(available_annots):
+        kinds = (
+            ("sample", available_tracks),
+            ("annotation", available_annots),
+            ("per-haplotype", available_haps),
+        )
+        name_clash = {
+            n: [k for k, names in kinds if n in names]
+            for n in {*available_tracks, *available_annots, *available_haps}
+        }
+        if name_clash := {n: ks for n, ks in name_clash.items() if len(ks) > 1}:
             raise ValueError(
-                f"Found sample and annotation tracks with the same name: {name_clash}"
+                "Found tracks of different kinds with the same name: "
+                + ", ".join(
+                    f"{n!r} ({' and '.join(ks)})" for n, ks in name_clash.items()
+                )
             )
 
-        intervals: dict[str, TrackIntervals] | None = {}
+        intervals: dict[str, TrackIntervals] = {}
 
         for track in available_tracks:
             intervals[track] = cls._open_intervals(
@@ -315,9 +338,19 @@ class Tracks(Reconstructor[_T]):
         for track in available_annots:
             intervals[track] = cls._open_intervals(atrack_dir / track, n_regions, 0)
 
-        all_tracks = dict(
-            zip(available_tracks, itertools.repeat(TrackType.SAMPLE))
-        ) | dict(zip(available_annots, itertools.repeat(TrackType.ANNOT)))
+        hap_ploidy: dict[str, int] = {}
+        for track in available_haps:
+            meta = json.loads((htrack_dir / track / "meta.json").read_text())
+            hap_ploidy[track] = int(meta["ploidy"])
+            intervals[track] = cls._open_intervals(
+                htrack_dir / track, n_regions, n_samples * hap_ploidy[track]
+            )
+
+        all_tracks = (
+            dict(zip(available_tracks, itertools.repeat(TrackType.SAMPLE)))
+            | dict(zip(available_annots, itertools.repeat(TrackType.ANNOT)))
+            | dict(zip(available_haps, itertools.repeat(TrackType.HAP)))
+        )
 
         insertion_fill = {name: Repeat5p() for name in all_tracks}
         return cls(
@@ -328,6 +361,7 @@ class Tracks(Reconstructor[_T]):
             n_regions,
             n_samples,
             insertion_fill,
+            hap_ploidy,
         )
 
     @staticmethod
@@ -387,6 +421,7 @@ class Tracks(Reconstructor[_T]):
         splice_plan: SplicePlan | None = None,
         to_rc: "NDArray[np.bool_] | None" = None,
     ) -> RaggedTracks:
+        _reject_hap_tracks(self.active_tracks)
         batch_size = len(idx)
 
         if isinstance(output_length, int):
@@ -511,6 +546,7 @@ class Tracks(Reconstructor[_T]):
     def _call_intervals(
         self, idx: NDArray[np.integer], flat: bool = False
     ) -> RaggedIntervals | FlatIntervals:
+        _reject_hap_tracks(self.active_tracks)
         r_idx, s_idx = np.unravel_index(idx, (self.n_regions, self.n_samples))
 
         if flat:

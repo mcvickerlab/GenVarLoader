@@ -12,6 +12,7 @@ from genvarloader._dataset._track_codec import (
     is_encoded,
     load_track_arrays,
 )
+from genvarloader._dataset._write import DATASET_FORMAT_VERSION
 from genvarloader._ragged import INTERVAL_DTYPE
 
 
@@ -77,10 +78,9 @@ def test_round_trip_byte_identical(track_dataset_path, reference):
     assert is_encoded(track_dir)
     assert not (track_dir / "starts.npy").exists()
     assert not (track_dir / "intervals.npy").exists()
-    assert (
-        json.loads((track_dataset_path / "metadata.json").read_text())["format_version"]
-        == "3.0.0"
-    )
+    assert json.loads((track_dataset_path / "metadata.json").read_text())[
+        "format_version"
+    ] == str(DATASET_FORMAT_VERSION)
 
     after = gvl.Dataset.open(track_dataset_path, reference=reference)
     np.testing.assert_array_equal(_read_track_values(after), before)
@@ -108,10 +108,9 @@ def test_resumable_after_interrupt_before_metadata_bump(track_dataset_path):
     assert (track_dir / "intervals.npy").exists()  # AoS still present
 
     gvl.migrate(track_dataset_path)  # completes the migration
-    assert (
-        json.loads((track_dataset_path / "metadata.json").read_text())["format_version"]
-        == "3.0.0"
-    )
+    assert json.loads((track_dataset_path / "metadata.json").read_text())[
+        "format_version"
+    ] == str(DATASET_FORMAT_VERSION)
     assert not (track_dir / "intervals.npy").exists()
 
 

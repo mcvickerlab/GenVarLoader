@@ -56,10 +56,14 @@ from ._svar_link import SvarLink
 from ._utils import bed_to_regions, regions_to_bed
 
 
-DATASET_FORMAT_VERSION = SemanticVersion.parse("3.0.0")
+DATASET_FORMAT_VERSION = SemanticVersion.parse("3.1.0")
 """On-disk layout version for a gvl.write dataset directory. Bump MAJOR when older
 genvarloader can no longer read what new code writes (3.0: compact track encoding,
-see ``_track_codec``)."""
+see ``_track_codec``). 3.1 adds per-haplotype tracks under ``hap_intervals/``, which
+3.0 readers ignore (they scan only ``intervals/`` and ``annot_intervals/``)."""
+
+_TRACK_KIND_DIRS = ("intervals", "annot_intervals", "hap_intervals")
+"""Dataset subdirectories of per-sample, annotation and per-haplotype tracks."""
 
 MIN_READABLE_FORMAT_MAJOR = 2
 """Oldest format major this genvarloader still reads without migration (format 2
@@ -152,7 +156,10 @@ def write(
         tracks: An :class:`IntervalTrack` (e.g. :class:`BigWigs`, :class:`Table`), a
             :class:`FigWigs` (one source of several tracks), or a sequence of them. Every
             track name must be unique across all sources (a :class:`FigWigs` contributes
-            each of its ``names``); each track is written to ``<path>/intervals/<name>/``.
+            each of its ``names`` and ``hap_names``); each track is written to
+            ``<path>/intervals/<name>/``, and each per-haplotype track (``FigWigs(haps=...)``)
+            to ``<path>/hap_intervals/<name>/``. Per-haplotype tracks need ``variants`` of
+            the same ploidy (a :class:`ValueError` is raised otherwise).
         annot_tracks: Sample-independent annotation tracks, as a mapping of track name to source.
             Each source is a path to an interval table, a path to a bigWig, or a polars
             DataFrame/LazyFrame interpreted as a BED-like interval table (columns ``chrom``,
@@ -225,6 +232,8 @@ def write(
                 raise ValueError(
                     f"Duplicate track names: {names}. Each track must have a unique `name`."
                 )
+            if variants is None:
+                _check_hap_ploidy(tracks, None)
 
         logger.info(f"Writing dataset to {path}")
 
@@ -275,6 +284,9 @@ def write(
 
                 if available_samples is None:
                     available_samples = set(variants.available_samples)
+
+                if tracks is not None:
+                    _check_hap_ploidy(tracks, variants.ploidy)
 
                 # Eagerly load the variant index so max_mem accounting is honest.
                 # VCF and PGEN both support lazy-index construction; without this,
@@ -452,16 +464,25 @@ def update(
         tracks: Per-sample :class:`IntervalTrack` source(s) (:class:`BigWigs`, :class:`Table`)
             and/or :class:`FigWigs` sources, each track written to
             ``<path>/intervals/<name>/`` (a :class:`FigWigs` writes one directory per name in
-            its ``names``). A source's sample set must match the dataset's exactly (no
-            missing, no extra); samples are reordered to the dataset order automatically.
+            its ``names``, and one per name in its ``hap_names`` under
+            ``<path>/hap_intervals/``). A source's sample set must match the dataset's
+            exactly (no missing, no extra); samples are reordered to the dataset order
+            automatically. Per-haplotype tracks need the dataset's genotypes to have the
+            same ploidy; adding one stamps format version 3.1.
         annot_tracks: Sample-independent sources, identical to :func:`write`'s ``annot_tracks``, written
             to ``<path>/annot_intervals/<name>/``.
         overwrite: Replace a track of the same name if present; otherwise adding a duplicate name
             raises ``FileExistsError``.
         max_mem: Approximate memory budget, divided across concurrently-running categories.
+
+    Raises:
+        ValueError: before anything is written, if a new name already exists as another
+            kind of track (per-sample, annotation or per-haplotype), or a per-haplotype
+            track's ploidy does not match the dataset's.
     """
     warnings.simplefilter("ignore", RuntimeWarning)
     try:
+        from .._types import is_multi_track
         from ._impl import Dataset
 
         path = Path(dataset.path if isinstance(dataset, Dataset) else dataset)
@@ -499,6 +520,27 @@ def update(
                     " the dataset's. "
                     f"missing={missing or '{}'} extra={extra or '{}'}"
                 )
+
+        _check_hap_ploidy(_tracks, meta.ploidy)
+
+        # a name is one kind of track: refuse one that exists under another kind's dir
+        new_kind = {
+            n: d.parent.name
+            for tr in _tracks
+            for n, d in _source_dirs(path, tr).items()
+        } | {n: "annot_intervals" for n in (annot_tracks or {})}
+        clashes = [
+            f"{n!r} ({kind}/) already exists as {other}/{n}"
+            for n, kind in new_kind.items()
+            for other in _TRACK_KIND_DIRS
+            if other != kind and (path / other / n).is_dir()
+        ]
+        if clashes:
+            raise ValueError(
+                "track names must be unique across per-sample, annotation and"
+                f" per-haplotype tracks: {'; '.join(clashes)}."
+            )
+        wrote_hap = any(is_multi_track(tr) and tr.hap_names for tr in _tracks)
 
         bed = regions_to_bed(np.load(path / "regions.npy"), contigs)
         sample_bed = bed.select("chrom", "chromStart", "chromEnd")
@@ -544,8 +586,10 @@ def update(
         if jobs and (
             meta.format_version is None
             or meta.format_version.major < DATASET_FORMAT_VERSION.major
+            or (wrote_hap and meta.format_version < DATASET_FORMAT_VERSION)
         ):
-            # new tracks are written encoded: stop older readers from opening it
+            # new tracks are written encoded: stop older readers from opening it.
+            # A per-haplotype track needs format 3.1 (older 3.x readers ignore it).
             meta.format_version = DATASET_FORMAT_VERSION
             tmp_meta = path / "metadata.json.tmp"
             tmp_meta.write_text(meta.model_dump_json())
@@ -1906,8 +1950,59 @@ def _source_names(tr: "IntervalTrack | MultiTrackSource") -> list[str]:
 
 
 def _source_dirs(root: Path, tr: "IntervalTrack | MultiTrackSource") -> dict[str, Path]:
-    """The output directory of each track name of a source, under dataset ``root``."""
-    return {n: root / "intervals" / n for n in _source_names(tr)}
+    """The output directory of each track name of a source, under dataset ``root``.
+
+    Per-sample tracks go to ``intervals/<name>``, per-haplotype tracks (a multi-track
+    source's ``hap_names``) to ``hap_intervals/<name>``.
+    """
+    from .._types import is_multi_track
+
+    if not is_multi_track(tr):
+        return {n: root / "intervals" / n for n in _source_names(tr)}
+    return {n: root / "intervals" / n for n in tr.names} | {
+        n: root / "hap_intervals" / n for n in tr.hap_names
+    }
+
+
+def _hap_ploidy(tracks: "Sequence[IntervalTrack | MultiTrackSource]") -> int | None:
+    """The ploidy of the sources' per-haplotype tracks, or None if they have none."""
+    from .._types import is_multi_track
+
+    ps = {
+        t.hap_ploidy
+        for t in tracks
+        if is_multi_track(t) and t.hap_names and t.hap_ploidy is not None
+    }
+    if len(ps) > 1:
+        raise ValueError(
+            f"per-haplotype tracks of different ploidy in one call: {sorted(ps)}."
+        )
+    return next(iter(ps), None)
+
+
+def _check_hap_ploidy(
+    tracks: "Sequence[IntervalTrack | MultiTrackSource]", ploidy: int | None
+) -> None:
+    """Raise unless every per-haplotype track's ploidy equals the variants' ``ploidy``.
+
+    ``ploidy`` None means the dataset has no variants.
+    """
+    from .._types import is_multi_track
+
+    hp = _hap_ploidy(tracks)
+    if hp is None:
+        return
+    hap_names = [n for t in tracks if is_multi_track(t) for n in t.hap_names]
+    if ploidy is None:
+        raise ValueError(
+            f"per-haplotype tracks need variants (tracks {hap_names}): each haplotype's"
+            " signal is realigned onto its own haplotype."
+        )
+    if hp != ploidy:
+        raise ValueError(
+            f"per-haplotype tracks {hap_names} have ploidy {hp} (the length of their"
+            f" `haps` tuples) but the variants have ploidy {ploidy}."
+        )
 
 
 def _write_source(

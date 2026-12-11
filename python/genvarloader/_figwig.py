@@ -6,6 +6,7 @@ imports it at import time, only through `_require_figwig` when a `FigWigs` is bu
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -166,33 +167,45 @@ class FigWigs:
                 "atac_total": "total",
                 "atac_assignable": "assignable",
             },
+            haps={"atac": ("hap1", "hap2")},
             where={"assay": "atac"},
         )
+
+    Per-haplotype tracks (`haps`) are written to `<dataset>/hap_intervals/<name>/` and
+    need a variant source of the same ploidy. That the figwig track at tuple index `p`
+    holds the signal of genotype ploid `p` of the variant source is a contract of the
+    producer of the files: it is not (and cannot be) checked here.
 
     Args:
         paths: one figwig file or several.
         tracks: gvl track name -> figwig track name, or a list of figwig track names used
-            as their own gvl names.
+            as their own gvl names. Each becomes a per-sample track.
+        haps: gvl track name -> one figwig track name per haplotype, in genotype ploid
+            order, e.g. `{"atac": ("hap1", "hap2")}`. Each becomes a per-haplotype track.
+            Every tuple has the same length, the ploidy.
         where: extra attribute filter: a track is used only if `str(track.get(k)) == v`
             for every item, e.g. `{"assay": "atac"}`.
         sample_attr: the track attribute that names the sample.
         name_attr: the track attribute that names the track.
 
     Raises:
-        ValueError: at construction, listing every offender, if `tracks` is empty; a
-            selected track lacks `sample_attr`; a `(sample, track)` pair occurs more than
-            once, within or across files; or a sample (the `sample_attr` of any track
-            that passes `where`) lacks some requested track (there is no zero-fill).
+        ValueError: at construction, listing every offender, if both `tracks` and `haps`
+            are empty; a gvl name is in both `tracks` and `haps`; the `haps` tuples
+            differ in length, are empty, or repeat a figwig name; a selected track lacks
+            `sample_attr`; a `(sample, track)` pair occurs more than once, within or
+            across files; or a sample (the `sample_attr` of any track that passes
+            `where`) lacks some requested track (there is no zero-fill).
 
     Attributes:
-        names: gvl track names, in `tracks` order.
-        hap_names: per-haplotype gvl track names (empty for now).
-        hap_ploidy: ploidy of the per-haplotype tracks (None for now).
+        names: per-sample gvl track names, in `tracks` order.
+        hap_names: per-haplotype gvl track names, in `haps` order.
+        hap_ploidy: the length of the `haps` tuples, or None without `haps`.
         samples: sorted; every sample that has all requested tracks.
         contigs: contigs present in every file, with their lengths, in the first file's
             order.
         dtypes: gvl track name -> the common dtype (`np.result_type`) of the figwig
-            tracks' declared dtypes across samples.
+            tracks' declared dtypes across samples (and, for a per-haplotype track,
+            across its tuple).
         paths: the figwig files.
     """
 
@@ -205,12 +218,14 @@ class FigWigs:
     paths: list[Path]
     _where: dict[tuple[str, str], tuple[int, int, np.dtype]]
     _tracks: dict[str, str]
+    _haps: dict[str, tuple[str, ...]]
     _attr_filter: dict[str, str]
 
     def __init__(
         self,
         paths: str | Path | Sequence[str | Path],
         tracks: Mapping[str, str] | Sequence[str] | None = None,
+        haps: Mapping[str, Sequence[str]] | None = None,
         where: Mapping[str, str] | None = None,
         sample_attr: str = "sample",
         name_attr: str = "name",
@@ -232,16 +247,38 @@ class FigWigs:
             if dups:
                 raise ValueError(f"duplicate names in `tracks`: {dups}")
             tracks = {t: t for t in tracks}
-        if not tracks:
+        self._haps = {k: tuple(str(n) for n in v) for k, v in (haps or {}).items()}
+        if not tracks and not self._haps:
             raise ValueError(
                 "FigWigs needs at least one of `tracks` (a non-empty list or mapping of"
-                " figwig track names)."
+                " figwig track names) or `haps`."
             )
+        if both := [n for n in tracks if n in self._haps]:
+            raise ValueError(
+                f"gvl track names in both `tracks` and `haps`: {both}. Each gvl name is"
+                " either a per-sample or a per-haplotype track."
+            )
+        if self._haps:
+            lengths = {k: len(v) for k, v in self._haps.items()}
+            if len(set(lengths.values())) != 1:
+                raise ValueError(
+                    "every `haps` tuple must have the same length (the ploidy), got"
+                    f" lengths {lengths}."
+                )
+            if empty := [k for k, n in lengths.items() if n == 0]:
+                raise ValueError(f"empty `haps` tuples: {empty}.")
+            if rep := {k: v for k, v in self._haps.items() if len(set(v)) != len(v)}:
+                raise ValueError(
+                    "a `haps` tuple repeats a figwig track name, which would feed the"
+                    f" same signal to several haplotypes: {rep}."
+                )
         self._tracks = dict(tracks)
         self.names = list(self._tracks)
-        self.hap_names = []
-        self.hap_ploidy = None
-        wanted = set(self._tracks.values())
+        self.hap_names = list(self._haps)
+        self.hap_ploidy = len(next(iter(self._haps.values()))) if self._haps else None
+        wanted = set(self._tracks.values()) | {
+            n for v in self._haps.values() for n in v
+        }
 
         # Discovery: open each file once for its track table and chrom sizes; keep no reader.
         lacking: list[str] = []
@@ -303,7 +340,11 @@ class FigWigs:
                 f"no figwig track matched the requested names {sorted(wanted)}"
                 f" (name_attr={name_attr!r}, where={self._attr_filter})."
             )
-        ordered = list(dict.fromkeys(self._tracks.values()))
+        ordered = list(
+            dict.fromkeys(
+                [*self._tracks.values(), *(n for v in self._haps.values() for n in v)]
+            )
+        )
         missing = [
             (s, n) for s in sorted(by_sample) for n in ordered if n not in by_sample[s]
         ]
@@ -322,6 +363,10 @@ class FigWigs:
             )
             for gvl_name, fw_name in self._tracks.items()
         }
+        for gvl_name, fw_names in self._haps.items():
+            self.dtypes[gvl_name] = np.result_type(
+                *{self._where[(s, n)][2] for s in self.samples for n in fw_names}
+            )
 
         # contigs: intersection, in the first file's order
         used_files = sorted({f for f, _, _ in self._where.values()})
@@ -349,8 +394,11 @@ class FigWigs:
     ) -> None:
         """Write each gvl track to `dirs[name]` as an encoded track directory.
 
-        Each directory gets one row per `(region, sample)`, region-major
-        (`r * len(samples) + s`) in `bed` row order. Zero-valued bases are not stored.
+        A per-sample track's directory gets one row per `(region, sample)`, region-major
+        (`r * len(samples) + s`) in `bed` row order. A per-haplotype track's directory
+        gets one row per `(region, sample, ploid)`, row `(r * len(samples) + s) * P + p`
+        holding figwig track `haps[name][p]`, plus `meta.json`
+        (`{"ploidy": P, "source_names": [...]}`). Zero-valued bases are not stored.
         Each used figwig file is opened once; regions are read in chunks that fit in
         `max_mem`, grouped by width, one read per file, dtype and width.
 
@@ -374,10 +422,13 @@ class FigWigs:
 
         if missing := (set(samples) - set(self.samples)):
             raise ValueError(f"Samples {missing} not found in figwig source.")
-        if self.hap_names:
-            raise NotImplementedError("per-haplotype figwig tracks are not supported.")
-        names = list(self.names)
+        names = [*self.names, *self.hap_names]
         n_samples = len(samples)
+        ploidy = self.hap_ploidy or 0
+        # rows per region of each gvl track
+        stride = {n: n_samples for n in self.names} | {
+            n: n_samples * ploidy for n in self.hap_names
+        }
 
         cnorm = ContigNormalizer(list(self.contigs))
         bed_chroms = bed["chrom"].to_list()
@@ -392,13 +443,23 @@ class FigWigs:
         starts = bed["chromStart"].to_numpy().astype(np.int64)
         widths = bed["chromEnd"].to_numpy().astype(np.int64) - starts
 
-        # (file, dtype) -> figwig track index -> the (gvl name, sample index) it fills
-        groups: dict[tuple[int, np.dtype], dict[int, list[tuple[str, int]]]] = {}
-        for name in names:
-            fw_name = self._tracks[name]
-            for s_i, s in enumerate(samples):
-                f, t, dt = self._where[(s, fw_name)]
-                groups.setdefault((f, dt), {}).setdefault(t, []).append((name, s_i))
+        # (file, dtype) -> figwig track index -> the (gvl name, row within a region,
+        # sample index) it fills
+        groups: dict[tuple[int, np.dtype], dict[int, list[tuple[str, int, int]]]] = {}
+
+        def _slot(name: str, fw_name: str, s_i: int, sub_row: int) -> None:
+            f, t, dt = self._where[(samples[s_i], fw_name)]
+            groups.setdefault((f, dt), {}).setdefault(t, []).append(
+                (name, sub_row, s_i)
+            )
+
+        for name in self.names:
+            for s_i in range(n_samples):
+                _slot(name, self._tracks[name], s_i, s_i)
+        for name in self.hap_names:
+            for s_i in range(n_samples):
+                for p, fw_name in enumerate(self._haps[name]):
+                    _slot(name, fw_name, s_i, s_i * ploidy + p)
         group_keys = sorted(groups, key=lambda k: (k[0], k[1].str))
         readers = {
             f: figwig.FigWigReader(self.paths[f])
@@ -410,7 +471,7 @@ class FigWigs:
         read_bpb = max(len(groups[k]) * k[1].itemsize for k in group_keys)
         bytes_per_base = (
             n_samples
-            * (len(names) + (self.hap_ploidy or 0) * len(self.hap_names))
+            * (len(self.names) + ploidy * len(self.hap_names))
             * np.dtype(np.float32).itemsize
             + read_bpb
         )
@@ -423,8 +484,15 @@ class FigWigs:
             for sl in _chunks(widths, bytes_per_base, max_mem):
                 c_chroms, c_starts, c_widths = chroms[sl], starts[sl], widths[sl]
                 n_reg = len(c_widths)
-                row_off = lengths_to_offsets(np.repeat(c_widths, n_samples), np.int64)
-                bufs = {name: np.zeros(int(row_off[-1]), np.float32) for name in names}
+                offs_by_k = {
+                    k: lengths_to_offsets(np.repeat(c_widths, k), np.int64)
+                    for k in set(stride.values())
+                }
+                row_offs = {name: offs_by_k[stride[name]] for name in names}
+                bufs = {
+                    name: np.zeros(int(row_offs[name][-1]), np.float32)
+                    for name in names
+                }
                 for w in np.unique(c_widths).tolist():
                     if w <= 0:
                         continue
@@ -450,16 +518,22 @@ class FigWigs:
                                     c_chroms[sel],
                                     c_starts[sel],
                                     w,
-                                    sel * n_samples,
-                                    row_off,
+                                    sel,
+                                    stride,
+                                    row_offs,
                                     pos,
                                     samples,
                                 )
-                regions = np.zeros((n_reg * n_samples, 3), np.int32)
-                regions[:, 1] = np.repeat(c_starts, n_samples)
-                regions[:, 2] = np.repeat(c_starts + c_widths, n_samples)
+                regions_by_k = {}
+                for k in offs_by_k:
+                    regions = np.zeros((n_reg * k, 3), np.int32)
+                    regions[:, 1] = np.repeat(c_starts, k)
+                    regions[:, 2] = np.repeat(c_starts + c_widths, k)
+                    regions_by_k[k] = regions
                 for name in names:
-                    s, e, v, off = tracks_to_intervals(regions, bufs[name], row_off)
+                    s, e, v, off = tracks_to_intervals(
+                        regions_by_k[stride[name]], bufs[name], row_offs[name]
+                    )
                     keep = v != 0
                     cum = np.concatenate([[0], np.cumsum(keep, dtype=np.int64)])
                     counts = cum[off[1:]] - cum[off[:-1]]
@@ -473,26 +547,32 @@ class FigWigs:
         for name in names:
             appenders[name].close()
             encode_track_dir(dirs[name])
+        for name in self.hap_names:
+            (dirs[name] / "meta.json").write_text(
+                json.dumps({"ploidy": ploidy, "source_names": list(self._haps[name])})
+            )
 
     def _read_into(
         self,
         bufs: dict[str, NDArray[np.float32]],
         reader,
         file_idx: int,
-        slots: dict[int, list[tuple[str, int]]],
+        slots: dict[int, list[tuple[str, int, int]]],
         t_idx: list[int],
         chroms: NDArray[np.str_],
         starts: NDArray[np.int64],
         w: int,
-        row_base: NDArray[np.int64],
-        row_off: NDArray[np.int64],
+        reg: NDArray[np.int64],
+        stride: dict[str, int],
+        row_offs: dict[str, NDArray[np.int64]],
         pos: NDArray[np.int64],
         samples: list[str],
     ) -> None:
         """Read one dense figwig block and scatter it into the float32 row buffers.
 
-        Windows `[starts[j], starts[j] + w)` on `chroms[j]` of tracks `t_idx`; row `j`
-        of sample `s_i` lands at buffer row `row_base[j] + s_i`.
+        Windows `[starts[j], starts[j] + w)` on `chroms[j]` of tracks `t_idx`. Window `j`
+        is chunk region `reg[j]`; a slot `(name, sub_row, s_i)` puts it at buffer row
+        `reg[j] * stride[name] + sub_row` of `bufs[name]`.
         """
         # figwig rejects windows that start before 0: read from 0, shift right
         rd_starts = np.maximum(starts, 0)
@@ -504,7 +584,7 @@ class FigWigs:
             arr[j, :, p:] = arr[j, :, : w - p].copy()
             arr[j, :, :p] = 0
         for k, t in enumerate(t_idx):
-            for name, s_i in slots[t]:
+            for name, sub_row, s_i in slots[t]:
                 try:
                     vals = _to_f32_exact(arr[:, k], name)
                 except ValueError as e:
@@ -512,14 +592,15 @@ class FigWigs:
                         f"{e} (file {str(self.paths[file_idx])!r}, track index {t},"
                         f" sample {samples[s_i]!r})"
                     ) from e
-                rows = row_base + s_i
-                bufs[name][row_off[rows][:, None] + pos] = vals
+                rows = reg * stride[name] + sub_row
+                bufs[name][row_offs[name][rows][:, None] + pos] = vals
 
     @classmethod
     def from_table(
         cls,
         table: str | Path | pl.DataFrame,
         tracks: Mapping[str, str] | Sequence[str] | None = None,
+        haps: Mapping[str, Sequence[str]] | None = None,
         where: Mapping[str, str] | None = None,
         sample_attr: str = "sample",
         name_attr: str = "name",
@@ -532,6 +613,7 @@ class FigWigs:
                 whose selected tracks carry any other sample raises. A file with no
                 selected tracks (e.g. filtered out by `where`) passes.
             tracks: as in `FigWigs`.
+            haps: as in `FigWigs`.
             where: as in `FigWigs`.
             sample_attr: as in `FigWigs`.
             name_attr: as in `FigWigs`.
@@ -550,6 +632,7 @@ class FigWigs:
         fw = cls(
             paths,
             tracks=tracks,
+            haps=haps,
             where=where,
             sample_attr=sample_attr,
             name_attr=name_attr,

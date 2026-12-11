@@ -2252,6 +2252,10 @@ class Dataset:
                     rows = r_idx * n_samples + s_idx
                 elif kind is TrackType.ANNOT:
                     rows = r_idx
+                elif kind is TrackType.HAP:
+                    raise NotImplementedError(
+                        f"n_intervals of per-haplotype track {name!r} is not supported."
+                    )
                 else:
                     assert_never(kind)
                 ls.append(row_lengths(self._tracks.intervals[name], rows))

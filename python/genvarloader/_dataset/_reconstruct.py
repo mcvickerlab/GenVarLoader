@@ -37,6 +37,7 @@ from ._tracks import (
     Tracks,
     TrackType,
     _NewT,
+    _reject_hap_tracks,
 )  # noqa: F401
 
 
@@ -170,6 +171,8 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
         :meth:`Haps.check_track_realign_support` and
         :meth:`Haps.track_realigner`.
         """
+        # per-haplotype tracks need the per-ploid read path, not this per-sample one
+        _reject_hap_tracks(self.tracks.active_tracks)
         ragged_tracks = issubclass(self.tracks.kind, RaggedTracks)
         self.haps.check_track_realign_support(
             output_length=output_length,

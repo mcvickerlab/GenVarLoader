@@ -20,7 +20,14 @@ from loguru import logger
 from numpy.typing import NDArray
 
 from ._indexing import DatasetIndexer
-from ._reconstruct import Haps, Ref, Svar1Haps, Tracks, _build_reconstructor
+from ._reconstruct import (
+    Haps,
+    Ref,
+    Svar1Haps,
+    Tracks,
+    TrackType,
+    _build_reconstructor,
+)
 from ._recipe import Svar3Recipe, WrittenRecipe
 from ._reference import Reference
 from ._utils import bed_to_regions
@@ -160,9 +167,10 @@ class OpenRequest:
         return (self.path / "genotypes").exists()
 
     def _has_intervals(self) -> bool:
-        return (self.path / "intervals").exists() or (
-            self.path / "annot_intervals"
-        ).exists()
+        return any(
+            (self.path / d).exists()
+            for d in ("intervals", "annot_intervals", "hap_intervals")
+        )
 
     def _build_seqs(
         self,
@@ -244,7 +252,11 @@ class OpenRequest:
         if not self._has_intervals():
             return None
         tracks = Tracks.from_path(self.path, n_regions, n_samples)
-        return tracks.with_tracks(list(tracks.intervals))
+        # per-haplotype tracks are served only on realigned haplotypes: they stay
+        # inactive until named in `with_tracks`
+        return tracks.with_tracks(
+            [n for n, t in tracks.available_tracks.items() if t is not TrackType.HAP]
+        )
 
     def _warn_truncated_tracks(
         self, metadata: Metadata, regions: NDArray[np.int32]

@@ -163,8 +163,9 @@ class MultiTrackSource(Protocol):
     """Structural protocol for a source that writes several per-sample tracks at once (e.g. :class:`FigWigs`).
 
     Accepted by :func:`gvl.write() <genvarloader.write>` and :func:`gvl.update()
-    <genvarloader.update>` next to :class:`IntervalTrack` sources. Each of ``names`` (and
-    ``hap_names``) becomes ``<path>/intervals/<name>/``.
+    <genvarloader.update>` next to :class:`IntervalTrack` sources. Each of ``names``
+    becomes ``<path>/intervals/<name>/``, and each of ``hap_names`` (per-haplotype
+    tracks of ploidy ``hap_ploidy``) becomes ``<path>/hap_intervals/<name>/``.
     """
 
     names: list[str]
@@ -180,7 +181,12 @@ class MultiTrackSource(Protocol):
         samples: list[str],
         max_mem: int,
     ) -> None:
-        """Write every track to ``dirs[name]``, one row per ``(region, sample)``, region-major."""
+        """Write every track to ``dirs[name]``, region-major.
+
+        A per-sample track has one row per ``(region, sample)``; a per-haplotype track
+        one row per ``(region, sample, ploid)``, row ``(r * S + s) * P + p``, plus
+        ``meta.json`` ``{"ploidy": P, "source_names": [...]}``.
+        """
         ...
 
 
