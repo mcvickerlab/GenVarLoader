@@ -445,14 +445,56 @@ def test_haps_plain_string_raises(toy_src):
         gvl.FigWigs(toy_src.fws, haps={"atac": "hap1"})
 
 
-def test_name_in_annot_and_haps_raises(toy_src, tmp_path):
+_ANN = pl.DataFrame(
+    {"chrom": ["chr1"], "chromStart": [0], "chromEnd": [10], "score": [1.0]}
+)
+
+
+def test_name_in_annot_and_haps_raises(toy_src, stores, tmp_path):
     fw = gvl.FigWigs(toy_src.fws, haps={"atac": ("hap1", "hap2")})
-    ann = gvl.FigWigs(toy_src.fws, tracks={"atac": "unassigned"})
-    with pytest.raises(ValueError, match="atac"):
-        gvl.write(tmp_path / "x.gvl", BED, tracks=[fw], annot_tracks=[ann])
-    assert not (tmp_path / "x.gvl").exists() or not any(
-        (tmp_path / "x.gvl").rglob("*.npy")
-    )
+    p = tmp_path / "x.gvl"
+    with pytest.raises(ValueError, match="Duplicate track names.*atac"):
+        gvl.write(
+            p, BED, variants=stores["svar1"], tracks=fw, annot_tracks={"atac": _ANN}
+        )
+    assert not p.exists()
+
+
+def test_update_name_in_annot_and_haps_raises(toy, toy_src, tmp_path):
+    p = tmp_path / "ds.gvl"
+    shutil.copytree(toy.svar1, p)
+    before = sorted(x.relative_to(p) for x in p.rglob("*"))
+    with pytest.raises(ValueError, match="Duplicate track names.*newhap"):
+        gvl.update(
+            p,
+            gvl.FigWigs(toy_src.fws, haps={"newhap": ("hap1", "hap2")}),
+            annot_tracks={"newhap": _ANN},
+        )
+    assert sorted(x.relative_to(p) for x in p.rglob("*")) == before
+
+
+@pytest.mark.parametrize("missing", ["file", "corrupt"])
+def test_hap_meta_missing_or_corrupt_raises(toy, ref, tmp_path, missing):
+    p = tmp_path / "ds.gvl"
+    shutil.copytree(toy.svar1, p)
+    m = p / "hap_intervals" / "atac" / "meta.json"
+    if missing == "file":
+        m.unlink()
+    else:
+        m.write_text("{not json")
+    with pytest.raises(ValueError, match="meta.json") as e:
+        gvl.Dataset.open(p, reference=ref)
+    assert str(m.parent) in str(e.value)
+
+
+def test_annotated_output_with_hap_track(toy, ref):
+    # annotated + tracks is SVAR1-only (SVAR2/SVAR3 refuse it, with or without HAP)
+    ds = _hap_view(toy.svar1, ref).with_seqs("annotated")
+    out = ds[0, 0]
+    assert isinstance(out, tuple) and len(out) == 2
+    rows = _rows(out[1])
+    np.testing.assert_array_equal(rows[0], _exp("svar1", "S0", 0).astype(np.float32))
+    np.testing.assert_array_equal(rows[1], _exp("svar1", "S0", 1).astype(np.float32))
 
 
 # ------------------------------------------------- read side: per-ploid realignment

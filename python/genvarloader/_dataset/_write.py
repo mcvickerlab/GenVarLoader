@@ -226,12 +226,15 @@ def write(
         elif tracks is not None:
             tracks = list(tracks)
 
-        if tracks is not None:
-            names = [n for t in tracks for n in _source_names(t)]
+        if tracks is not None or annot_tracks is not None:
+            names = [n for t in tracks or [] for n in _source_names(t)] + list(
+                annot_tracks or {}
+            )
             if len(set(names)) != len(names):
                 raise ValueError(
                     f"Duplicate track names: {names}. Each track must have a unique `name`."
                 )
+        if tracks is not None:
             if variants is None:
                 _check_hap_ploidy(tracks, None)
 
@@ -504,7 +507,9 @@ def update(
             tracks = [tracks]
         _tracks = list(tracks) if tracks is not None else []
 
-        names = [n for tr in _tracks for n in _source_names(tr)]
+        names = [n for tr in _tracks for n in _source_names(tr)] + list(
+            annot_tracks or {}
+        )
         if len(set(names)) != len(names):
             raise ValueError(
                 f"Duplicate track names: {names}. Each track must have a unique `name`."

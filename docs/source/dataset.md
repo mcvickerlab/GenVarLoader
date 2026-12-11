@@ -188,14 +188,15 @@ ds = gvl.Dataset.open("atac.gvl", reference="ref.fa").with_seqs("haplotypes").wi
 haps, tracks = ds[0, 0]  # tracks: (tracks, ploidy, ~length), row p realigned onto haplotype p
 ```
 
-Each haplotype's track is realigned along that haplotype's own indels, so the two rows differ. A per-haplotype track is served only when all of these hold; otherwise building the view or reading it raises `ValueError: Per-haplotype track(s) ... need haplotype-realigned output`:
+Each haplotype's track is realigned along that haplotype's own indels, so the two rows differ. A per-haplotype track is served only when all of these hold; otherwise building the view or reading it raises `ValueError: Per-haplotype track(s) ... need haplotype-realigned output` (except as noted for splicing below):
 
 - `with_seqs('haplotypes')` or `'annotated'` (not `None`, `'reference'`, `'variants'` or `'variant-windows'`);
 - `realign_tracks=True` (the default);
 - `kind='tracks'` (not `'intervals'`);
 - `unphased_union=False` (the default);
-- the track's stored ploidy equals the dataset's, checked at open;
-- no splicing, no `n_intervals()`, no `write_transformed_track`, no `gvl.concat`.
+- no splicing active (a `NotImplementedError`, raised upstream).
+
+These are refused separately, each with a `NotImplementedError` naming per-haplotype tracks: `n_intervals()`, `write_transformed_track` and `gvl.concat`. A track whose stored ploidy differs from the dataset's raises a `ValueError` at `Dataset.open`, and so does a missing or corrupt `hap_intervals/<name>/meta.json`.
 
 The producer contract: `haps[i]` in `FigWigs` is genotype ploid `i`. gvl pairs signal `i` with ploid `i` and cannot verify it.
 

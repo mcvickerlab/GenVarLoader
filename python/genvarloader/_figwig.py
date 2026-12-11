@@ -195,6 +195,8 @@ class FigWigs:
             `sample_attr`; a `(sample, track)` pair occurs more than once, within or
             across files; or a sample (the `sample_attr` of any track that passes
             `where`) lacks some requested track (there is no zero-fill).
+        TypeError: at construction, if a `haps` value is a plain string rather than a
+            tuple of figwig track names.
 
     Attributes:
         names: per-sample gvl track names, in `tracks` order.

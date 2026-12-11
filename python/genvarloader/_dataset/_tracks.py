@@ -331,8 +331,14 @@ class Tracks(Reconstructor[_T]):
 
         hap_ploidy: dict[str, int] = {}
         for track in available_haps:
-            meta = json.loads((htrack_dir / track / "meta.json").read_text())
-            hap_ploidy[track] = int(meta["ploidy"])
+            meta_path = htrack_dir / track / "meta.json"
+            try:
+                hap_ploidy[track] = int(json.loads(meta_path.read_text())["ploidy"])
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                raise ValueError(
+                    f"Per-haplotype track {track!r} has a missing or corrupt"
+                    f" meta.json at {meta_path}: {e!r}. Re-write the track."
+                ) from e
             intervals[track] = cls._open_intervals(
                 htrack_dir / track, n_regions, n_samples * hap_ploidy[track]
             )

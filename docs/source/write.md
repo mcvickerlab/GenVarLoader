@@ -116,9 +116,9 @@ This writes three tracks, `intervals/atac_unassigned/`, `intervals/atac_total/` 
 
 **Dtypes.** gvl stores float32 values (and narrows them losslessly on disk), so each figwig track is read in its own dtype and cast to float32 only if exact: float32 as is; integer tracks (such as `uint16` counts) if every value read has `|v| <= 2**24`; float64 tracks only if every value round-trips through float32. NaN (e.g. past a contig's end) becomes 0.
 
-**Errors** (all `ValueError`):
+**Errors** (`ValueError` unless noted):
 
-- at construction, listing every offender: `tracks` is empty; a selected track lacks `sample_attr`; a `(sample, track)` pair occurs more than once, within or across files; a sample has some but not all requested tracks (there is no zero-fill); files disagree on a contig's length;
+- at construction, listing every offender: both `tracks` and `haps` are empty; a name in both `tracks` and `haps`; `haps` tuples of unequal length, an empty tuple, or a tuple that repeats a figwig track (a plain string instead of a tuple is a `TypeError`); a selected track lacks `sample_attr`; a `(sample, track)` pair occurs more than once, within or across files; a sample has some but not all requested tracks (there is no zero-fill); files disagree on a contig's length;
 - at write: a track name that is also another source's name (`Duplicate track names`); a region on a contig that is not in every file (`Contig ... not found in figwig source`); a value that `cannot be cast exactly` to float32; in `gvl.update()`, a sample set that differs from the dataset's.
 
 ### Per-haplotype tracks (`haps=`)
