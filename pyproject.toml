@@ -1,6 +1,6 @@
 [project]
 name = "genvarloader"
-version = "0.45.0"
+version = "0.46.0"
 description = "Pipeline for efficient genomic data processing."
 authors = [
     { name = "David Laub", email = "dlaub@ucsd.edu" },

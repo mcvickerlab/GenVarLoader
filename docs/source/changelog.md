@@ -103,6 +103,15 @@
 # Changelog
 
 
+# Changelog
+
+
+## v0.46.0 (2026-12-18)
+
+### Feat
+
+- **svar3**: support var_filter="exonic" with haplotype output
+
 ## v0.45.0 (2026-12-18)
 
 ### BREAKING CHANGE
