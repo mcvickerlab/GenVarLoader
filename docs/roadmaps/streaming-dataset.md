@@ -877,3 +877,5 @@ Notes:
   transports in `python/genvarloader/_torch.py`; the `prefetching-dataloader` bench branch.
 - **Concurrency template:** genoray's `orchestrator.rs`/`executor.rs` (`std::thread` +
   `crossbeam_channel::bounded` producer→executor→writer).
+
+- ✅ **Streaming jitter with tracks ([#383](https://github.com/mcvickerlab/GenVarLoader/issues/383))** — tracks-only and mixed variants+tracks (`realign_tracks=True`) now support `jitter>0` on SVAR1/VCF/PGEN: the track read and `_Svar1Backend.mixed_realign_window`'s deletion-extension query follow the per-region translated bounds. Parity oracle is an un-jittered stream over the translated regions (`tests/dataset/test_streaming_jitter_tracks.py`). `.svar2` still rejects `jitter>0`.

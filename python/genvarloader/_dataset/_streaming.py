@@ -1904,27 +1904,27 @@ class StreamingDataset:
         if self._backend is None and self._track_backend is not None:
             # Tracks-only: no variant engine, so drive the plan directly. The
             # window is the read granularity; batches slice it.
-            if self._jitter > 0:
-                # `read_window`'s contract is that jittered reads must be given
-                # the SAME translated bounds the variant engine got. There is no
-                # variant engine here to derive them from, so fail fast rather
-                # than silently reading unjittered bounds -- the same choice the
-                # SVAR2 and non-"engine"-prefetch guards make in this file.
-                raise NotImplementedError(
-                    "Read-time jitter (jitter>0) is not yet supported for"
-                    " tracks-only StreamingDatasets: there is no variant engine"
-                    " to derive translated region bounds from. Use jitter=0, or"
-                    " supply `variants=` as well."
-                )
+            # Jitter translates each region's window by ONE offset drawn per
+            # region, once per call (the same draw the variant engine uses), so
+            # the track read and the emitted rows follow the translated bounds.
+            region_offsets = (
+                self._region_jitter_offsets(self._rng_gen())
+                if self._jitter > 0
+                else None
+            )
             tb = self._track_backend
             for r_idx, s_idx in self._plan():
-                per_track = tb.read_window(r_idx, s_idx)
+                if region_offsets is None:
+                    starts = self._regions[r_idx, 1]
+                    ends = self._regions[r_idx, 2]
+                    per_track = tb.read_window(r_idx, s_idx)
+                else:
+                    starts, ends = self._jitter_region_bounds(region_offsets, r_idx)
+                    per_track = tb.read_window(r_idx, s_idx, starts, ends)
                 n_s = len(s_idx)
                 flat_r = np.repeat(self._sort_order[r_idx], n_s)
                 flat_s = np.tile(np.asarray(s_idx, np.intp), len(r_idx))
                 n_rows = len(flat_r)
-                starts = self._regions[r_idx, 1]
-                ends = self._regions[r_idx, 2]
                 flat_starts = np.repeat(starts, n_s).astype(np.int32)
                 lengths = np.repeat(ends - starts, n_s).astype(np.int64)
                 # Flatten (region, sample) -> row ONCE per window, so each
@@ -2066,33 +2066,6 @@ class StreamingDataset:
                     "with_seqs('annotated') is not yet wired for streaming (the "
                     "written Dataset DOES support this combination); use "
                     "with_seqs('haplotypes') (the default) with tracks=."
-                )
-            # Deliberate seam, NOT covered by any required parity test (the
-            # fixture is built with `max_jitter=None`): `_Svar1Backend.read_window`
-            # (used by `mixed_realign_window`, per-window, to size the
-            # deletion-extended track query) always queries the RAW unjittered
-            # `_regions` bounds, while the
-            # haplotype engine and the track query itself use the jitter-translated
-            # bounds (`_jitter_region_bounds`). Under jitter>0 this can miss a
-            # boundary deletion and under-extend the track query. Fail fast rather
-            # than silently under-size the track buffer, matching the tracks-only
-            # branch's identical jitter guard just above in this file.
-            # Record backends no longer decode in the consumer thread at all
-            # (issue #400): their decode comes from the drive's engine, whose
-            # job bounds are the jitter-translated ones. This guard is kept for
-            # SVAR1's raw-bounds re-read (#383).
-            if (
-                self._track_backend is not None
-                and self._jitter > 0
-                and self._realign_tracks
-            ):
-                raise NotImplementedError(
-                    "StreamingDataset read-time jitter (jitter>0) is not yet "
-                    "supported together with tracks= re-alignment (realign_tracks="
-                    "True, the default): the deletion-extension query would need "
-                    "jitter-translated region bounds too. Use jitter=0, or "
-                    "with_settings(realign_tracks=False) (which skips the "
-                    "deletion-extension query entirely)."
                 )
             # Minor (Wave B PR-B3a review): resolve ONCE per `_iter_batches` call, not
             # once per batch inside the packing loop below -- `active_var_fields`
@@ -4006,9 +3979,17 @@ class _Svar1Backend:
         return self._geno_v_idxs
 
     def read_window(
-        self, r_idx: NDArray[np.intp], s_idx: NDArray[np.intp]
+        self,
+        r_idx: NDArray[np.intp],
+        s_idx: NDArray[np.intp],
+        region_bounds: "NDArray[np.int32] | None" = None,
     ) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
         """Read one window's CSR offsets, single-contig.
+
+        `region_bounds` (``(len(r_idx), 2)`` int32) overrides the stored region
+        bounds; under `jitter > 0` the caller must pass the translated bounds so
+        the offsets agree with what the haplotype engine read. `None` uses the
+        raw regions.
 
         Covers every region in `r_idx` x every sample in `s_idx`. Returns
         (o_starts, o_stops), each
@@ -4029,7 +4010,10 @@ class _Svar1Backend:
             )
         contig_name = self._contigs[contig_idx]
         vs_c, ve_c = self._contig_arrays[contig_name]
-        region_bounds = np.ascontiguousarray(self._regions[r_idx, 1:3], np.int32)
+        region_bounds = np.ascontiguousarray(
+            self._regions[r_idx, 1:3] if region_bounds is None else region_bounds,
+            np.int32,
+        )
 
         # `s_idx` is a PUBLIC index (sorted-name order, matching `gvl.Dataset`);
         # the store's genotype CSR is laid out in native (VCF column) order, so
@@ -4151,19 +4135,17 @@ class _Svar1Backend:
               REGION, not per row. Feed this (not `t_ends`) to the track
               backend's `read_window` so the interval query covers every
               sample's realigned tail.
-
-            This computation assumes jitter is OFF for `_realign_tracks=True`
-            streams (the caller's `jitter>0` guard just above raises before
-            this method would ever be called with jittered bounds): an
-            un-translated extension over jittered `t_starts`/`t_ends` would
-            under-size the query relative to what the haplotype engine used.
         """
         from ._genotypes import get_diffs_sparse
 
         n_rows = len(row_starts)
         P = self.ploidy
         n_s = len(s_idx)
-        o_starts, o_stops = self.read_window(r_idx, s_idx)
+        # Query the SAME (possibly jitter-translated) bounds the haplotype engine
+        # read, or the deletion-extension would be sized from the wrong window.
+        o_starts, o_stops = self.read_window(
+            r_idx, s_idx, np.stack([t_starts, t_ends], axis=1)
+        )
         geno_offsets_w = np.stack([o_starts, o_stops])
         geno_offset_idx_w = np.arange(n_rows * P, dtype=np.intp).reshape(n_rows, P)
         diffs_w = get_diffs_sparse(
@@ -4629,11 +4611,11 @@ class _Svar2Backend:
         `read_window`'s `region_bounds`, i.e. the RAW unjittered
         `self._regions` -- not the caller-supplied (possibly
         jitter-translated) row/track bounds. That is equivalent to honoring
-        `row_starts`/`row_ends` ONLY while `jitter == 0`, which
-        `_iter_batches`' jitter+realign guard (`_streaming.py:1790`) enforces
-        today. Relaxing that guard requires threading `row_starts`/`row_ends`
-        into the gather here, mirroring how SVAR1's `get_diffs_sparse` call
-        takes `q_starts=row_starts, q_ends=row_ends`.
+        `row_starts`/`row_ends` ONLY while `jitter == 0`, which holds because
+        `_iter_batches` rejects `jitter>0` for SVAR2 outright. Lifting that would
+        require threading `row_starts`/`row_ends` into the gather here, mirroring
+        how SVAR1's `get_diffs_sparse` call takes `q_starts=row_starts,
+        q_ends=row_ends`.
 
         `engine` is accepted for protocol uniformity and ignored: SVAR2's state
         comes from its read-bound kernel, not from a stream engine.

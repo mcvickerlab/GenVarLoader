@@ -435,19 +435,6 @@ def test_read_window_rejects_empty_regions(streaming_tracks_fixture):
         tb.read_window(np.empty(0, np.intp), np.array([0], np.intp))
 
 
-def test_tracks_only_rejects_jitter(streaming_tracks_fixture):
-    """Jitter on a tracks-only dataset fails fast instead of reading unjittered.
-
-    There is no variant engine to derive translated bounds from, and
-    `read_window`'s contract requires the caller to supply them, so silently
-    reading the un-translated bounds would emit wrong data.
-    """
-    f = streaming_tracks_fixture
-    sds = gvl.StreamingDataset(f.bed, tracks=f.bigwigs).with_settings(jitter=1)
-    with pytest.raises(NotImplementedError, match="jitter"):
-        next(iter(sds.to_iter(batch_size=1)))
-
-
 # --- Issue #279 Task 7: mixed SVAR1 variants + re-aligned tracks -----------
 
 
@@ -972,25 +959,6 @@ def test_annotated_with_tracks_raises_streaming_gap(
     ).with_settings(realign_tracks=realign_tracks)
     with pytest.raises(NotImplementedError, match="annotated"):
         next(iter(sds.with_seqs("annotated").to_iter(batch_size=1)))
-
-
-def test_jitter_with_realigned_tracks_raises(streaming_tracks_fixture):
-    """`jitter>0` + `realign_tracks=True` (the default) has no oracle.
-
-    The deletion-extension track query always sizes itself off
-    `_Svar1Backend.read_window`'s RAW, un-jittered region bounds, while the
-    haplotype engine and the track query itself would use jitter-translated
-    bounds -- silently under-extending the buffer under jitter. The guard for
-    this already exists (`_streaming.py`'s realign_tracks branch just below
-    the SVAR1-only check); this closes the Task 7 review's "currently
-    untested" gap, not a new code change.
-    """
-    f = streaming_tracks_fixture
-    sds = gvl.StreamingDataset(
-        f.bed, reference=f.reference_path, variants=f.svar_path, tracks=f.bigwigs
-    ).with_settings(jitter=1)
-    with pytest.raises(NotImplementedError, match="jitter"):
-        next(iter(sds.to_iter(batch_size=1)))
 
 
 def test_jitter_with_unrealigned_tracks_produces_output(streaming_tracks_fixture):
