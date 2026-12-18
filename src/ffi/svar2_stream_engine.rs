@@ -38,7 +38,7 @@ use std::thread::JoinHandle;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use ndarray::Array1;
-use numpy::{IntoPyArray, PyArray1};
+use numpy::IntoPyArray;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
@@ -525,7 +525,7 @@ impl Svar2StreamEngine {
     fn next_batch<'py>(
         &self,
         py: Python<'py>,
-    ) -> PyResult<Option<(Bound<'py, PyArray1<u8>>, Bound<'py, PyArray1<i64>>)>> {
+    ) -> PyResult<Option<crate::ffi::ArrOff<'py, u8>>> {
         let out = py.detach(|| self.next_batch_core());
         match out {
             None => Ok(None),

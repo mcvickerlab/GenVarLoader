@@ -9,6 +9,56 @@ use std::ops::Range;
 
 use crate::variants::windows::{assemble_variants_mode, assemble_windows_mode, VariantBufs};
 
+/// Python-facing tuple return shapes shared by the `#[pyfunction]`s below.
+pub(crate) type ArrOff<'py, T> = (Bound<'py, PyArray1<T>>, Bound<'py, PyArray1<i64>>);
+type FilledSeq<'py, T> = (
+    Bound<'py, PyArray1<T>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+);
+type I64x5<'py> = (
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+);
+type SeqAnnot<'py> = (
+    Bound<'py, PyArray1<u8>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+);
+pub(crate) type SeqAnnotOff<'py> = (
+    Bound<'py, PyArray1<u8>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i64>>,
+);
+type IntervalsOut<'py> = (
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<i64>>,
+);
+type FieldedRecords<'py> = (
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<u8>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Vec<Bound<'py, PyArray1<u8>>>,
+    Vec<usize>,
+);
+/// `(i32, i32, i32, i64)` arrays feeding window re-alignment.
+pub(crate) type RealignInputs<'py> = (
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i64>>,
+);
+/// Per-region `[start, end)` range pairs flattened to `i64`, plus sample columns.
+type RangeVecs = (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>);
+
 pub(crate) mod stream_core;
 pub(crate) mod stream_engine;
 pub(crate) mod svar2_stream_engine;
@@ -472,11 +522,7 @@ pub fn fill_empty_seq_u8<'py>(
     var_offsets: PyReadonlyArray1<i64>,
     seq_offsets: PyReadonlyArray1<i64>,
     dummy: PyReadonlyArray1<u8>,
-) -> (
-    Bound<'py, PyArray1<u8>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-) {
+) -> FilledSeq<'py, u8> {
     let (nd, nvar, nseq) = variants::fill_empty_seq_u8(
         data.as_array(),
         var_offsets.as_array(),
@@ -500,11 +546,7 @@ pub fn fill_empty_seq_i32<'py>(
     var_offsets: PyReadonlyArray1<i64>,
     seq_offsets: PyReadonlyArray1<i64>,
     dummy: PyReadonlyArray1<i32>,
-) -> (
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-) {
+) -> FilledSeq<'py, i32> {
     let (nd, nvar, nseq) = variants::fill_empty_seq_i32(
         data.as_array(),
         var_offsets.as_array(),
@@ -962,7 +1004,7 @@ pub fn svar1_read_window<'py>(
     v_ends_c: PyReadonlyArray1<u32>,
     region_bounds: PyReadonlyArray2<i32>,
     sample_idx: PyReadonlyArray1<i64>,
-) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>)> {
+) -> PyResult<ArrOff<'py, i64>> {
     require_contiguous_1d(&v_starts_c, "v_starts_c")?;
     require_contiguous_1d(&v_ends_c, "v_ends_c")?;
 
@@ -1008,13 +1050,7 @@ pub fn svar2_read_window<'py>(
     starts: PyReadonlyArray1<u32>,
     ends: PyReadonlyArray1<u32>,
     sample_idx: PyReadonlyArray1<i64>,
-) -> PyResult<(
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-)> {
+) -> PyResult<I64x5<'py>> {
     require_contiguous_1d(&starts, "starts")?;
     require_contiguous_1d(&ends, "ends")?;
 
@@ -1030,7 +1066,7 @@ pub fn svar2_read_window<'py>(
     let store_ref: &crate::svar2::store::Svar2Store = &store;
 
     let result = py.detach(
-        move || -> anyhow::Result<(Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>)> {
+        move || -> anyhow::Result<RangeVecs> {
             let reader = store_ref
                 .reader(contig)
                 .ok_or_else(|| anyhow::anyhow!("no reader for contig {contig}"))?;
@@ -1171,7 +1207,7 @@ pub(crate) fn generate_batch_core(
     annotated: bool, // issue #277 Wave A Task 4: emit annot_v_idxs/annot_ref_pos
     global_v_idxs: Option<ndarray::ArrayView1<i32>>, // Some => remap window-local annot ids to global
     parallel: bool,
-) -> (Array1<u8>, Option<Array1<i32>>, Option<Array1<i32>>, Array1<i64>) {
+) -> crate::ffi::stream_core::HapBatch {
     use crate::genotypes;
     use crate::reconstruct;
 
@@ -1341,7 +1377,7 @@ pub fn svar1_generate_batch<'py>(
     pad_char: u8,
     output_length: i64,
     parallel: bool,
-) -> PyResult<(Bound<'py, PyArray1<u8>>, Bound<'py, PyArray1<i64>>)> {
+) -> PyResult<ArrOff<'py, u8>> {
     require_contiguous_1d(&ref_, "ref_")?;
     require_contiguous_1d(&o_starts_b, "o_starts_b")?;
     require_contiguous_1d(&o_stops_b, "o_stops_b")?;
@@ -1616,7 +1652,7 @@ pub fn reconstruct_haplotypes_from_svar2_readbound<'py>(
     output_length: i64,
     parallel: bool,
     filter_exonic: bool,
-) -> PyResult<(Bound<'py, PyArray1<u8>>, Bound<'py, PyArray1<i64>>)> {
+) -> PyResult<ArrOff<'py, u8>> {
     let reader = store.reader(contig).ok_or_else(|| {
         pyo3::exceptions::PyValueError::new_err(format!("contig {contig} not in store"))
     })?;
@@ -1819,7 +1855,7 @@ pub fn svar2_fill_super_batch<'py>(
     sb_lo: usize,
     sb_hi: usize,
     parallel: bool,
-) -> PyResult<(Bound<'py, PyArray1<u8>>, Bound<'py, PyArray1<i64>>)> {
+) -> PyResult<ArrOff<'py, u8>> {
     let starts_v: Vec<u32> = starts.as_slice()?.to_vec();
     let ends_v: Vec<u32> = ends.as_slice()?.to_vec();
     let regions_v: Vec<(u32, u32)> = starts_v
@@ -2356,8 +2392,8 @@ pub fn hap_diffs_from_svar2_readbound<'py>(
             dense_range_a,
             &flat.dense_present,
             &flat.dense_present_off,
-            &lut_bytes,
-            &lut_off,
+            lut_bytes,
+            lut_off,
             filter_exonic,
             parallel,
         )
@@ -2401,7 +2437,7 @@ pub fn shift_and_realign_tracks_from_svar2_readbound<'py>(
     global_query: PyReadonlyArray1<i64>,
     parallel: bool,
     per_hap: bool,
-) -> PyResult<(Bound<'py, PyArray1<f32>>, Bound<'py, PyArray1<i64>>)> {
+) -> PyResult<ArrOff<'py, f32>> {
     use crate::svar2;
     use crate::tracks;
 
@@ -2597,15 +2633,7 @@ pub fn decode_variants_from_svar2_readbound<'py>(
     region_ends: PyReadonlyArray1<u32>,
     filter_exonic: bool,
     parallel: bool,
-) -> PyResult<(
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<u8>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-    Vec<Bound<'py, PyArray1<u8>>>,
-    Vec<usize>,
-)> {
+) -> PyResult<FieldedRecords<'py>> {
     use crate::svar2;
     use genoray_core::field::StorageDtype;
     use genoray_core::layout::{ContigPaths, FieldSub};
@@ -3008,11 +3036,7 @@ pub fn reconstruct_annotated_haplotypes_spliced_fused<'py>(
     keep_offsets: Option<PyReadonlyArray1<i64>>,
     to_rc: Option<PyReadonlyArray1<bool>>,
     parallel: bool,
-) -> (
-    Bound<'py, PyArray1<u8>>,
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<i32>>,
-) {
+) -> SeqAnnot<'py> {
     use crate::reconstruct;
 
     let go = geno_offsets.as_array();
@@ -3150,12 +3174,7 @@ pub fn reconstruct_annotated_haplotypes_fused<'py>(
     keep_offsets: Option<PyReadonlyArray1<i64>>,
     to_rc: Option<PyReadonlyArray1<bool>>,
     parallel: bool,
-) -> (
-    Bound<'py, PyArray1<u8>>,
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<i64>>,
-) {
+) -> SeqAnnotOff<'py> {
     use crate::genotypes;
     use crate::reconstruct;
 
@@ -3294,6 +3313,7 @@ pub fn reconstruct_annotated_haplotypes_fused<'py>(
 /// Fetch padded reference rows for each region into one flat buffer.
 /// `regions[i] = (contig_idx, start, end)`. Mirrors numba `_get_reference_par/_ser`.
 #[pyfunction]
+#[allow(clippy::too_many_arguments)] // signature is the Python API
 pub fn get_reference<'py>(
     py: Python<'py>,
     regions: PyReadonlyArray2<i32>,
@@ -3404,12 +3424,7 @@ pub fn tracks_to_intervals<'py>(
     tracks: PyReadonlyArray1<f32>,
     track_offsets: PyReadonlyArray1<i64>,
     parallel: bool,
-) -> (
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<f32>>,
-    Bound<'py, PyArray1<i64>>,
-) {
+) -> IntervalsOut<'py> {
     use crate::tracks;
     let regions_a = regions.as_array();
     let tracks_a = tracks.as_array();

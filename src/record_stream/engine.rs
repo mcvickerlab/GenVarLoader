@@ -29,15 +29,18 @@
 use std::sync::Arc;
 
 use ndarray::{Array1, Array2};
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
+use numpy::{IntoPyArray, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::ffi::stream_core::{EngineBackend, StreamEngineCore};
+use crate::ffi::stream_core::{EngineBackend, HapBatch, StreamEngineCore};
 use crate::record_stream::pgen::PgenWindowFiller;
 use crate::record_stream::vcf::VcfWindowFiller;
 use crate::record_stream::DecodedWindow;
+/// `(starts, ends, seq, offsets)` record vectors returned to the engine.
+type RecordVecs = (Vec<i32>, Vec<i32>, Vec<u8>, Vec<i64>);
+
 use crate::variants::{VariantWindowsBatch, VariantsBatch, WindowModeConfig};
 
 /// Decode job `job`'s window (on `contig`) into `slot`, reusing its allocations. VCF/PGEN
@@ -287,7 +290,7 @@ impl EngineBackend for RecordBackend {
         slot: &DecodedWindow,
         row_lo: usize,
         row_hi: usize,
-    ) -> anyhow::Result<(Array1<u8>, Option<Array1<i32>>, Option<Array1<i32>>, Array1<i64>)> {
+    ) -> anyhow::Result<HapBatch> {
         let job = &self.jobs[job_idx];
         let c = &self.contigs[job.contig_idx];
         let n_samples = job.s_hi - job.s_lo;
@@ -617,10 +620,7 @@ impl RecordStreamEngine {
     /// `stream_core`'s doc comment for the exhaustion/error/panic classification
     /// contract. The two annotation arrays are `Some` iff the engine was constructed
     /// with `annotated: true`.
-    pub fn next_batch_core(
-        &self,
-    ) -> Option<anyhow::Result<(Array1<u8>, Option<Array1<i32>>, Option<Array1<i32>>, Array1<i64>)>>
-    {
+    pub fn next_batch_core(&self) -> Option<anyhow::Result<HapBatch>> {
         self.core.next_batch_core()
     }
 
@@ -863,10 +863,7 @@ impl RecordStreamEngine {
     /// Identical shape to `Svar1StreamEngine::next_batch` (`crate::ffi::stream_engine`):
     /// the GIL is released for the whole blocking body, reacquired only to marshal the
     /// owned arrays into numpy.
-    fn next_batch<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Option<(Bound<'py, PyArray1<u8>>, Bound<'py, PyArray1<i64>>)>> {
+    fn next_batch<'py>(&self, py: Python<'py>) -> PyResult<Option<crate::ffi::ArrOff<'py, u8>>> {
         let out = py.detach(|| self.next_batch_core());
         match out {
             None => Ok(None),
@@ -886,14 +883,7 @@ impl RecordStreamEngine {
     fn next_batch_annotated<'py>(
         &self,
         py: Python<'py>,
-    ) -> PyResult<
-        Option<(
-            Bound<'py, PyArray1<u8>>,
-            Bound<'py, PyArray1<i32>>,
-            Bound<'py, PyArray1<i32>>,
-            Bound<'py, PyArray1<i64>>,
-        )>,
-    > {
+    ) -> PyResult<Option<crate::ffi::SeqAnnotOff<'py>>> {
         let out = py.detach(|| self.next_batch_core());
         match out {
             None => Ok(None),
@@ -903,12 +893,10 @@ impl RecordStreamEngine {
                 annot_pos.into_pyarray(py),
                 offsets.into_pyarray(py),
             ))),
-            Some(Ok((_, None, _, _))) | Some(Ok((_, _, None, _))) => {
-                Err(PyRuntimeError::new_err(
-                    "RecordStreamEngine.next_batch_annotated() called on an engine \
+            Some(Ok((_, None, _, _))) | Some(Ok((_, _, None, _))) => Err(PyRuntimeError::new_err(
+                "RecordStreamEngine.next_batch_annotated() called on an engine \
                      constructed with annotated=false",
-                ))
-            }
+            )),
             Some(Err(e)) => Err(PyRuntimeError::new_err(e.to_string())),
         }
     }
@@ -920,10 +908,7 @@ impl RecordStreamEngine {
     /// `variants=true` — otherwise this raises `RuntimeError` (a caller bug, not a data
     /// condition; `StreamingDataset._iter_batches` never calls this unless `variants` was
     /// passed to `build_engine`).
-    fn next_batch_variants<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+    fn next_batch_variants<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let out = py.detach(|| self.next_batch_variants_core());
         match out {
             None => Ok(None),
@@ -1040,7 +1025,7 @@ impl RecordStreamEngine {
         region_ends: Vec<u32>,
         s_lo: usize,
         s_hi: usize,
-    ) -> PyResult<(Vec<i32>, Vec<i32>, Vec<u8>, Vec<i64>)> {
+    ) -> PyResult<RecordVecs> {
         if region_starts.len() != region_ends.len() {
             return Err(PyValueError::new_err(
                 "debug_decode_window: region_starts and region_ends must have the same length",
@@ -1095,12 +1080,7 @@ impl RecordStreamEngine {
         region_ends: Vec<u32>,
         s_lo: usize,
         s_hi: usize,
-    ) -> PyResult<(
-        Bound<'py, PyArray1<i32>>,
-        Bound<'py, PyArray1<i32>>,
-        Bound<'py, PyArray1<i32>>,
-        Bound<'py, PyArray1<i64>>,
-    )> {
+    ) -> PyResult<crate::ffi::RealignInputs<'py>> {
         if region_starts.len() != region_ends.len() {
             return Err(PyValueError::new_err(
                 "window_realign_inputs: region_starts and region_ends must have the same length",
@@ -1155,12 +1135,7 @@ impl RecordStreamEngine {
         region_ends: Vec<u32>,
         s_lo: usize,
         s_hi: usize,
-    ) -> PyResult<Option<(
-        Bound<'py, PyArray1<i32>>,
-        Bound<'py, PyArray1<i32>>,
-        Bound<'py, PyArray1<i32>>,
-        Bound<'py, PyArray1<i64>>,
-    )>> {
+    ) -> PyResult<Option<crate::ffi::RealignInputs<'py>>> {
         if region_starts.len() != region_ends.len() {
             return Err(PyValueError::new_err(
                 "current_window_realign_inputs: region_starts and region_ends must have the same length",
@@ -1355,8 +1330,8 @@ mod tests {
             2, // ploidy
             b'N',
             false,
-            1000, // batch_size larger than any window -> one batch per window
-            -1,   // ragged
+            1000,  // batch_size larger than any window -> one batch per window
+            -1,    // ragged
             false, // annotated
             false, // variants
             None,  // min_af
@@ -1602,7 +1577,7 @@ mod tests {
             ploidy,
             b'N',
             false,
-            1000, // one batch for the whole 4-row window
+            1000,  // one batch for the whole 4-row window
             -1,    // ragged
             false, // annotated
             false, // variants
@@ -1642,10 +1617,10 @@ mod tests {
             ilens: vec![0, 0],
             alt_alleles: vec![b'A', b'C'],
             alt_offsets: vec![0, 1, 2],
-            geno_v_idxs: vec![0, 1], // hap 0 has both local variants
-            geno_offsets: vec![0, 2], // one hap, CSR [0,2)
+            geno_v_idxs: vec![0, 1],       // hap 0 has both local variants
+            geno_offsets: vec![0, 2],      // one hap, CSR [0,2)
             global_v_idxs: vec![100, 101], // ignored for variants output
-            afs: Vec::new(), // no AF filter in this fixture
+            afs: Vec::new(),               // no AF filter in this fixture
             info_cols: Vec::new(),
         };
         let backend = RecordBackend {
@@ -1720,7 +1695,7 @@ mod tests {
         // only v0 survives the overlap clip
         assert_eq!(out.start.as_slice().unwrap(), &[12]);
         assert_eq!(out.ilen.as_slice().unwrap(), &[0]);
-        assert_eq!(out.alt_data.as_slice().unwrap(), &[b'A']);
+        assert_eq!(out.alt_data.as_slice().unwrap(), b"A");
         assert_eq!(out.row_offsets.as_slice().unwrap(), &[0, 1]);
     }
 
@@ -1838,14 +1813,8 @@ mod tests {
         );
         assert_eq!(out.start.as_slice().unwrap(), &[5, 5, 15, 15]);
         assert_eq!(out.ilen.as_slice().unwrap(), &[0, 0, 0, 0]);
-        assert_eq!(
-            out.alt_data.as_slice().unwrap(),
-            &[b'A', b'A', b'C', b'C']
-        );
-        assert_eq!(
-            out.alt_seq_offsets.as_slice().unwrap(),
-            &[0, 1, 2, 3, 4]
-        );
+        assert_eq!(out.alt_data.as_slice().unwrap(), b"AACC");
+        assert_eq!(out.alt_seq_offsets.as_slice().unwrap(), &[0, 1, 2, 3, 4]);
     }
 
     /// Wave B PR-B2 (#317/#319): the AF keep must AND-compose with the region-overlap
@@ -1900,7 +1869,7 @@ mod tests {
         // Only v2 (region PASS, af PASS) survives the AND-composed keep.
         assert_eq!(out.start.as_slice().unwrap(), &[14]);
         assert_eq!(out.ilen.as_slice().unwrap(), &[0]);
-        assert_eq!(out.alt_data.as_slice().unwrap(), &[b'G']);
+        assert_eq!(out.alt_data.as_slice().unwrap(), b"G");
         assert_eq!(out.row_offsets.as_slice().unwrap(), &[0, 1]);
     }
 

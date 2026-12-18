@@ -133,11 +133,9 @@ impl WindowModeConfig {
                     (Some(lut), None) => TokenLut::U8(lut),
                     (None, Some(lut)) => TokenLut::I32(lut),
                     _ => {
-                        return Err(
-                            "exactly one of win_token_lut_u8/win_token_lut_i32 must be \
+                        return Err("exactly one of win_token_lut_u8/win_token_lut_i32 must be \
                              given to configure variant-windows output"
-                                .to_string(),
-                        );
+                            .to_string());
                     }
                 };
                 Ok(Some(WindowModeConfig {
@@ -335,6 +333,16 @@ pub fn gather_alleles(
     (data, seq_offsets)
 }
 
+/// `(alt_data, alt_offsets, start, ilen, ref_data, ref_offsets)` columns for one window.
+pub type VariantRows = (
+    Array1<u8>,
+    Array1<i64>,
+    Array1<i32>,
+    Array1<i32>,
+    Option<Array1<u8>>,
+    Option<Array1<i64>>,
+);
+
 /// Window CSR -> flat variant buffers (issue #276 Wave B PR-B1). Shared by every
 /// streaming backend's variants-output generate path (`RecordBackend::generate_variants`
 /// for VCF/PGEN; the SVAR1 path reuses this too — see that backend's task). Takes the
@@ -359,14 +367,7 @@ pub fn assemble_variants_window(
     alt_alleles: ArrayView1<u8>,
     alt_offsets: ArrayView1<i64>,
     ref_src: Option<(ArrayView1<u8>, ArrayView1<i64>)>,
-) -> (
-    Array1<u8>,
-    Array1<i64>,
-    Array1<i32>,
-    Array1<i32>,
-    Option<Array1<u8>>,
-    Option<Array1<i64>>,
-) {
+) -> VariantRows {
     let (alt_data, alt_seq_offsets) = gather_alleles(v_idxs, alt_alleles, alt_offsets);
     let start: Array1<i32> = v_idxs.iter().map(|&vi| v_starts[vi as usize]).collect();
     let ilen: Array1<i32> = v_idxs.iter().map(|&vi| ilens[vi as usize]).collect();
@@ -377,7 +378,14 @@ pub fn assemble_variants_window(
         }
         None => (None, None),
     };
-    (alt_data, alt_seq_offsets, start, ilen, ref_data, ref_seq_offsets)
+    (
+        alt_data,
+        alt_seq_offsets,
+        start,
+        ilen,
+        ref_data,
+        ref_seq_offsets,
+    )
 }
 
 /// Reverse-complement the alleles of mask-selected `(b*p)` rows, in place.
@@ -751,8 +759,12 @@ mod tests {
         let var_offsets = arr1(&[0i64, 1, 1, 2]);
         let seq_offsets = arr1(&[0i64, 2, 3]);
         let dummy = arr1(&[78u8]); // "N"
-        let (nd, nvar, nseq) =
-            fill_empty_seq_u8(data.view(), var_offsets.view(), seq_offsets.view(), dummy.view());
+        let (nd, nvar, nseq) = fill_empty_seq_u8(
+            data.view(),
+            var_offsets.view(),
+            seq_offsets.view(),
+            dummy.view(),
+        );
         // new_var: row 0 has 1 var, row 1 empty→1 dummy, row 2 has 1 var → [0,1,2,3]
         assert_eq!(nvar.to_vec(), vec![0i64, 1, 2, 3]);
         // new_seq: var0 len=2, dummy len=1, var2 len=1 → [0,2,3,4]
@@ -771,8 +783,12 @@ mod tests {
         let var_offsets = arr1(&[0i64, 0, 2]);
         let seq_offsets = arr1(&[0i64, 2, 5]);
         let dummy = arr1(&[999i32]);
-        let (nd, nvar, nseq) =
-            fill_empty_seq_i32(data.view(), var_offsets.view(), seq_offsets.view(), dummy.view());
+        let (nd, nvar, nseq) = fill_empty_seq_i32(
+            data.view(),
+            var_offsets.view(),
+            seq_offsets.view(),
+            dummy.view(),
+        );
         // new_var: row 0 empty→1, row 1 has 2 → [0,1,3]
         assert_eq!(nvar.to_vec(), vec![0i64, 1, 3]);
         // new_seq: dummy len=1, var0 len=2, var1 len=3 → [0,1,3,6]
@@ -789,7 +805,12 @@ mod tests {
         let seq_offsets = ndarray::array![0i64, 2, 3, 5];
         let var_offsets = ndarray::array![0i64, 2, 3];
         let to_rc_row = ndarray::array![true, false];
-        rc_alleles_inplace(&mut data, seq_offsets.view(), var_offsets.view(), to_rc_row.view());
+        rc_alleles_inplace(
+            &mut data,
+            seq_offsets.view(),
+            var_offsets.view(),
+            to_rc_row.view(),
+        );
         // row0: "AC"->"GT", "G"->"C"; row1 "TT" untouched.
         assert_eq!(&data, b"GTCTT");
     }
@@ -800,7 +821,12 @@ mod tests {
         let seq_offsets = ndarray::array![0i64, 1, 3];
         let var_offsets = ndarray::array![0i64, 2];
         let to_rc_row = ndarray::array![false];
-        rc_alleles_inplace(&mut data, seq_offsets.view(), var_offsets.view(), to_rc_row.view());
+        rc_alleles_inplace(
+            &mut data,
+            seq_offsets.view(),
+            var_offsets.view(),
+            to_rc_row.view(),
+        );
         assert_eq!(&data, b"ACG");
     }
 
@@ -811,7 +837,12 @@ mod tests {
         let seq_offsets = ndarray::array![0i64, 0, 3];
         let var_offsets = ndarray::array![0i64, 2];
         let to_rc_row = ndarray::array![true];
-        rc_alleles_inplace(&mut data, seq_offsets.view(), var_offsets.view(), to_rc_row.view());
+        rc_alleles_inplace(
+            &mut data,
+            seq_offsets.view(),
+            var_offsets.view(),
+            to_rc_row.view(),
+        );
         // "" stays ""; "ACN" -> revcomp -> "NGT".
         assert_eq!(&data, b"NGT");
     }
@@ -894,10 +925,15 @@ mod tests {
     #[test]
     fn window_mode_config_from_python_builds_i32_lut() {
         let lut = Array1::from_vec(vec![300i32, 1, 2, 3]);
-        let out =
-            WindowModeConfig::from_python(Some("window"), Some("window"), Some(2), None, Some(lut.clone()))
-                .unwrap()
-                .unwrap();
+        let out = WindowModeConfig::from_python(
+            Some("window"),
+            Some("window"),
+            Some(2),
+            None,
+            Some(lut.clone()),
+        )
+        .unwrap()
+        .unwrap();
         match out.token_lut {
             TokenLut::I32(l) => assert_eq!(l, lut),
             TokenLut::U8(_) => panic!("expected TokenLut::I32"),

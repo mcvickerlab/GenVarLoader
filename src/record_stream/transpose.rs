@@ -209,10 +209,10 @@ mod tests {
         // 2 variants, 2 samples, ploidy 2. BitGrid3 dims (V, S, P), C-order flat index
         // is v*S*P + s*P + p.
         let mut genos = BitGrid3::zeros(2, 2, 2);
-        genos.or_bit(0 * 2 * 2 + 0 * 2 + 0, true); // v0, sample0, ploid0 -> hap0
-        genos.or_bit(0 * 2 * 2 + 1 * 2 + 0, true); // v0, sample1, ploid0 -> hap2
-        genos.or_bit(1 * 2 * 2 + 1 * 2 + 0, true); // v1, sample1, ploid0 -> hap2
-        genos.or_bit(1 * 2 * 2 + 1 * 2 + 1, true); // v1, sample1, ploid1 -> hap3
+        genos.or_bit(0, true); // v0, sample0, ploid0 -> hap0
+        genos.or_bit(2, true); // v0, sample1, ploid0 -> hap2
+        genos.or_bit(2 * 2 + 2, true); // v1, sample1, ploid0 -> hap2
+        genos.or_bit(2 * 2 + 2 + 1, true); // v1, sample1, ploid1 -> hap3
         DenseChunk {
             chunk_id: 0,
             pos: vec![10, 20],
@@ -231,9 +231,7 @@ mod tests {
 
     #[test]
     fn transpose_emits_variant_indices_hap_major() {
-        let _guard = FILLER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = FILLER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let chunk = dense_fixture();
         let mut slot = DecodedWindow::default();
         fill_decoded_window(&chunk, 2, 2, false, &[], &mut slot);
@@ -250,9 +248,7 @@ mod tests {
 
     #[test]
     fn transpose_empty_chunk_is_all_zero_csr() {
-        let _guard = FILLER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = FILLER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let genos = BitGrid3::zeros(0, 2, 2);
         let chunk = DenseChunk {
             chunk_id: 0,
@@ -276,14 +272,12 @@ mod tests {
 
     #[test]
     fn transpose_monomorphic_hap_all_bits_on_one_variant() {
-        let _guard = FILLER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = FILLER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 1 variant, 3 samples, ploidy 2 = 6 haps. All 6 haps carry the single variant.
         let mut genos = BitGrid3::zeros(1, 3, 2);
         for s in 0..3 {
             for p in 0..2 {
-                genos.or_bit(0 * 3 * 2 + s * 2 + p, true);
+                genos.or_bit(s * 2 + p, true);
             }
         }
         let chunk = DenseChunk {
@@ -311,9 +305,7 @@ mod tests {
 
     #[test]
     fn word_reads_counter_tracks_transpose_work() {
-        let _guard = FILLER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = FILLER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         word_reads_reset();
         assert_eq!(word_reads(), 0);
         let chunk = dense_fixture(); // 2 var, 2 samples, ploidy 2
@@ -327,9 +319,7 @@ mod tests {
 
     #[test]
     fn word_transpose_matches_naive_on_sparse_grid() {
-        let _guard = FILLER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = FILLER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (n_var, n_samples, ploidy) = (37usize, 11usize, 2usize);
         let mut genos = BitGrid3::zeros(n_var, n_samples, ploidy);
         // Deterministic sparse pattern (~5% density).
@@ -379,9 +369,7 @@ mod tests {
     /// is copied verbatim into `slot.afs`, parallel to `v_starts`.
     #[test]
     fn afs_copied_from_info_staged_float_column() {
-        let _guard = FILLER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = FILLER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut chunk = dense_fixture();
         chunk.info_staged = vec![StagedColumn::Float(vec![0.1f32, 0.9])];
         let mut slot = DecodedWindow::default();
@@ -393,9 +381,7 @@ mod tests {
     /// empty ⇒ `slot.afs` stays empty (the no-filter no-op contract).
     #[test]
     fn afs_empty_when_info_staged_empty() {
-        let _guard = FILLER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = FILLER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let chunk = dense_fixture(); // info_staged: Vec::new()
         let mut slot = DecodedWindow::default();
         fill_decoded_window(&chunk, 2, 2, false, &[], &mut slot);
@@ -407,9 +393,7 @@ mod tests {
     /// slot, must clear `afs` (catches a missing `.clear()`).
     #[test]
     fn afs_cleared_on_recycle_across_windows() {
-        let _guard = FILLER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = FILLER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut with_af = dense_fixture();
         with_af.info_staged = vec![StagedColumn::Float(vec![0.1f32, 0.9])];
         let mut slot = DecodedWindow::default();
