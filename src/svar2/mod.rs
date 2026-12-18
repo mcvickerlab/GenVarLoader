@@ -211,7 +211,10 @@ pub fn split_to_flat(br: &BatchResultSplit) -> FlatChannels {
     let dense_total: usize = (0..n_q)
         .map(|q| {
             let Range { start: ss, end: se } = br.dense_snp_range[q].clone();
-            let Range { start: is_, end: ie } = br.dense_indel_range[q].clone();
+            let Range {
+                start: is_,
+                end: ie,
+            } = br.dense_indel_range[q].clone();
             (se - ss) + (ie - is_)
         })
         .sum();
@@ -225,7 +228,10 @@ pub fn split_to_flat(br: &BatchResultSplit) -> FlatChannels {
             dense_pos.push(br.dense_snp[j].position as i32);
             dense_key.push(br.dense_snp[j].key as i32);
         }
-        let Range { start: is_, end: ie } = br.dense_indel_range[q].clone();
+        let Range {
+            start: is_,
+            end: ie,
+        } = br.dense_indel_range[q].clone();
         for j in is_..ie {
             dense_pos.push(br.dense_indel[j].position as i32);
             dense_key.push(br.dense_indel[j].key as i32);
@@ -242,7 +248,10 @@ pub fn split_to_flat(br: &BatchResultSplit) -> FlatChannels {
     let total_bits: usize = (0..n_q)
         .map(|q| {
             let Range { start: ss, end: se } = br.dense_snp_range[q].clone();
-            let Range { start: is_, end: ie } = br.dense_indel_range[q].clone();
+            let Range {
+                start: is_,
+                end: ie,
+            } = br.dense_indel_range[q].clone();
             ((se - ss) + (ie - is_)) * ploidy
         })
         .sum();
@@ -261,7 +270,10 @@ pub fn split_to_flat(br: &BatchResultSplit) -> FlatChannels {
     let mut h = 0usize;
     for q in 0..n_q {
         let Range { start: ss, end: se } = br.dense_snp_range[q].clone();
-        let Range { start: is_, end: ie } = br.dense_indel_range[q].clone();
+        let Range {
+            start: is_,
+            end: ie,
+        } = br.dense_indel_range[q].clone();
         for _hap in 0..ploidy {
             let snp_base = br.dense_snp_present_off[h];
             for k in 0..(se - ss) {
@@ -393,8 +405,16 @@ pub fn decode_variants_from_split(
         );
     }
     if filter_exonic {
-        assert_eq!(region_starts.len(), n_q, "one region start is required per query");
-        assert_eq!(region_ends.len(), n_q, "one region end is required per query");
+        assert_eq!(
+            region_starts.len(),
+            n_q,
+            "one region start is required per query"
+        );
+        assert_eq!(
+            region_ends.len(),
+            n_q,
+            "one region end is required per query"
+        );
     }
 
     struct ChunkDecoded {
@@ -431,7 +451,10 @@ pub fn decode_variants_from_split(
         for h in hap_range {
             let q = h / ploidy;
             let Range { start: ss, end: se } = br.dense_snp_range[q].clone();
-            let Range { start: is_, end: ie } = br.dense_indel_range[q].clone();
+            let Range {
+                start: is_,
+                end: ie,
+            } = br.dense_indel_range[q].clone();
             let vk_lo = br.vk_off[h];
             let vk_hi = br.vk_off[h + 1];
             let snp_base = br.dense_snp_present_off[h];
@@ -449,8 +472,7 @@ pub fn decode_variants_from_split(
                 while i_sn < se && !bits_get_bit(&br.dense_snp_present, snp_base + (i_sn - ss)) {
                     i_sn += 1;
                 }
-                while i_in < ie
-                    && !bits_get_bit(&br.dense_indel_present, indel_base + (i_in - is_))
+                while i_in < ie && !bits_get_bit(&br.dense_indel_present, indel_base + (i_in - is_))
                 {
                     i_in += 1;
                 }
@@ -460,9 +482,21 @@ pub fn decode_variants_from_split(
                 if !has_vk && !has_sn && !has_in {
                     break;
                 }
-                let p_vk = if has_vk { br.vk[i_vk].position } else { u32::MAX };
-                let p_sn = if has_sn { br.dense_snp[i_sn].position } else { u32::MAX };
-                let p_in = if has_in { br.dense_indel[i_in].position } else { u32::MAX };
+                let p_vk = if has_vk {
+                    br.vk[i_vk].position
+                } else {
+                    u32::MAX
+                };
+                let p_sn = if has_sn {
+                    br.dense_snp[i_sn].position
+                } else {
+                    u32::MAX
+                };
+                let p_in = if has_in {
+                    br.dense_indel[i_in].position
+                } else {
+                    u32::MAX
+                };
                 let (p, key, chan, cidx) = if has_vk && p_vk <= p_sn && p_vk <= p_in {
                     let e = &br.vk[i_vk];
                     let out = (e.position, e.key, 0u8, i_vk);
@@ -587,20 +621,8 @@ pub fn decode_variants_from_split(
         pos.extend_from_slice(&chunk.pos);
         ilen.extend_from_slice(&chunk.ilen);
         alt_bytes.extend_from_slice(&chunk.alt_bytes);
-        str_off.extend(
-            chunk
-                .str_off
-                .into_iter()
-                .skip(1)
-                .map(|o| byte_base + o),
-        );
-        var_off.extend(
-            chunk
-                .var_off
-                .into_iter()
-                .skip(1)
-                .map(|o| var_base + o),
-        );
+        str_off.extend(chunk.str_off.into_iter().skip(1).map(|o| byte_base + o));
+        var_off.extend(chunk.var_off.into_iter().skip(1).map(|o| var_base + o));
         for (dst, src) in field_bufs.iter_mut().zip(chunk.field_bufs) {
             dst.extend_from_slice(&src);
         }
@@ -733,6 +755,7 @@ pub(crate) fn svar2_readbound_chain(
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)] // single-element `Vec<Range<usize>>` fixtures are intended
 mod tests {
     use super::*;
 
@@ -1048,9 +1071,8 @@ mod tests {
             ..Default::default()
         };
 
-        let (soa, _bufs) = decode_variants_from_split(
-            &br, &[], &[0], &[], &[], &[], &[], &[], &[], false, false,
-        );
+        let (soa, _bufs) =
+            decode_variants_from_split(&br, &[], &[0], &[], &[], &[], &[], &[], &[], false, false);
 
         // Position-sorted: var_key SNP@5, dense/snp@8, dense/indel@12.
         assert_eq!(soa.var_off, vec![0, 3]);
@@ -1060,28 +1082,16 @@ mod tests {
         // Pure-del ALT is empty -> the 3rd variant's [start, end) is [2, 2).
         assert_eq!(soa.str_off, vec![0, 1, 2, 2]);
 
-        let (parallel, _bufs) = decode_variants_from_split(
-            &br, &[], &[0], &[], &[], &[], &[], &[], &[], false, true,
-        );
+        let (parallel, _bufs) =
+            decode_variants_from_split(&br, &[], &[0], &[], &[], &[], &[], &[], &[], false, true);
         assert_eq!(parallel.pos, soa.pos);
         assert_eq!(parallel.ilen, soa.ilen);
         assert_eq!(parallel.alt_bytes, soa.alt_bytes);
         assert_eq!(parallel.str_off, soa.str_off);
         assert_eq!(parallel.var_off, soa.var_off);
 
-        let (exonic, _bufs) = decode_variants_from_split(
-            &br,
-            &[],
-            &[0],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[0],
-            &[10],
-            true,
-            true,
-        );
+        let (exonic, _bufs) =
+            decode_variants_from_split(&br, &[], &[0], &[], &[], &[], &[], &[0], &[10], true, true);
         assert_eq!(exonic.pos, vec![5, 8]);
         assert_eq!(exonic.var_off, vec![0, 2]);
     }
@@ -1113,12 +1123,30 @@ mod tests {
             vk: vec![],
             vk_off: vec![0, 0, 0, 0, 0],
             dense_snp: vec![
-                KeyRef { position: 10, key: k(b"A") },
-                KeyRef { position: 11, key: k(b"C") },
-                KeyRef { position: 12, key: k(b"G") },
-                KeyRef { position: 50, key: k(b"T") },
-                KeyRef { position: 51, key: k(b"A") },
-                KeyRef { position: 52, key: k(b"C") },
+                KeyRef {
+                    position: 10,
+                    key: k(b"A"),
+                },
+                KeyRef {
+                    position: 11,
+                    key: k(b"C"),
+                },
+                KeyRef {
+                    position: 12,
+                    key: k(b"G"),
+                },
+                KeyRef {
+                    position: 50,
+                    key: k(b"T"),
+                },
+                KeyRef {
+                    position: 51,
+                    key: k(b"A"),
+                },
+                KeyRef {
+                    position: 52,
+                    key: k(b"C"),
+                },
             ],
             dense_snp_range: vec![0..3, 3..6],
             // Per-hap snp-bit widths 3,3,3,3 -> offsets 0,3,6,9,12. Bitstream
@@ -1128,8 +1156,14 @@ mod tests {
             dense_snp_present: vec![213, 8],
             dense_snp_present_off: vec![0, 3, 6, 9, 12],
             dense_indel: vec![
-                KeyRef { position: 13, key: svar2_codec::encode_pure_del(-2) },
-                KeyRef { position: 14, key: svar2_codec::encode_pure_del(-5) },
+                KeyRef {
+                    position: 13,
+                    key: svar2_codec::encode_pure_del(-2),
+                },
+                KeyRef {
+                    position: 14,
+                    key: svar2_codec::encode_pure_del(-5),
+                },
             ],
             dense_indel_range: vec![0..2, 2..2],
             // Per-hap indel-bit widths 2,2,0,0 -> offsets 0,2,4,4,4.
@@ -1139,9 +1173,8 @@ mod tests {
             ..Default::default()
         };
 
-        let (soa, _bufs) = decode_variants_from_split(
-            &br, &[], &[0], &[], &[], &[], &[], &[], &[], false, false,
-        );
+        let (soa, _bufs) =
+            decode_variants_from_split(&br, &[], &[0], &[], &[], &[], &[], &[], &[], false, false);
 
         // hap0 (q0): snp present [1,0,1] -> keeps pos10("A"),pos12("G");
         //   indel present [1,0] -> keeps pos13(ilen -2).
@@ -1155,9 +1188,8 @@ mod tests {
         assert_eq!(soa.str_off, vec![0, 1, 2, 2, 3, 3, 4, 5, 6]);
         assert_eq!(soa.var_off, vec![0, 3, 5, 7, 8]);
 
-        let (parallel, _bufs) = decode_variants_from_split(
-            &br, &[], &[0], &[], &[], &[], &[], &[], &[], false, true,
-        );
+        let (parallel, _bufs) =
+            decode_variants_from_split(&br, &[], &[0], &[], &[], &[], &[], &[], &[], false, true);
         assert_eq!(parallel.pos, soa.pos);
         assert_eq!(parallel.ilen, soa.ilen);
         assert_eq!(parallel.alt_bytes, soa.alt_bytes);
@@ -1246,7 +1278,6 @@ mod tests {
             dense_indel_range: vec![0..1],
             dense_indel_present: vec![0b1],
             dense_indel_present_off: vec![0, 1],
-            ..Default::default()
         };
 
         let (_tmp, fields) = make_identity_i32_fields(); // keep _tmp alive: it owns the tempdir
@@ -1275,8 +1306,10 @@ mod tests {
         //   dense-snp     -> sub 2, abs row  3 -> 100*2+3   = 203
         //   dense-indel   -> sub 3, abs row  4 -> 100*3+4   = 304
         let vals: Vec<i32> = bufs[0]
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
             .collect();
         assert_eq!(vals, vec![5, 102, 203, 304]);
     }
@@ -1338,7 +1371,6 @@ mod tests {
             dense_indel_range: vec![0..0],
             dense_indel_present: vec![],
             dense_indel_present_off: vec![0, 0],
-            ..Default::default()
         };
 
         let (soa, bufs) = decode_variants_from_split(
@@ -1358,8 +1390,10 @@ mod tests {
         assert_eq!(soa.pos, vec![10, 20]);
 
         let vals: Vec<i32> = bufs[0]
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
             .collect();
         // var_key FORMAT is UNSTRIDED: a var_key entry is already a per-CALL
         // value, so the element index is the call index directly (5), NOT

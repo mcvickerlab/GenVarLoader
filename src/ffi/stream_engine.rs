@@ -54,12 +54,12 @@
 use std::sync::Arc;
 
 use ndarray::{Array1, Array2};
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
+use numpy::{IntoPyArray, PyReadonlyArray1};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::ffi::stream_core::{EngineBackend, StreamEngineCore};
+use crate::ffi::stream_core::{HapBatch, EngineBackend, StreamEngineCore};
 use crate::record_stream::transpose::InfoVals;
 use crate::svar1::store::Svar1Store;
 
@@ -249,8 +249,7 @@ impl Svar1Backend {
             let (r_s, r_e) = job.regions[ri];
             let os = slot.o_starts[o_lo + r] as usize;
             let oe = slot.o_stops[o_lo + r] as usize;
-            for o in os..oe {
-                let gvi = geno[o];
+            for (o, &gvi) in geno.iter().enumerate().take(oe).skip(os) {
                 let v_start = self.v_starts[gvi as usize] as i64;
                 let v_ilen = self.ilens[gvi as usize] as i64;
                 let v_end = v_start - v_ilen.min(0) + 1;
@@ -360,7 +359,7 @@ impl EngineBackend for Svar1Backend {
         slot: &FilledWindow,
         row_lo: usize,
         row_hi: usize,
-    ) -> anyhow::Result<(Array1<u8>, Option<Array1<i32>>, Option<Array1<i32>>, Array1<i64>)> {
+    ) -> anyhow::Result<HapBatch> {
         let ploidy = self.store.ploidy();
         let job = &self.jobs[job_idx];
         let c = &self.contigs[job.contig_idx];
@@ -667,7 +666,7 @@ impl Svar1StreamEngine {
     #[cfg(test)]
     fn next_batch_core(
         &self,
-    ) -> Option<anyhow::Result<(Array1<u8>, Option<Array1<i32>>, Option<Array1<i32>>, Array1<i64>)>>
+    ) -> Option<anyhow::Result<HapBatch>>
     {
         self.core.next_batch_core()
     }
@@ -967,7 +966,7 @@ impl Svar1StreamEngine {
     fn next_batch<'py>(
         &self,
         py: Python<'py>,
-    ) -> PyResult<Option<(Bound<'py, PyArray1<u8>>, Bound<'py, PyArray1<i64>>)>> {
+    ) -> PyResult<Option<crate::ffi::ArrOff<'py, u8>>> {
         let out = py.detach(|| self.core.next_batch_core());
         match out {
             None => Ok(None),
@@ -987,14 +986,7 @@ impl Svar1StreamEngine {
     fn next_batch_annotated<'py>(
         &self,
         py: Python<'py>,
-    ) -> PyResult<
-        Option<(
-            Bound<'py, PyArray1<u8>>,
-            Bound<'py, PyArray1<i32>>,
-            Bound<'py, PyArray1<i32>>,
-            Bound<'py, PyArray1<i64>>,
-        )>,
-    > {
+    ) -> PyResult<Option<crate::ffi::SeqAnnotOff<'py>>> {
         let out = py.detach(|| self.core.next_batch_core());
         match out {
             None => Ok(None),

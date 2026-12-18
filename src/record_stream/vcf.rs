@@ -260,7 +260,7 @@ impl VcfWindowFiller {
         }
         for (name, is_float) in info_fields {
             fields.push(FieldSpec {
-                name: name.clone().into(),
+                name: name.clone(),
                 category: FieldCategory::Info,
                 htype: if *is_float {
                     HtslibType::Float
@@ -505,7 +505,7 @@ mod tests {
     ///     alen<rlen => deletion branch, del_ref_len = rlen-k = 4,
     ///     ilen = 1-4 = -3. r[0]='A' == a[0]='A' => clean anchor (pure DEL):
     ///     pos = POS+k = 20 (0-based), alt = [r[0]] = 'A'.
-    ///   Atoms are heap-ordered by (pos, seq), so v0=SNP@10, v1=DEL@20.
+    ///     Atoms are heap-ordered by (pos, seq), so v0=SNP@10, v1=DEL@20.
     ///
     /// Expected per-hap CSR (hap-major s1p0,s1p1,s2p0,s2p1; `fill_decoded_window`
     /// scans variants ascending per hap): s1 GT for v0 is 0|1 (ALT on p1 only), 0|0

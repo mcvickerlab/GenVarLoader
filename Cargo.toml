@@ -89,9 +89,15 @@ version = "0.29"
 features = ["auto-initialize"]
 
 # Perf call-graph attribution only (`perf report --children`). Inherits release
-# codegen and adds line tables + frame pointers. NEVER the gate artifact — all
-# throughput/asm gate numbers come from the plain `--release` build.
+# codegen and adds line tables. NEVER the gate artifact — all throughput/asm gate
+# numbers come from the plain `--release` build.
+#
+# Frame pointers are NOT a Cargo profile key (`force-frame-pointers` was silently
+# ignored, with an "unused manifest key" warning). `perf --call-graph fp` needs them
+# via rustc, so build with:
+#   RUSTFLAGS="-C force-frame-pointers=yes" maturin develop --profile profiling
+# (`[profile.*] rustflags` is still unstable, and a `.cargo/config.toml` rustflags
+# entry would apply to every build, not just this profile.)
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"
-force-frame-pointers = true

@@ -104,8 +104,9 @@ pub fn write_track(
                         let bw = match readers.entry(path.clone()) {
                             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                             std::collections::hash_map::Entry::Vacant(e) => {
-                                let reader = BigWigRead::open_file(path)
-                                    .with_context(|| format!("Error opening bigWig {}", path.display()))?;
+                                let reader = BigWigRead::open_file(path).with_context(|| {
+                                    format!("Error opening bigWig {}", path.display())
+                                })?;
                                 e.insert(reader)
                             }
                         };
@@ -121,13 +122,24 @@ pub fn write_track(
                                 }
                             })
                             .exactly_one()
-                            .map_err(|_| anyhow::anyhow!("Contig {:?} not found or multiple contigs match in {}", contig, path.display()))?;
+                            .map_err(|_| {
+                                anyhow::anyhow!(
+                                    "Contig {:?} not found or multiple contigs match in {}",
+                                    contig,
+                                    path.display()
+                                )
+                            })?;
                         let q_start = c.start.max(0) as u32;
                         let q_end = c.end.clamp(0, max_len as i64) as u32;
                         let vals: Vec<Value> = if q_start < q_end {
                             bw.get_interval(name.as_str(), q_start, q_end)
-                                .with_context(|| format!("Error reading intervals for contig {:?} in {}", contig, path.display()))?
-                                .into_iter()
+                                .with_context(|| {
+                                    format!(
+                                        "Error reading intervals for contig {:?} in {}",
+                                        contig,
+                                        path.display()
+                                    )
+                                })?
                                 .map(|v| v.with_context(|| "Error reading interval value"))
                                 .collect::<Result<Vec<_>>>()?
                         } else {
@@ -251,7 +263,6 @@ pub fn count_intervals(
                     *n = MaybeUninit::new(
                         bw.get_interval(contig.as_str(), r_start, r_end)
                             .expect("Error starting interval reading")
-                            .into_iter()
                             .count() as i32,
                     );
                 })
@@ -268,6 +279,8 @@ pub fn count_intervals(
     }
 }
 
+/// # Safety
+///
 /// This is an UNSAFE function because it assumes the offsets exactly correspond to the intervals
 /// in the bigwig files. If arbitrary offsets are used, this function can cause data races or
 /// segfault by writing to unallocated memory. The only offsets that are valid are those from
@@ -314,7 +327,6 @@ pub unsafe fn intervals(
 
                 bw.get_interval(contig.as_str(), r_start, r_end)
                     .expect("Begin reading intervals")
-                    .into_iter()
                     .enumerate()
                     .for_each(|(i, itv)| {
                         let Value { start, end, value } = itv.expect("Read interval");
@@ -373,8 +385,13 @@ mod tests {
 
         // Oracle: count_intervals (per contig) + intervals, replicating the Python path.
         // Region 0 and 1 are both on chr1; build expected offsets + packed bytes.
-        let n0 = count_intervals(&paths, "chr1", array![0i32, 50].view(), array![200i32, 110].view())
-            .unwrap(); // (regions, samples)
+        let n0 = count_intervals(
+            &paths,
+            "chr1",
+            array![0i32, 50].view(),
+            array![200i32, 110].view(),
+        )
+        .unwrap(); // (regions, samples)
         let offsets: Vec<i64> = {
             let mut acc = 0i64;
             let mut v = vec![0i64];
@@ -400,12 +417,24 @@ mod tests {
         // Expand the shared streams: each row is a [lo, hi) slice clipped to
         // its region's bounds, which must equal the per-region oracle.
         let rd_i32 = |f: &str| -> Vec<i32> {
-            fs::read(tmp.join(f)).unwrap().chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect()
+            fs::read(tmp.join(f))
+                .unwrap()
+                .chunks(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
         };
         let st = rd_i32("starts.npy");
         let en = rd_i32("ends.npy");
-        let va: Vec<f32> = fs::read(tmp.join("values.npy")).unwrap().chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-        let rows: Vec<i64> = fs::read(tmp.join("rows.npy")).unwrap().chunks(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+        let va: Vec<f32> = fs::read(tmp.join("values.npy"))
+            .unwrap()
+            .chunks(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let rows: Vec<i64> = fs::read(tmp.join("rows.npy"))
+            .unwrap()
+            .chunks(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
         let bounds = rd_i32("bounds.npy");
         assert_eq!(bounds, vec![0, 200, 50, 110]);
         let n_samples = paths.len();
@@ -463,7 +492,10 @@ mod coalesce_tests {
             v(9, 10, f32::NAN),
             v(10, 11, f32::NAN), // NaN runs merge (bitwise equal)
         ]);
-        let got: Vec<(u32, u32, u32)> = got.iter().map(|x| (x.start, x.end, x.value.to_bits())).collect();
+        let got: Vec<(u32, u32, u32)> = got
+            .iter()
+            .map(|x| (x.start, x.end, x.value.to_bits()))
+            .collect();
         assert_eq!(
             got,
             vec![

@@ -154,16 +154,16 @@ impl HapSink for ByteSink<'_, '_> {
 ///
 /// # Parameters
 /// - `n_variants`  – number of variants this haplotype sees, i.e. `0..n_variants` are
-///                   valid indices into `provide`
+///   valid indices into `provide`
 /// - `provide`     – `Fn(v) -> (v_pos, v_diff, allele, annot_id)` for `v in 0..n_variants`:
-///                   `v_pos` genomic start, `v_diff` ilen (`alt_len - ref_len` for
-///                   atomized variants), `allele` the full ALT allele bytes (borrowed or
-///                   owned via `Cow`), `annot_id` the value written into `annot_v_idxs`
-///                   when the variant is applied. The named lifetime `'a` ties the
-///                   returned `Cow`'s borrow to the driver-call scope (`alt_flat` for
-///                   SVAR1; `lut_bytes` for SVAR2) — using `Cow<'_, ...>` here instead
-///                   would force a higher-ranked bound that fails to unify across the
-///                   call sites.
+///   `v_pos` genomic start, `v_diff` ilen (`alt_len - ref_len` for
+///   atomized variants), `allele` the full ALT allele bytes (borrowed or
+///   owned via `Cow`), `annot_id` the value written into `annot_v_idxs`
+///   when the variant is applied. The named lifetime `'a` ties the
+///   returned `Cow`'s borrow to the driver-call scope (`alt_flat` for
+///   SVAR1; `lut_bytes` for SVAR2) — using `Cow<'_, ...>` here instead
+///   would force a higher-ranked bound that fails to unify across the
+///   call sites.
 /// - `shift`       – total amount to shift by (i64)
 /// - `ref_len`     – length of the reference contig
 /// - `ref_start`   – start position into the reference; may be negative (i64)
@@ -354,7 +354,7 @@ pub(crate) fn reconstruct_haplotype_core<'a, S: HapSink>(
 /// - `keep`        – optional per-haplotype-variant mask; `None` means use all
 /// - `annot_v_idxs`  – optional annotation: variant index per output position (i32; -1 = ref/pad)
 /// - `annot_ref_pos` – optional annotation: reference position per output position (i32;
-///                     -1 = leading pad, i32::MAX = trailing pad)
+///   -1 = leading pad, i32::MAX = trailing pad)
 #[allow(clippy::too_many_arguments)]
 pub fn reconstruct_haplotype_from_sparse(
     v_idxs: ArrayView1<i32>,
@@ -924,6 +924,7 @@ mod tests {
     use ndarray::{arr1, Array1};
 
     /// Helper: run the kernel and return (out, annot_v_idxs, annot_ref_pos)
+    #[allow(clippy::too_many_arguments)] // test helper mirrors kernel signature
     fn run(
         v_idxs: &[i32],
         v_starts: &[i32],
@@ -942,7 +943,7 @@ mod tests {
         let mut av = Array1::<i32>::from_elem(out_len, 0i32);
         let mut ap = Array1::<i32>::from_elem(out_len, 0i32);
 
-        let keep_arr: Option<Array1<bool>> = keep.map(|k| arr1(k));
+        let keep_arr: Option<Array1<bool>> = keep.map(arr1);
 
         if annotate {
             reconstruct_haplotype_from_sparse(

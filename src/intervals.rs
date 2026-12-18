@@ -16,6 +16,7 @@ use rayon::prelude::*;
 /// When `parallel=true` the outer query loop is dispatched via rayon using the
 /// split_at_mut cursor idiom (same as C1/C2) so per-query out slices are
 /// provably disjoint — no raw `*mut` in the closure.
+#[allow(clippy::too_many_arguments)] // flat kernel signature; arrays are independent inputs
 pub fn intervals_to_tracks(
     offset_idxs: ArrayView1<i64>,
     starts: ArrayView1<i32>,
@@ -130,6 +131,7 @@ mod tests {
     use super::*;
 
     /// Helper: run the kernel on owned arrays, return the out buffer.
+    #[allow(clippy::too_many_arguments)] // test helper mirrors kernel signature
     fn run(
         offset_idxs: &[i64],
         starts: &[i32],
@@ -162,14 +164,14 @@ mod tests {
     fn test_basic_paint() {
         // query_start = 10, interval [11, 13) → start=1, end=3 in a length-5 out
         let result = run(
-            &[0],          // offset_idxs
-            &[10],         // starts (query_start)
-            &[11],         // itv_starts
-            &[13],         // itv_ends
-            &[2.0],        // itv_values
-            &[0, 1],       // itv_offsets
-            5,             // out_len
-            &[0, 5],       // out_offsets
+            &[0],    // offset_idxs
+            &[10],   // starts (query_start)
+            &[11],   // itv_starts
+            &[13],   // itv_ends
+            &[2.0],  // itv_values
+            &[0, 1], // itv_offsets
+            5,       // out_len
+            &[0, 5], // out_offsets
         );
         assert_eq!(result, vec![0.0, 2.0, 2.0, 0.0, 0.0]);
     }
@@ -180,10 +182,10 @@ mod tests {
         let result = run(
             &[0],
             &[0],
-            &[],       // no intervals at all
+            &[], // no intervals at all
             &[],
             &[],
-            &[0, 0],   // itv_offsets: 0..0 → empty
+            &[0, 0], // itv_offsets: 0..0 → empty
             4,
             &[0, 4],
         );
@@ -195,16 +197,7 @@ mod tests {
     #[test]
     fn test_end_clamp() {
         // query_start=0, interval [2, 100) on a length-5 out → painted [2..5)
-        let result = run(
-            &[0],
-            &[0],
-            &[2],
-            &[100],
-            &[7.0],
-            &[0, 1],
-            5,
-            &[0, 5],
-        );
+        let result = run(&[0], &[0], &[2], &[100], &[7.0], &[0, 1], 5, &[0, 5]);
         assert_eq!(result, vec![0.0, 0.0, 7.0, 7.0, 7.0]);
     }
 
@@ -217,7 +210,7 @@ mod tests {
         let result = run(
             &[0],
             &[0],
-            &[5, 6],          // both out of range
+            &[5, 6], // both out of range
             &[7, 8],
             &[3.0, 5.0],
             &[0, 2],
@@ -257,14 +250,14 @@ mod tests {
         // Query 0: offset_idx=0, itv_offsets[0..1]=[0,1] → itv 0, start=1,end=3 in out[0..5]
         // Query 1: offset_idx=1, itv_offsets[1..2]=[1,2] → itv 1, start=0,end=2 in out[5..10]
         let result = run(
-            &[0, 1],       // offset_idxs
-            &[10, 20],     // query starts
-            &[11, 20],     // itv_starts
-            &[13, 22],     // itv_ends
-            &[2.0, 4.0],   // itv_values
-            &[0, 1, 2],    // itv_offsets
-            10,            // out_len (two 5-bp slices)
-            &[0, 5, 10],   // out_offsets
+            &[0, 1],     // offset_idxs
+            &[10, 20],   // query starts
+            &[11, 20],   // itv_starts
+            &[13, 22],   // itv_ends
+            &[2.0, 4.0], // itv_values
+            &[0, 1, 2],  // itv_offsets
+            10,          // out_len (two 5-bp slices)
+            &[0, 5, 10], // out_offsets
         );
         // Query 0: out[1..3] = 2.0; rest 0
         // Query 1: out[5+0..5+2] = 4.0; rest 0
