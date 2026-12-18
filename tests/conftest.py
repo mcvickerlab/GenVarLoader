@@ -11,6 +11,26 @@ predictable. Where a session-scoped opened Dataset is genuinely useful,
 prefer adding it inside the integration test file that needs it.
 """
 
+# Per-worker thread cap under pytest-xdist. MUST run before anything imports
+# genvarloader / numba / numpy: each of those sizes its pool to every core at
+# first use, so N workers x all-cores threads thrashes the host. ``setdefault``
+# so an explicit launch-line value wins. Floor of 4 because
+# tests/dataset/test_streaming_phase2_pr2.py needs >= 3 busy threads.
+import os  # noqa: E402
+
+if "PYTEST_XDIST_WORKER" in os.environ:
+    _n_workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
+    _cap = str(max(4, len(os.sched_getaffinity(0)) // _n_workers))
+    for _var in (
+        "GVL_NUM_THREADS",
+        "NUMBA_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+    ):
+        os.environ.setdefault(_var, _cap)
+
+
 import subprocess
 from pathlib import Path
 
