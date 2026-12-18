@@ -97,6 +97,11 @@ project-includes = ["python/genvarloader", "tests"]
 # main repo), type-checking stale sources and reporting phantom
 # unexpected-keyword/missing-attribute errors for newly added public API.
 search-path = ["python", "tests"]
+# Type-check against pixi's `dev` env (the one CI and the pre-commit hook
+# use), never an auto-detected interpreter: a stray `.venv/` in the checkout
+# otherwise wins, and without its packages (e.g. pytest) pyrefly reports
+# phantom errors that CI does not.
+python-interpreter-path = ".pixi/envs/dev/bin/python"
 disable-search-path-heuristics = true
 # Heuristics disabled: pyrefly otherwise auto-excludes our maturin source dir
 # `python/` because the name collides with the site-packages heuristic.

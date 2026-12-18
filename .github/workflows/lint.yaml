@@ -25,7 +25,7 @@ jobs:
           pixi-version: v0.68.1
           cache: true
           environments: dev
-          locked: false
+          locked: true
           activate-environment: true
       - uses: j178/prek-action@v2
 
@@ -42,7 +42,7 @@ jobs:
           pixi-version: v0.68.1
           cache: true
           environments: dev
-          locked: false
+          locked: true
       - name: Rustfmt
         run: pixi run -e dev cargo fmt --check
       - name: Clippy (lib + tests, warnings are errors)
