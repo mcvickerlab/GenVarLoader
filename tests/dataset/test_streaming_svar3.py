@@ -245,9 +245,9 @@ def test_rejections(src, stores):
 def cold_store(stores, tmp_path_factory) -> Path:
     """A cold (compressed) copy of the SVAR3 store (genoray#239 cold tier).
 
-    Skips when the installed genoray has no ``SparseVar3.compress``; xfails when the
-    Python genoray can write cold stores but the Rust ``genoray_core`` GenVarLoader
-    links cannot yet read them (it needs a pin at a release containing #239).
+    Skips when the installed Python genoray has no ``SparseVar3.compress`` (it
+    ships in the first genoray release after 6.3.0); GenVarLoader's linked
+    ``genoray_core`` reads cold stores.
     """
     from genoray import SparseVar3
 
@@ -255,13 +255,6 @@ def cold_store(stores, tmp_path_factory) -> Path:
         pytest.skip("installed genoray has no SparseVar3.compress (genoray#239)")
     cold = tmp_path_factory.mktemp("svar3_cold") / "cold.svar3"
     SparseVar3(stores[1]).compress(cold)
-    try:
-        from genvarloader.genvarloader import Svar3Store
-
-        Svar3Store(str(cold))
-    except (OSError, ValueError) as e:
-        assert "cold_chunks" in str(e)
-        pytest.xfail(f"linked genoray_core cannot read cold stores: {e}")
     return cold
 
 
