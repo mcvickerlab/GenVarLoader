@@ -13,9 +13,11 @@ timeout (pytest-timeout is not installed), so a hang fails instead of blocking.
 from __future__ import annotations
 
 import dataclasses
+import json
 import pickle
 import subprocess
 import sys
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -116,12 +118,41 @@ def _loader_main(
     _assert_same(_collect(dl), _expected(ds))
 
 
-def _run(kind: str, which: str, svar3, ref, path=None) -> None:
-    """Run :func:`_loader_main` in a fresh interpreter; a hang fails after 300 s."""
-    args = ", ".join(repr(None if a is None else str(a)) for a in (svar3, ref, path))
+def _batch_main(cases: list[list], forkserver: bool) -> None:
+    """Run every ``(kind, which, svar3, ref, path)`` case in this one interpreter.
+
+    Each case that starts processes used to get its own fresh interpreter, and
+    paying the genvarloader/torch import per case dominated this module. Cases
+    run in order; a failure is recorded and the rest still run. The last stdout
+    line is ``RESULT <json>``: ``{"kind/which": traceback or null}``.
+    """
+    if forkserver:
+        # Producers (not DataLoader workers) are forked from one preloaded
+        # forkserver instead of each re-importing everything via spawn.
+        import multiprocessing as mp
+
+        from tests._fast_producers import forkserver_get_context
+
+        mp.get_context = forkserver_get_context()
+    results: dict[str, str | None] = {}
+    for kind, which, svar3, ref, path in cases:
+        try:
+            _loader_main(kind, which, svar3, ref, path)
+            results[f"{kind}/{which}"] = None
+        except BaseException:
+            results[f"{kind}/{which}"] = traceback.format_exc()[-4000:]
+    print("RESULT " + json.dumps(results))
+
+
+def _run_batch(cases: list[tuple], forkserver: bool) -> dict[str, str | None]:
+    """Run ``cases`` via :func:`_batch_main` in one fresh interpreter (a hang fails
+    after 600 s); returns ``{"kind/which": error or None}``."""
+    cases = [
+        [k, w, str(s), str(r), None if p is None else str(p)] for k, w, s, r, p in cases
+    ]
     code = (
-        "from tests.dataset.test_from_svar3_loaders import _loader_main; "
-        f"_loader_main({kind!r}, {which!r}, {args})"
+        "from tests.dataset.test_from_svar3_loaders import _batch_main; "
+        f"_batch_main({cases!r}, {forkserver!r})"
     )
     try:
         res = subprocess.run(
@@ -129,11 +160,18 @@ def _run(kind: str, which: str, svar3, ref, path=None) -> None:
             cwd=_ROOT,
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=600,
         )
     except subprocess.TimeoutExpired:
-        pytest.fail(f"loader {kind!r} on {which!r} hung")
-    assert res.returncode == 0, res.stderr[-4000:]
+        pytest.fail(f"loader batch {[c[:2] for c in cases]} hung")
+    lines = [ln for ln in res.stdout.splitlines() if ln.startswith("RESULT ")]
+    if res.returncode != 0 or not lines:
+        pytest.fail(f"loader batch crashed:\n{res.stderr[-4000:]}")
+    return json.loads(lines[-1][len("RESULT ") :])
+
+
+def _assert_ok(results: dict[str, str | None], kind: str, which: str) -> None:
+    assert results[f"{kind}/{which}"] is None, results[f"{kind}/{which}"]
 
 
 @pytest.fixture(scope="module")
@@ -145,18 +183,53 @@ def named(stores, tmp_path_factory) -> Path:
     return path
 
 
-@pytest.mark.parametrize("mode", ["buffered", "double_buffered"])
-def test_from_svar3_prefetch_modes(stores, src, mode):
+@pytest.fixture(scope="module")
+def producer_runs(stores, src, written, named, spliced_path):
+    """Every buffered / double_buffered loader case, run in one interpreter."""
     _, ref = src
     _, svar3 = stores
-    _run(mode, "from_svar3", svar3, ref)
+    _, p3 = written
+    return _run_batch(
+        [
+            ("buffered", "from_svar3", svar3, ref, None),
+            ("double_buffered", "from_svar3", svar3, ref, None),
+            ("double_buffered", "subset", svar3, ref, None),
+            ("double_buffered", "named", svar3, ref, named),
+            ("double_buffered", "written", svar3, ref, p3),
+            ("double_buffered", "unspliced_written", svar3, ref, spliced_path),
+            ("double_buffered", "unspliced_from_svar3", svar3, ref, spliced_path),
+        ],
+        forkserver=True,
+    )
+
+
+@pytest.fixture(scope="module")
+def worker_runs(stores, src, written):
+    """The DataLoader-worker cases (real fork / spawn), run in one interpreter.
+
+    ``fork`` goes first, before this interpreter has touched any reader.
+    """
+    _, ref = src
+    _, svar3 = stores
+    _, p3 = written
+    return _run_batch(
+        [
+            ("fork", "from_svar3", svar3, ref, None),
+            ("spawn", "from_svar3", svar3, ref, None),
+            ("spawn", "written", svar3, ref, p3),
+        ],
+        forkserver=False,
+    )
+
+
+@pytest.mark.parametrize("mode", ["buffered", "double_buffered"])
+def test_from_svar3_prefetch_modes(producer_runs, mode):
+    _assert_ok(producer_runs, mode, "from_svar3")
 
 
 @pytest.mark.parametrize("ctx", ["fork", "spawn"])
-def test_from_svar3_workers(stores, src, ctx):
-    _, ref = src
-    _, svar3 = stores
-    _run(ctx, "from_svar3", svar3, ref)
+def test_from_svar3_workers(worker_runs, ctx):
+    _assert_ok(worker_runs, ctx, "from_svar3")
 
 
 def test_svar3haps_pickle_roundtrip(stores, src):
@@ -178,14 +251,12 @@ def test_svar3haps_pickle_roundtrip(stores, src):
 
 
 @pytest.mark.parametrize("kind", ["double_buffered", "spawn"])
-def test_written_dataset_loaders(written, stores, src, kind):
+def test_written_dataset_loaders(written, producer_runs, worker_runs, kind):
     """Regression: the ``WrittenRecipe`` producer path, and spawned workers on a
     written dataset (its indexer and reference pickle too)."""
-    _, ref = src
     _, p3 = written
-    _, svar3 = stores
     assert isinstance(gvl.Dataset.open(p3)._recipe, WrittenRecipe)
-    _run(kind, "written", svar3, ref, p3)
+    _assert_ok(worker_runs if kind == "spawn" else producer_runs, kind, "written")
 
 
 def test_written_recipe_keeps_open_state(named, stores, src):
@@ -207,7 +278,7 @@ def test_written_recipe_keeps_open_state(named, stores, src):
     _assert_same(again[:, :], ds[:, :])
 
 
-def test_producer_replays_length_and_subset(stores, src):
+def test_producer_replays_length_and_subset(stores, src, producer_runs):
     """The producer sees the parent's output length and subset (indices are positions in it)."""
     from genvarloader._double_buffered_loader import _build_producer_schema
     from genvarloader._producer import _apply_schema
@@ -220,13 +291,11 @@ def test_producer_replays_length_and_subset(stores, src):
     )
     assert again.shape == ds.shape == (3, 2)
     _assert_same(again[:, :], ds[:, :])
-    _run("double_buffered", "subset", svar3, ref)
+    _assert_ok(producer_runs, "double_buffered", "subset")
 
 
-def test_written_named_double_buffered(named, stores, src):
-    _, ref = src
-    _, svar3 = stores
-    _run("double_buffered", "named", svar3, ref, named)
+def test_written_named_double_buffered(producer_runs):
+    _assert_ok(producer_runs, "double_buffered", "named")
 
 
 def test_written_recipe_splice_info(stores, src, tmp_path):
@@ -277,12 +346,10 @@ def test_unspliced_view_schema_roundtrip(spliced_path, stores, src, which):
 
 
 @pytest.mark.parametrize("which", ["unspliced_written", "unspliced_from_svar3"])
-def test_unspliced_view_double_buffered(spliced_path, stores, src, which):
+def test_unspliced_view_double_buffered(producer_runs, which):
     """Regression: ``mode="double_buffered"`` on an unspliced view of a
     ``splice_info`` dataset yields exactly ``ds[:, :]``."""
-    _, ref = src
-    _, svar3 = stores
-    _run("double_buffered", which, svar3, ref, spliced_path)
+    _assert_ok(producer_runs, "double_buffered", which)
 
 
 def test_spliced_double_buffered_still_rejected(spliced_path, src):

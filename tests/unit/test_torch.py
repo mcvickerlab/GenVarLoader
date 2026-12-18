@@ -5,6 +5,7 @@ import math
 import genvarloader as gvl  # eagerly loads numpy in the order torch expects
 import pytest
 from genvarloader._torch import get_dataloader, get_sampler
+from tests._fast_producers import forkserver_producers  # noqa: F401
 
 
 def _n_instances(batch) -> int:
