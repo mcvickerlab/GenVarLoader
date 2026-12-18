@@ -444,6 +444,8 @@ Indels make track length differ from reference length. `Dataset.with_insertion_f
 
 Pass a single strategy (applies to every track) or a `dict[track_name, strategy]` (missing tracks fall back to `Repeat5p`). Source: `python/genvarloader/_dataset/_insertion_fill.py`.
 
+**`FlankSample` reproducibility is batching-dependent.** Its RNG mixes `base_seed` with the batch-local query index, so output is reproducible for a fixed batching configuration (same `batch_size` and index order) but **not** across different `batch_size` values, nor equal to single-cell `ds[r, s]` (always query index 0). This holds for written and streaming datasets alike; don't expect byte-parity across batch sizes.
+
 ## Spliced haplotypes
 
 Splicing is opt-in at `Dataset.open` (or via `with_settings`). It groups the BED rows for one transcript and concatenates exon-level sequences/tracks per sample.
@@ -720,6 +722,7 @@ See `docs/source/format.md` for the full schema, versioning, and SVAR-link detai
 - **Deletions always carry their anchor base.** `.svar2` and `.svar3` do not store it, so gvl reads it from the reference: a pure-deletion ALT is `reference[start]` (`b"G"` for `GTA>G`) on every backend, never `b""`. `.svar2` and `.svar3` variants output needs `reference=` (`ValueError` otherwise).
 - Opening a genotypes-only dataset without a `reference=` defaults to the `"variants"` view (`RaggedVariants`), not `"haplotypes"`. Only `"variants"` is available without a reference, and only for `.svar`/BCF/PGEN sources (`.svar2` and `.svar3` variants need one for deletion anchor bases); `with_seqs("haplotypes" | "annotated" | "reference")` raises `ValueError` if no reference was provided.
 - `with_insertion_fill` raises unless the dataset has both haplotypes AND tracks active.
+- `FlankSample` output is reproducible only for a fixed batching configuration: the RNG mixes in the batch-local query index, so changing `batch_size` (or comparing against `ds[r, s]`) changes the sampled flank values even with the same `base_seed`.
 - `min_af` / `max_af` are **deprecated** (`DeprecationWarning`: "min_af/max_af are deprecated and will be removed with SVAR1/SVAR2 support"); filter the VCF/BCF before building the store instead. While they remain, they need a cached `AF` column: `.svar` after `SparseVar.cache_afs()`, or a VCF/BCF source whose header declares `INFO/AF` **and** carries a single AF value per record (`gvl.write()` caches this automatically at index-build time, issue [#317](https://github.com/mcvickerlab/GenVarLoader/issues/317)/[#319](https://github.com/mcvickerlab/GenVarLoader/issues/319); a multi-value record makes the ALT→AF mapping ambiguous, so both written and streaming decline AF — issue [#324](https://github.com/mcvickerlab/GenVarLoader/issues/324)). PGEN has no AF path — always raises. Any AF-less source (uncached `.svar`, AF-less VCF/BCF, PGEN) raises `RuntimeError`; a `.svar2`- or `.svar3`-backed dataset raises `ValueError`. `StreamingDataset.with_settings(min_af=, max_af=)` mirrors the same per-source AF rules — see "`gvl.StreamingDataset`" below.
 - `with_len(L)` requires `L + 2·jitter ≤ min(region_length) + 2·max_jitter` — set `max_jitter` accordingly at `write` time.
 - Tracks must have unique `.name`; the on-disk layout is `intervals/<name>/`.

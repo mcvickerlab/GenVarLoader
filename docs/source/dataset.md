@@ -594,6 +594,11 @@ Two new methods configure track output, both mirroring their `Dataset` namesakes
   track name). Raises `ValueError` if the dataset has no tracks, or if `realign_tracks=False` (the
   setting would have no effect) — same guard as `Dataset.with_insertion_fill`.
 
+  `FlankSample` caveat: its RNG mixes `base_seed` with the batch-local query index, so output is
+  reproducible for a fixed batching configuration but **not** across different `batch_size`
+  values (nor equal to single-cell `ds[r, s]`, which is always query index 0). This applies to
+  every batched path, written or streaming.
+
 **`iteration_order`** (`"auto" | "regions" | "samples"`, constructor arg) picks region-major vs
 sample-major sweeps. `"auto"` resolves at construction from the source mix:
 

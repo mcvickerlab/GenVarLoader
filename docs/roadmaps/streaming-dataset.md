@@ -854,6 +854,14 @@ Notes:
 - **#276 and #279 are the widest parallel slot** — different source families (htslib vs bigtools),
   no shared kernels.
 
+## Finalize follow-ups
+
+- ✅ **[#381](https://github.com/mcvickerlab/GenVarLoader/issues/381)** (docs): `FlankSample`'s
+  `base_seed` is reproducible for a fixed batching configuration but not across `batch_size`
+  values, because the RNG mixes in the batch-local query index (`src/tracks/mod.rs`). Documented
+  in the `FlankSample` docstring, `docs/source/dataset.md`, and the skill's gotchas. Not a
+  streaming defect; it affects every batched path.
+
 ## Pointers
 
 - **Parity contract & migration conventions:** the Rust-migration roadmap, retired in commit
