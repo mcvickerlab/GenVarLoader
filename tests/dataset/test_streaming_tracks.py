@@ -435,19 +435,6 @@ def test_read_window_rejects_empty_regions(streaming_tracks_fixture):
         tb.read_window(np.empty(0, np.intp), np.array([0], np.intp))
 
 
-def test_tracks_only_rejects_jitter(streaming_tracks_fixture):
-    """Jitter on a tracks-only dataset fails fast instead of reading unjittered.
-
-    There is no variant engine to derive translated bounds from, and
-    `read_window`'s contract requires the caller to supply them, so silently
-    reading the un-translated bounds would emit wrong data.
-    """
-    f = streaming_tracks_fixture
-    sds = gvl.StreamingDataset(f.bed, tracks=f.bigwigs).with_settings(jitter=1)
-    with pytest.raises(NotImplementedError, match="jitter"):
-        next(iter(sds.to_iter(batch_size=1)))
-
-
 # --- Issue #279 Task 7: mixed SVAR1 variants + re-aligned tracks -----------
 
 

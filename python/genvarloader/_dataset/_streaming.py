@@ -1904,27 +1904,27 @@ class StreamingDataset:
         if self._backend is None and self._track_backend is not None:
             # Tracks-only: no variant engine, so drive the plan directly. The
             # window is the read granularity; batches slice it.
-            if self._jitter > 0:
-                # `read_window`'s contract is that jittered reads must be given
-                # the SAME translated bounds the variant engine got. There is no
-                # variant engine here to derive them from, so fail fast rather
-                # than silently reading unjittered bounds -- the same choice the
-                # SVAR2 and non-"engine"-prefetch guards make in this file.
-                raise NotImplementedError(
-                    "Read-time jitter (jitter>0) is not yet supported for"
-                    " tracks-only StreamingDatasets: there is no variant engine"
-                    " to derive translated region bounds from. Use jitter=0, or"
-                    " supply `variants=` as well."
-                )
+            # Jitter translates each region's window by ONE offset drawn per
+            # region, once per call (the same draw the variant engine uses), so
+            # the track read and the emitted rows follow the translated bounds.
+            region_offsets = (
+                self._region_jitter_offsets(self._rng_gen())
+                if self._jitter > 0
+                else None
+            )
             tb = self._track_backend
             for r_idx, s_idx in self._plan():
-                per_track = tb.read_window(r_idx, s_idx)
+                if region_offsets is None:
+                    starts = self._regions[r_idx, 1]
+                    ends = self._regions[r_idx, 2]
+                    per_track = tb.read_window(r_idx, s_idx)
+                else:
+                    starts, ends = self._jitter_region_bounds(region_offsets, r_idx)
+                    per_track = tb.read_window(r_idx, s_idx, starts, ends)
                 n_s = len(s_idx)
                 flat_r = np.repeat(self._sort_order[r_idx], n_s)
                 flat_s = np.tile(np.asarray(s_idx, np.intp), len(r_idx))
                 n_rows = len(flat_r)
-                starts = self._regions[r_idx, 1]
-                ends = self._regions[r_idx, 2]
                 flat_starts = np.repeat(starts, n_s).astype(np.int32)
                 lengths = np.repeat(ends - starts, n_s).astype(np.int64)
                 # Flatten (region, sample) -> row ONCE per window, so each
