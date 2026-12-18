@@ -306,7 +306,9 @@ def test_shm_cleanup_after_close(file_backed_ds):
     gc.collect()
 
     after = set(os.listdir("/dev/shm"))
-    leaked = {n for n in after - before if n.startswith("gvl-")}
+    # Only this process's segments: the loader names them gvl-<creator pid>-...,
+    # and parallel test workers create their own concurrently.
+    leaked = {n for n in after - before if n.startswith(f"gvl-{os.getpid()}-")}
     assert not leaked, f"leaked shm segments: {leaked}"
 
 
