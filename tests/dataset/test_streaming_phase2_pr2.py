@@ -26,6 +26,7 @@ _CU_CONTIG_LEN = 4000
 _CU_N_REGIONS = 8
 _CU_REGION_WIDTH = 100
 _MIN_BUSY_THREADS = 3  # serial: main thread + at most one producer thread
+_MIN_THREAD_NS = 1_000_000  # 1 ms on-CPU counts a thread as busy, not a wakeup
 
 
 @dataclass(frozen=True)
@@ -200,19 +201,19 @@ def test_super_batch_fill_drain_matches_per_batch_ffi(
         np.testing.assert_array_equal(got, ref)
 
 
-def _thread_cpu_ticks() -> dict[int, int]:
-    """Per-OS-thread CPU time (utime + stime, clock ticks) from ``/proc/self/task``."""
-    ticks: dict[int, int] = {}
-    for stat in Path("/proc/self/task").glob("*/stat"):
+def _thread_cpu_ns() -> dict[int, int]:
+    """Per-OS-thread on-CPU time in nanoseconds, from ``/proc/self/task/*/schedstat``.
+
+    ``schedstat`` counts in ns, unlike ``stat``'s utime/stime clock ticks (10 ms),
+    which round a rayon worker's short jobs down to zero (issue #468).
+    """
+    ns: dict[int, int] = {}
+    for stat in Path("/proc/self/task").glob("*/schedstat"):
         try:
-            raw = stat.read_text()
+            ns[int(stat.parent.name)] = int(stat.read_text().split()[0])
         except OSError:  # thread exited between glob and read
             continue
-        # comm (field 2) may contain spaces/parens; fields resume after the last ')'.
-        # After it: state=0 ... utime=11, stime=12 (fields 14 and 15 of the full line).
-        rest = raw.rsplit(")", 1)[1].split()
-        ticks[int(stat.parent.name)] = int(rest[11]) + int(rest[12])
-    return ticks
+    return ns
 
 
 def test_super_batch_engages_multiple_cores(svar2_scale_fixture) -> None:
@@ -249,21 +250,20 @@ def test_super_batch_engages_multiple_cores(svar2_scale_fixture) -> None:
     for _ in sds.to_iter(batch_size=8):  # warm import/JIT/FASTA-cache off the clock
         pass
 
-    # Repeated passes so each rayon worker accrues at least one clock tick (10 ms).
     repeats = 30
-    before = _thread_cpu_ticks()
+    before = _thread_cpu_ns()
     n = 0
     for _ in range(repeats):
         for _data, _r, _s in sds.to_iter(batch_size=8):
             n += 1
-    after = _thread_cpu_ticks()
+    after = _thread_cpu_ns()
 
     busy = {
         tid: after[tid] - before.get(tid, 0)
         for tid in after
-        if after[tid] - before.get(tid, 0) > 0
+        if after[tid] - before.get(tid, 0) >= _MIN_THREAD_NS
     }
-    print(f"[svar2 core-util] threads_with_cpu={len(busy)} ticks={busy} batches={n}")
+    print(f"[svar2 core-util] threads_with_cpu={len(busy)} cpu_ns={busy} batches={n}")
     assert len(busy) >= _MIN_BUSY_THREADS, (
         f"super-batch reconstruct ran on {len(busy)} thread(s) {busy}; "
         f"expected >= {_MIN_BUSY_THREADS} with parallel=True"
