@@ -241,25 +241,62 @@ def test_rejections(src, stores):
         base.with_seqs("variants").with_settings(var_fields=["nope"])
 
 
-def test_cold_store_opens_or_reports_clearly(src, stores, tmp_path):
-    """A compressed (cold) store is read identically, or rejected with a clear error."""
+@pytest.fixture(scope="module")
+def cold_store(stores, tmp_path_factory) -> Path:
+    """A cold (compressed) copy of the SVAR3 store (genoray#239 cold tier).
+
+    Skips when the installed genoray has no ``SparseVar3.compress``; xfails when the
+    Python genoray can write cold stores but the Rust ``genoray_core`` GenVarLoader
+    links cannot yet read them (it needs a pin at a release containing #239).
+    """
     from genoray import SparseVar3
 
     if not hasattr(SparseVar3, "compress"):
         pytest.skip("installed genoray has no SparseVar3.compress (genoray#239)")
-    _, ref = src
-    cold = tmp_path / "cold.svar3"
+    cold = tmp_path_factory.mktemp("svar3_cold") / "cold.svar3"
     SparseVar3(stores[1]).compress(cold)
+    try:
+        from genvarloader.genvarloader import Svar3Store
+
+        Svar3Store(str(cold))
+    except (OSError, ValueError) as e:
+        assert "cold_chunks" in str(e)
+        pytest.xfail(f"linked genoray_core cannot read cold stores: {e}")
+    return cold
+
+
+def test_cold_store_streams_identically(src, stores, cold_store):
+    _, ref = src
     hot = _stream(stores, ref).with_seqs("haplotypes")
-    cold_ds = gvl.StreamingDataset(_BED, reference=ref, variants=cold).with_seqs(
+    cold = gvl.StreamingDataset(_BED, reference=ref, variants=cold_store).with_seqs(
         "haplotypes"
     )
+    n = 0
     for (a, ra, sa), (b, rb, sb) in zip(
         hot.to_iter(batch_size=8, return_indices=True),
-        cold_ds.to_iter(batch_size=8, return_indices=True),
+        cold.to_iter(batch_size=8, return_indices=True),
     ):
         assert np.array_equal(ra, rb) and np.array_equal(sa, sb)
         _assert_ragged_same(b, a)
+        n += len(ra)
+    assert n == len(hot)
+
+
+def test_cold_store_variants_and_from_svar3(src, stores, cold_store):
+    _, ref = src
+    kw = dict(reference=ref, max_jitter=_MAX_JITTER, rc_neg=False)
+    hot_ds = gvl.Dataset.from_svar3(stores[1], _BED, **kw).with_seqs("variants")
+    cold_ds = gvl.Dataset.from_svar3(cold_store, _BED, **kw).with_seqs("variants")
+    r, s = np.repeat(np.arange(len(_BED)), 3), np.tile(np.arange(3), len(_BED))
+    assert _assert_variants_same(cold_ds[r, s], hot_ds[r, s]) > 0
+    sds = gvl.StreamingDataset(_BED, reference=ref, variants=cold_store).with_seqs(
+        "variants"
+    )
+    oracle = gvl.Dataset.from_svar3(
+        stores[1], _BED, samples=_sorted_samples(stores[1]), **kw
+    ).with_seqs("variants")
+    _, total = _drive(sds, oracle, 8, _assert_variants_same)
+    assert total > 0
 
 
 written_tracks = _parity.written_tracks
