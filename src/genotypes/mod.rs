@@ -189,8 +189,16 @@ mod tests {
         let o_stops = arr1(&[2i64]);
         let ilens = arr1(&[-2i32, 3]);
         let d = get_diffs_sparse(
-            goi.view(), v_idxs.view(), o_starts.view(), o_stops.view(),
-            ilens.view(), None, None, None, None, None,
+            goi.view(),
+            v_idxs.view(),
+            o_starts.view(),
+            o_stops.view(),
+            ilens.view(),
+            None,
+            None,
+            None,
+            None,
+            None,
             false, // serial — unit tests don't need rayon overhead
         );
         assert_eq!(d[[0, 0]], 1);
@@ -204,8 +212,16 @@ mod tests {
         let o_stops = arr1(&[0i64]); // empty slice
         let ilens: ndarray::Array1<i32> = ndarray::Array1::from(vec![]);
         let d = get_diffs_sparse(
-            goi.view(), v_idxs.view(), o_starts.view(), o_stops.view(),
-            ilens.view(), None, None, None, None, None,
+            goi.view(),
+            v_idxs.view(),
+            o_starts.view(),
+            o_stops.view(),
+            ilens.view(),
+            None,
+            None,
+            None,
+            None,
+            None,
             false, // serial — unit tests don't need rayon overhead
         );
         assert_eq!(d[[0, 0]], 0);
@@ -222,9 +238,14 @@ mod tests {
         let v_starts = arr1(&[12i32, 19, 19]);
         let ilens = arr1(&[0i32, 0, -2]);
         let (keep, koff) = choose_exonic_variants(
-            arr1(&[10i32]).view(), arr1(&[20i32]).view(), goi.view(),
-            v_idxs.view(), o_starts.view(), o_stops.view(),
-            v_starts.view(), ilens.view(),
+            arr1(&[10i32]).view(),
+            arr1(&[20i32]).view(),
+            goi.view(),
+            v_idxs.view(),
+            o_starts.view(),
+            o_stops.view(),
+            v_starts.view(),
+            ilens.view(),
         );
         assert_eq!(keep.to_vec(), vec![true, true, false]);
         assert_eq!(koff.to_vec(), vec![0, 3]);

@@ -31,13 +31,16 @@ pub fn padded_slice(
     let out_len = out.len() as i64;
     if pad_left > 0 && pad_right > 0 {
         let out_stop = out_len - pad_right;
-        out.slice_mut(ndarray::s![..pad_left as usize]).fill(pad_val);
+        out.slice_mut(ndarray::s![..pad_left as usize])
+            .fill(pad_val);
         out.slice_mut(ndarray::s![pad_left as usize..out_stop as usize])
             .assign(&arr);
-        out.slice_mut(ndarray::s![out_stop as usize..]).fill(pad_val);
+        out.slice_mut(ndarray::s![out_stop as usize..])
+            .fill(pad_val);
     } else if pad_left > 0 {
         // out[:pad_left] = pad; out[pad_left:] = arr[:stop]
-        out.slice_mut(ndarray::s![..pad_left as usize]).fill(pad_val);
+        out.slice_mut(ndarray::s![..pad_left as usize])
+            .fill(pad_val);
         out.slice_mut(ndarray::s![pad_left as usize..])
             .assign(&arr.slice(ndarray::s![..stop as usize]));
     } else {
@@ -45,7 +48,8 @@ pub fn padded_slice(
         let out_stop = out_len - pad_right;
         out.slice_mut(ndarray::s![..out_stop as usize])
             .assign(&arr.slice(ndarray::s![start as usize..]));
-        out.slice_mut(ndarray::s![out_stop as usize..]).fill(pad_val);
+        out.slice_mut(ndarray::s![out_stop as usize..])
+            .fill(pad_val);
     }
 }
 
@@ -110,11 +114,7 @@ pub fn get_reference(
             out_offsets.len() - 1,
             "to_rc mask length must equal number of output rows (offsets.len() - 1)"
         );
-        crate::reverse::rc_flat_rows_inplace(
-            out.as_slice_mut().unwrap(),
-            out_offsets,
-            to_rc,
-        );
+        crate::reverse::rc_flat_rows_inplace(out.as_slice_mut().unwrap(), out_offsets, to_rc);
     }
     out
 }
@@ -169,7 +169,10 @@ mod tests {
     ) -> Vec<u8> {
         let ref_arr = Array1::from_vec(reference.to_vec());
         let ref_offsets = Array1::from_vec(vec![0i64, reference.len() as i64]);
-        let lengths: Vec<usize> = regions.iter().map(|r| (r[2] - r[1]).max(0) as usize).collect();
+        let lengths: Vec<usize> = regions
+            .iter()
+            .map(|r| (r[2] - r[1]).max(0) as usize)
+            .collect();
         let out_offsets: Vec<i64> = std::iter::once(0i64)
             .chain(lengths.iter().scan(0i64, |acc, &l| {
                 *acc += l as i64;

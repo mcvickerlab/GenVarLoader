@@ -107,10 +107,7 @@ fn arr2_to_ranges(a: numpy::ndarray::ArrayView2<i64>) -> Vec<Range<usize>> {
 /// `.as_array()` + direct ndarray indexing, `arr2_to_ranges`, or `.to_vec()` are
 /// already stride-safe and must NOT be gated here (doing so would reject
 /// currently-valid strided inputs).
-fn require_contiguous_1d<T: numpy::Element>(
-    arr: &PyReadonlyArray1<T>,
-    name: &str,
-) -> PyResult<()> {
+fn require_contiguous_1d<T: numpy::Element>(arr: &PyReadonlyArray1<T>, name: &str) -> PyResult<()> {
     arr.as_slice().map(|_| ()).map_err(|_| {
         pyo3::exceptions::PyValueError::new_err(format!("`{name}` must be C-contiguous"))
     })
@@ -124,9 +121,12 @@ fn require_contiguous_1d_mut<T: numpy::Element>(
     arr: &mut PyReadwriteArray1<T>,
     name: &str,
 ) -> PyResult<()> {
-    arr.as_array_mut().as_slice_mut().map(|_| ()).ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!("`{name}` must be C-contiguous"))
-    })
+    arr.as_array_mut()
+        .as_slice_mut()
+        .map(|_| ())
+        .ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(format!("`{name}` must be C-contiguous"))
+        })
 }
 
 /// Validate a caller-supplied `out_bounds` (scatter-write destinations) before it is
@@ -1065,29 +1065,27 @@ pub fn svar2_read_window<'py>(
 
     let store_ref: &crate::svar2::store::Svar2Store = &store;
 
-    let result = py.detach(
-        move || -> anyhow::Result<RangeVecs> {
-            let reader = store_ref
-                .reader(contig)
-                .ok_or_else(|| anyhow::anyhow!("no reader for contig {contig}"))?;
-            let rb = genoray_core::query::find_ranges(reader, &regions_v, Some(&samples_v));
-            let flat = |v: &[std::ops::Range<usize>]| -> Vec<i64> {
-                let mut out = Vec::with_capacity(v.len() * 2);
-                for r in v {
-                    out.push(r.start as i64);
-                    out.push(r.end as i64);
-                }
-                out
-            };
-            Ok((
-                flat(&rb.vk_snp_range),
-                flat(&rb.vk_indel_range),
-                flat(&rb.dense_snp_range),
-                flat(&rb.dense_indel_range),
-                rb.sample_cols.iter().map(|&c| c as i64).collect(),
-            ))
-        },
-    );
+    let result = py.detach(move || -> anyhow::Result<RangeVecs> {
+        let reader = store_ref
+            .reader(contig)
+            .ok_or_else(|| anyhow::anyhow!("no reader for contig {contig}"))?;
+        let rb = genoray_core::query::find_ranges(reader, &regions_v, Some(&samples_v));
+        let flat = |v: &[std::ops::Range<usize>]| -> Vec<i64> {
+            let mut out = Vec::with_capacity(v.len() * 2);
+            for r in v {
+                out.push(r.start as i64);
+                out.push(r.end as i64);
+            }
+            out
+        };
+        Ok((
+            flat(&rb.vk_snp_range),
+            flat(&rb.vk_indel_range),
+            flat(&rb.dense_snp_range),
+            flat(&rb.dense_indel_range),
+            rb.sample_cols.iter().map(|&c| c as i64).collect(),
+        ))
+    });
 
     let (vk_snp, vk_indel, dense_snp, dense_indel, sample_cols) =
         result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
@@ -1204,7 +1202,7 @@ pub(crate) fn generate_batch_core(
     pad_char: u8,
     output_length: i64, // -1 = ragged (per-hap actual length), >=0 = fixed
     shifts: Option<ndarray::ArrayView2<i32>>, // None => zeros (deterministic / jitter=0)
-    annotated: bool, // issue #277 Wave A Task 4: emit annot_v_idxs/annot_ref_pos
+    annotated: bool,    // issue #277 Wave A Task 4: emit annot_v_idxs/annot_ref_pos
     global_v_idxs: Option<ndarray::ArrayView1<i32>>, // Some => remap window-local annot ids to global
     parallel: bool,
 ) -> crate::ffi::stream_core::HapBatch {
@@ -1417,7 +1415,7 @@ pub fn svar1_generate_batch<'py>(
             ref_offsets_a,
             pad_char,
             output_length,
-            None, // shifts -- SVAR1's standalone wrapper does not support jitter/shifts
+            None,  // shifts -- SVAR1's standalone wrapper does not support jitter/shifts
             false, // annotated -- the readahead-only wrapper does not support annotated output
             None,  // global_v_idxs -- SVAR1 geno_v_idxs already dataset-global
             parallel,
@@ -1863,11 +1861,7 @@ pub fn svar2_fill_super_batch<'py>(
         .zip(&ends_v)
         .map(|(&s, &e)| (s, e))
         .collect();
-    let samples_v: Vec<usize> = sample_idx
-        .as_slice()?
-        .iter()
-        .map(|&x| x as usize)
-        .collect();
+    let samples_v: Vec<usize> = sample_idx.as_slice()?.iter().map(|&x| x as usize).collect();
     let rbnd = region_bounds.as_array();
     let region_bnd_v: Vec<(i32, i32)> = (0..rbnd.nrows())
         .map(|i| (rbnd[[i, 0]], rbnd[[i, 1]]))
@@ -1890,10 +1884,7 @@ pub fn svar2_fill_super_batch<'py>(
 
     let (data, offsets) = py.detach(move || -> (Vec<u8>, Vec<i64>) {
         let ranges = crate::svar2::window::Svar2WindowRanges::compute(
-            reader,
-            &regions_v,
-            &samples_v,
-            ploidy,
+            reader, &regions_v, &samples_v, ploidy,
         );
         let mut out_data = Vec::new();
         let mut out_offsets = Vec::new();
@@ -2667,9 +2658,7 @@ pub fn decode_variants_from_svar2_readbound<'py>(
                 ))
             })?;
             let width = dtype.width_bytes().ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(format!(
-                    "field {name}: unresolved dtype"
-                ))
+                pyo3::exceptions::PyValueError::new_err(format!("field {name}: unresolved dtype"))
             })?;
             // views MUST be in FieldSub::all() order — FieldGather indexes them by sub_ix.
             let mut views = Vec::with_capacity(4);
@@ -3885,7 +3874,15 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
     let keep_a = keep.as_ref().map(|k| k.as_array());
     let keep_off_a = keep_offsets.as_ref().map(|k| k.as_array());
     let (n, ploidy) = haps_a.dim();
-    check_svar3_recon_inputs(regions_a, windows_a, haps_a, shifts_a, ref_off_a, keep_off_a, keep_a.is_some())?;
+    check_svar3_recon_inputs(
+        regions_a,
+        windows_a,
+        haps_a,
+        shifts_a,
+        ref_off_a,
+        keep_off_a,
+        keep_a.is_some(),
+    )?;
     let row_lens: Vec<i64> = off_a.windows(2).into_iter().map(|w| w[1] - w[0]).collect();
     if off_a.len() != n * ploidy + 1 || off_a[0] != 0 || row_lens.iter().any(|&l| l < 0) {
         return Err(PyValueError::new_err(
@@ -3923,7 +3920,6 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
     }
     Ok(out.into_pyarray(py))
 }
-
 
 /// Haplotype-realign one track for an SVAR3 contig group (see
 /// [`crate::svar3::tracks::realign_tracks`]). `tracks`/`track_offsets` hold one
@@ -3985,7 +3981,10 @@ pub fn realign_tracks_from_svar3<'py>(
             "track_offsets must be (n + 1,), start at 0, be non-decreasing and end at len(tracks)"
         }));
     }
-    if off_a.len() != n * ploidy + 1 || off_a[0] != 0 || off_a.windows(2).into_iter().any(|w| w[1] < w[0]) {
+    if off_a.len() != n * ploidy + 1
+        || off_a[0] != 0
+        || off_a.windows(2).into_iter().any(|w| w[1] < w[0])
+    {
         return Err(PyValueError::new_err(
             "out_offsets must be (n * P + 1,), start at 0 and be non-decreasing",
         ));
@@ -4001,8 +4000,21 @@ pub fn realign_tracks_from_svar3<'py>(
     py.detach(|| {
         crate::svar3::with_parallelism(parallel, || {
             crate::svar3::tracks::realign_tracks(
-                reader, regions_a, windows_a, haps_a, shifts_a, tracks_s, t_off_a, &mut out,
-                off_a, params_a, strategy_id, base_seed, qseed_a, per_hap, parallel,
+                reader,
+                regions_a,
+                windows_a,
+                haps_a,
+                shifts_a,
+                tracks_s,
+                t_off_a,
+                &mut out,
+                off_a,
+                params_a,
+                strategy_id,
+                base_seed,
+                qseed_a,
+                per_hap,
+                parallel,
             )
         })
     })?
@@ -4035,7 +4047,11 @@ fn check_svar3_recon_inputs(
         )));
     }
     let n_ref = ref_offsets.len().saturating_sub(1);
-    if regions.column(0).iter().any(|&c| c < 0 || c as usize >= n_ref) {
+    if regions
+        .column(0)
+        .iter()
+        .any(|&c| c < 0 || c as usize >= n_ref)
+    {
         return Err(PyValueError::new_err(
             "regions[:, 0] out of range for ref_offsets",
         ));
@@ -4133,7 +4149,10 @@ pub fn svar3_variants<'py>(
             })
         })?
         .map_err(|e| {
-            PyIOError::new_err(format!("svar3_variants {}: {e}", contig.unwrap_or("<none>")))
+            PyIOError::new_err(format!(
+                "svar3_variants {}: {e}",
+                contig.unwrap_or("<none>")
+            ))
         })?;
     let d = PyDict::new(py);
     d.set_item("cell_offsets", v.cell_offsets.into_pyarray(py))?;
@@ -4341,7 +4360,15 @@ pub fn reconstruct_haplotypes_spliced_from_svar3<'py>(
     let to_rc_a = to_rc.as_ref().map(|r| r.as_array());
     let keep_a = keep.as_ref().map(|k| k.as_array());
     let keep_off_a = keep_offsets.as_ref().map(|k| k.as_array());
-    check_svar3_recon_inputs(regions_a, windows_a, haps_a, shifts_a, ref_off_a, keep_off_a, keep_a.is_some())?;
+    check_svar3_recon_inputs(
+        regions_a,
+        windows_a,
+        haps_a,
+        shifts_a,
+        ref_off_a,
+        keep_off_a,
+        keep_a.is_some(),
+    )?;
     if qsel_a.len() != haps_a.nrows() {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
             "qsel must be ({},), got {}",

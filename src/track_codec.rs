@@ -199,7 +199,11 @@ pub fn decode_rows(
     clip: &[i32],
     parallel: bool,
 ) -> Result<(Vec<i32>, Vec<i32>, Vec<f32>, Vec<i64>), String> {
-    for (name, w) in [("gaps", gaps.width), ("lengths", lengths.width), ("values", values.width)] {
+    for (name, w) in [
+        ("gaps", gaps.width),
+        ("lengths", lengths.width),
+        ("values", values.width),
+    ] {
         if !matches!(w, 1 | 2 | 4) {
             return Err(format!("unsupported {name} width {w}"));
         }
@@ -277,7 +281,12 @@ mod tests {
     use super::*;
 
     fn col<'a>(b: &'a [u8], exc_idx: &'a [i64], exc_val: &'a [i64]) -> IntColumn<'a> {
-        IntColumn { bytes: b, width: 1, exc_idx, exc_val }
+        IntColumn {
+            bytes: b,
+            width: 1,
+            exc_idx,
+            exc_val,
+        }
     }
 
     #[test]
@@ -289,7 +298,11 @@ mod tests {
         let len_bytes = [10u8, 255, 1];
         let lut: Vec<f32> = (0..256).map(|q| q as f32 / 10.0).collect();
         let vb = [1u8, 2, 3];
-        let values = ValueColumn { bytes: &vb, width: 1, lut: &lut };
+        let values = ValueColumn {
+            bytes: &vb,
+            width: 1,
+            lut: &lut,
+        };
         let (g, l) = (col(&gap_bytes, &[], &[]), col(&len_bytes, &[1], &[300]));
         let (s, e, v, off) =
             decode_rows(&[2, 1, 0], &ranges, &anchors, &g, &l, &values, &[], false).unwrap();
@@ -309,11 +322,23 @@ mod tests {
         let lb = [10u8, 8, 10];
         let lut: Vec<f32> = (0..256).map(|q| q as f32).collect();
         let vb = [1u8, 2, 3];
-        let values = ValueColumn { bytes: &vb, width: 1, lut: &lut };
+        let values = ValueColumn {
+            bytes: &vb,
+            width: 1,
+            lut: &lut,
+        };
         let (g, l) = (col(&gb, &[], &[]), col(&lb, &[], &[]));
-        let (s, e, v, off) =
-            decode_rows(&[1, 0], &ranges, &anchors, &g, &l, &values, &[15, 25, 5, 100], false)
-                .unwrap();
+        let (s, e, v, off) = decode_rows(
+            &[1, 0],
+            &ranges,
+            &anchors,
+            &g,
+            &l,
+            &values,
+            &[15, 25, 5, 100],
+            false,
+        )
+        .unwrap();
         assert_eq!(off, vec![0, 2, 5]);
         assert_eq!(s, vec![15, 20, 5, 12, 20]);
         assert_eq!(e, vec![20, 25, 10, 20, 30]);
@@ -329,9 +354,17 @@ mod tests {
         let lut = vec![0f32; 256];
         let ok = col(&two, &[], &[]);
         let short = col(&one, &[], &[]);
-        let v = ValueColumn { bytes: &two, width: 1, lut: &lut };
+        let v = ValueColumn {
+            bytes: &two,
+            width: 1,
+            lut: &lut,
+        };
         assert!(decode_rows(&[0], &ranges, &anchors, &short, &ok, &v, &[], false).is_err());
-        let small_lut = ValueColumn { bytes: &two, width: 1, lut: &lut[..10] };
+        let small_lut = ValueColumn {
+            bytes: &two,
+            width: 1,
+            lut: &lut[..10],
+        };
         assert!(decode_rows(&[0], &ranges, &anchors, &ok, &ok, &small_lut, &[], false).is_err());
         assert!(decode_rows(&[0], &ranges, &anchors, &ok, &ok, &v, &[0], false).is_err());
         assert!(decode_rows(&[0], &ranges, &anchors, &ok, &ok, &v, &[], true).is_ok());

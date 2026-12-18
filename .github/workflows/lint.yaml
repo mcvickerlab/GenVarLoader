@@ -31,7 +31,7 @@ jobs:
 
   clippy:
     runs-on: ubuntu-latest
-    name: "cargo clippy"
+    name: "cargo fmt + clippy"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,5 +43,7 @@ jobs:
           cache: true
           environments: dev
           locked: false
+      - name: Rustfmt
+        run: pixi run -e dev cargo fmt --check
       - name: Clippy (lib + tests, warnings are errors)
         run: pixi run -e dev cargo clippy --all-targets --release -- -D warnings

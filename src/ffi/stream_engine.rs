@@ -59,7 +59,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::ffi::stream_core::{HapBatch, EngineBackend, StreamEngineCore};
+use crate::ffi::stream_core::{EngineBackend, HapBatch, StreamEngineCore};
 use crate::record_stream::transpose::InfoVals;
 use crate::svar1::store::Svar1Store;
 
@@ -664,10 +664,7 @@ impl Svar1StreamEngine {
     /// Test-only accessor mirroring the pyclass's `next_batch`, minus the numpy
     /// marshaling — used directly by the `#[cfg(test)]` module below.
     #[cfg(test)]
-    fn next_batch_core(
-        &self,
-    ) -> Option<anyhow::Result<HapBatch>>
-    {
+    fn next_batch_core(&self) -> Option<anyhow::Result<HapBatch>> {
         self.core.next_batch_core()
     }
 
@@ -963,10 +960,7 @@ impl Svar1StreamEngine {
     /// The GIL is released for the whole blocking body (recv/generate/join); it is
     /// reacquired only to marshal the owned arrays into numpy. A producer error/panic
     /// surfaces here as a `RuntimeError`, join-then-classified — never a hang.
-    fn next_batch<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Option<crate::ffi::ArrOff<'py, u8>>> {
+    fn next_batch<'py>(&self, py: Python<'py>) -> PyResult<Option<crate::ffi::ArrOff<'py, u8>>> {
         let out = py.detach(|| self.core.next_batch_core());
         match out {
             None => Ok(None),
@@ -996,12 +990,10 @@ impl Svar1StreamEngine {
                 annot_pos.into_pyarray(py),
                 offsets.into_pyarray(py),
             ))),
-            Some(Ok((_, None, _, _))) | Some(Ok((_, _, None, _))) => {
-                Err(PyRuntimeError::new_err(
-                    "Svar1StreamEngine.next_batch_annotated() called on an engine \
+            Some(Ok((_, None, _, _))) | Some(Ok((_, _, None, _))) => Err(PyRuntimeError::new_err(
+                "Svar1StreamEngine.next_batch_annotated() called on an engine \
                      constructed with annotated=false",
-                ))
-            }
+            )),
             Some(Err(e)) => Err(PyRuntimeError::new_err(e.to_string())),
         }
     }
@@ -1014,10 +1006,7 @@ impl Svar1StreamEngine {
     /// condition; `StreamingDataset._iter_batches` never calls this unless `variants` was
     /// passed to `build_engine`). Mirrors `RecordStreamEngine::next_batch_variants`
     /// (`crate::record_stream::engine`) exactly.
-    fn next_batch_variants<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+    fn next_batch_variants<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let out = py.detach(|| self.core.next_batch_variants_core());
         match out {
             None => Ok(None),
@@ -1229,15 +1218,15 @@ mod tests {
             b'N',
             false,
             batch_size,
-            -1,    // ragged
-            false, // annotated
-            false, // variants
-            None,  // afs
-            None,  // min_af
-            None,  // max_af
-            false, // want_ref
+            -1,         // ragged
+            false,      // annotated
+            false,      // variants
+            None,       // afs
+            None,       // min_af
+            None,       // max_af
+            false,      // want_ref
             Vec::new(), // call_fields
-            None, // win_mode
+            None,       // win_mode
         )
     }
 
@@ -1267,13 +1256,13 @@ mod tests {
             b'N',
             false,
             batch_size,
-            -1,    // ragged
-            false, // annotated
-            false, // variants
-            None,  // afs
-            None,  // min_af
-            None,  // max_af
-            false, // want_ref
+            -1,         // ragged
+            false,      // annotated
+            false,      // variants
+            None,       // afs
+            None,       // min_af
+            None,       // max_af
+            false,      // want_ref
             Vec::new(), // call_fields
             Some(win_mode),
         )
@@ -1428,15 +1417,15 @@ mod tests {
             b'N',
             false,
             8,
-            -1,    // ragged
-            false, // annotated
-            false, // variants
-            None,  // afs
-            None,  // min_af
-            None,  // max_af
-            false, // want_ref
+            -1,         // ragged
+            false,      // annotated
+            false,      // variants
+            None,       // afs
+            None,       // min_af
+            None,       // max_af
+            false,      // want_ref
             Vec::new(), // call_fields
-            None, // win_mode
+            None,       // win_mode
         );
 
         match engine.next_batch_core() {
@@ -1582,15 +1571,15 @@ mod tests {
             b'N',
             false,
             1000,
-            -1,    // ragged
-            false, // annotated
-            false, // variants
-            None,  // afs
-            None,  // min_af
-            None,  // max_af
-            false, // want_ref
+            -1,         // ragged
+            false,      // annotated
+            false,      // variants
+            None,       // afs
+            None,       // min_af
+            None,       // max_af
+            false,      // want_ref
             Vec::new(), // call_fields
-            None, // win_mode
+            None,       // win_mode
         );
 
         let mut batches: Vec<(Vec<u8>, Vec<i64>)> = Vec::new();
@@ -1714,15 +1703,15 @@ mod tests {
             b'N',
             false,
             1000,
-            -1,    // ragged
-            false, // annotated
-            false, // variants
-            None,  // afs
-            None,  // min_af
-            None,  // max_af
-            false, // want_ref
+            -1,         // ragged
+            false,      // annotated
+            false,      // variants
+            None,       // afs
+            None,       // min_af
+            None,       // max_af
+            false,      // want_ref
             Vec::new(), // call_fields
-            None, // win_mode
+            None,       // win_mode
         );
 
         let mut batches: Vec<(Vec<u8>, Vec<i64>)> = Vec::new();
@@ -1791,15 +1780,15 @@ mod tests {
             b'N',
             false,
             1000,
-            -1,   // ragged
+            -1,    // ragged
             false, // annotated
             true,  // variants
             afs.clone(),
             Some(0.1f32),
             None,
-            false, // want_ref
+            false,      // want_ref
             Vec::new(), // call_fields
-            None, // win_mode
+            None,       // win_mode
         );
         let batch_a = engine_a
             .next_batch_variants_core()
@@ -1840,15 +1829,15 @@ mod tests {
             b'N',
             false,
             1000,
-            -1,   // ragged
+            -1,    // ragged
             false, // annotated
             true,  // variants
             afs,
             Some(0.1f32),
             None,
-            false, // want_ref
+            false,      // want_ref
             Vec::new(), // call_fields
-            None, // win_mode
+            None,       // win_mode
         );
         let batch_b = engine_b
             .next_batch_variants_core()

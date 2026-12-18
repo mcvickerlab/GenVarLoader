@@ -412,7 +412,13 @@ mod tests {
         assert_eq!(t.n_in_cell(1, 1), 0);
     }
 
-    fn brute_count(t: &RustTable, chrom: usize, qs: &[i32], qe: &[i32], sel: &[i32]) -> Array2<i32> {
+    fn brute_count(
+        t: &RustTable,
+        chrom: usize,
+        qs: &[i32],
+        qe: &[i32],
+        sel: &[i32],
+    ) -> Array2<i32> {
         let mut out = Array2::<i32>::zeros((qs.len(), sel.len()));
         for (sj, &s) in sel.iter().enumerate() {
             let cell = &t.store[chrom].samples[s as usize];
@@ -525,9 +531,21 @@ mod tests {
             }
             ri = rj;
         }
-        assert_eq!(std::fs::read(tmp.join("starts.npy")).unwrap(), exp_starts, "starts mismatch");
-        assert_eq!(std::fs::read(tmp.join("ends.npy")).unwrap(), exp_ends, "ends mismatch");
-        assert_eq!(std::fs::read(tmp.join("values.npy")).unwrap(), exp_values, "values mismatch");
+        assert_eq!(
+            std::fs::read(tmp.join("starts.npy")).unwrap(),
+            exp_starts,
+            "starts mismatch"
+        );
+        assert_eq!(
+            std::fs::read(tmp.join("ends.npy")).unwrap(),
+            exp_ends,
+            "ends mismatch"
+        );
+        assert_eq!(
+            std::fs::read(tmp.join("values.npy")).unwrap(),
+            exp_values,
+            "values mismatch"
+        );
         let got_off = std::fs::read(tmp.join("offsets.npy")).unwrap();
         assert_eq!(got_off, exp_off, "offsets bytes mismatch");
     }

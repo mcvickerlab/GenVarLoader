@@ -40,7 +40,10 @@ fn genvarloader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ffi::realign_tracks_from_svar3, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::svar3_variants, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::svar3_variant_sizes, m)?)?;
-    m.add_function(wrap_pyfunction!(ffi::reconstruct_haplotypes_spliced_from_svar3, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        ffi::reconstruct_haplotypes_spliced_from_svar3,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(ffi::plan_svar3_haplotype_segments, m)?)?;
     m.add_function(wrap_pyfunction!(ragged::ragged_to_padded, m)?)?;
     m.add_function(wrap_pyfunction!(ragged::ragged_reverse_complement, m)?)?;

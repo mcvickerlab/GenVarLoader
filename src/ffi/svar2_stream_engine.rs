@@ -522,10 +522,7 @@ impl Svar2StreamEngine {
     /// The GIL is released for the whole blocking body (recv/slice/join); it is reacquired
     /// only to marshal the owned arrays into numpy. A producer error/panic surfaces here as
     /// a `RuntimeError`, join-then-classified — never a hang.
-    fn next_batch<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Option<crate::ffi::ArrOff<'py, u8>>> {
+    fn next_batch<'py>(&self, py: Python<'py>) -> PyResult<Option<crate::ffi::ArrOff<'py, u8>>> {
         let out = py.detach(|| self.next_batch_core());
         match out {
             None => Ok(None),

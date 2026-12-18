@@ -300,7 +300,9 @@ fn contig_var_ranges(pvar_path: &str) -> anyhow::Result<ContigIndex> {
             .parse::<u32>()
             .with_context(|| format!("{pvar_path}: variant {vidx} has a non-numeric POS {pos:?}"))?
             .checked_sub(1)
-            .with_context(|| format!("{pvar_path}: variant {vidx} has POS 0 (.pvar POS is 1-based)"))?;
+            .with_context(|| {
+                format!("{pvar_path}: variant {vidx} has POS 0 (.pvar POS is 1-based)")
+            })?;
         let chrom = chrom.to_string();
 
         match ranges.get_mut(&chrom) {
@@ -838,7 +840,8 @@ mod tests {
         // Sorted order is S1, S10, S2 (physical .psam order is S10, S2, S1).
         let public = ["S1", "S10", "S2"];
         let vcf_filler =
-            VcfWindowFiller::new(&unsorted_vcf_fixture_path(), &public, 2, None, false, &[]).unwrap();
+            VcfWindowFiller::new(&unsorted_vcf_fixture_path(), &public, 2, None, false, &[])
+                .unwrap();
         let pgen_filler = PgenWindowFiller::new(&unsorted_pgen_fixture_path(), &public).unwrap();
 
         let job = RecordJob {
@@ -882,7 +885,8 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let public = ["S1", "S10", "S2"];
         let vcf_filler =
-            VcfWindowFiller::new(&unsorted_vcf_fixture_path(), &public, 2, None, false, &[]).unwrap();
+            VcfWindowFiller::new(&unsorted_vcf_fixture_path(), &public, 2, None, false, &[])
+                .unwrap();
         let pgen_filler = PgenWindowFiller::new(&unsorted_pgen_fixture_path(), &public).unwrap();
 
         let job = RecordJob {
