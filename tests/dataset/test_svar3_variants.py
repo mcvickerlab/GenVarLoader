@@ -419,6 +419,65 @@ def test_svar3_variants_drop_nonoverlapping_leading_calls(
         )
 
 
+# ---- #456: calls past the region end ----
+
+_TAIL_SEQ = "".join("ACGT"[(i * 7 + i // 5) % 4] for i in range(2100))
+
+
+def _tail_vcf() -> str:
+    """One sample, haplotype 1: an 8 bp deletion at 989 and an SNV at 1002 (0-based)."""
+    seq = _TAIL_SEQ
+    snv = next(b for b in "ACGT" if b != seq[1002])
+    header = [
+        "##fileformat=VCFv4.2",
+        f"##contig=<ID=1,length={len(seq)}>",
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0",
+    ]
+    body = [
+        f"1\t990\t.\t{seq[989:998]}\t{seq[989]}\t.\t.\t.\tGT\t0|1",
+        f"1\t1003\t.\t{seq[1002]}\t{snv}\t.\t.\t.\tGT\t0|1",
+    ]
+    return "\n".join(header + body) + "\n"
+
+
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_variants_stop_at_region_end(tmp_path, which):
+    """A net deletion must not pull the next region's calls into this one (#456).
+
+    Ragged haplotype reconstruction walks past ``end`` to fill the deleted bases,
+    but ``"variants"`` output is bounded by the region, like SVAR2: region 0 holds
+    only the deletion and region 1 only the SNV, so per-region records concatenate
+    without double counting.
+    """
+    from genoray import SparseVar3
+
+    ref = tmp_path / "ref.fa"
+    ref.write_text(f">1\n{_TAIL_SEQ}\n")
+    subprocess.run(["samtools", "faidx", str(ref)], check=True)
+    vcf = tmp_path / "in.vcf"
+    vcf.write_text(_tail_vcf())
+    bcf = tmp_path / "in.bcf"
+    subprocess.run(["bcftools", "view", "-Ob", "-o", str(bcf), str(vcf)], check=True)
+    subprocess.run(["bcftools", "index", str(bcf)], check=True)
+    store = tmp_path / "s.svar3"
+    SparseVar3.from_vcf(store, bcf, reference=ref, overwrite=True)
+    bed = pl.DataFrame(
+        {"chrom": ["1", "1"], "chromStart": [0, 1000], "chromEnd": [1000, 2000]}
+    )
+    if which == "written":
+        gvl.write(tmp_path / "ds.gvl", bed, variants=store)
+        ds = gvl.Dataset.open(tmp_path / "ds.gvl", reference=ref)
+    else:
+        ds = gvl.Dataset.from_svar3(store, bed, reference=ref)
+    names, recs = _records(_variants(ds, ["start", "ilen"]), flat=False)
+    starts = {
+        r: [dict(zip(names, rec))["start"] for rec in recs[(r, "S0")][1]]
+        for r in range(2)
+    }
+    assert starts == {0: [989], 1: [1002]}
+
+
 # ---- stored INFO/FORMAT var_fields ----
 
 _FLD_SEQ = "GCTAAAGACAATTACATAACATACACGTCAGCACGAAACTTGTTGGCCCAGTGTGAATCGCTTAAGG"
