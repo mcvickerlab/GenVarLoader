@@ -49,12 +49,27 @@ import pysam
 import pytest
 import seqpro as sp
 import vcfixture.strategies as st
-from hypothesis import HealthCheck, assume, given, settings
+from hypothesis import HealthCheck, Phase, assume, given, settings
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "_builders"))
 from case import build_case  # noqa: E402
 
 _SUPPRESS = [HealthCheck.too_slow, HealthCheck.filter_too_much]
+
+# Two-tier Hypothesis budgets.  Every example shells out to bcftools/plink2/
+# samtools and runs gvl.write, so examples cost ~1 s each.  The default tier is a
+# small, derandomized (reproducible) sample; the ``@pytest.mark.slow`` tier keeps
+# the original randomized budgets.
+_FAST = settings(
+    max_examples=5,
+    deadline=None,
+    derandomize=True,
+    suppress_health_check=_SUPPRESS,
+)
+# xfail rejection tests: the first violating draw is already a "failure"
+# (gvl does not reject).  Shrinking that failure to a minimal example is wasted
+# work (it was ~85% of the module's runtime), so skip the shrink phase.
+_NO_SHRINK = (Phase.explicit, Phase.reuse, Phase.generate)
 _ALL_VIOLATIONS = frozenset({"multiallelic", "non_atomic", "non_left_aligned"})
 
 
@@ -120,19 +135,25 @@ def _all_gts_phased_diploid(doc) -> bool:
     return True
 
 
-@pytest.mark.parametrize("src", ["vcf", "pgen", "svar"])
-@settings(max_examples=25, deadline=None, suppress_health_check=_SUPPRESS)
-@given(
-    case_inputs=st.reference_and_documents(
-        violations=_ALL_VIOLATIONS,
-        max_samples=2,
-        max_records=4,
-        max_contigs=2,
-        max_contig_len=2000,
-        max_repeats=3,
-    )
+_CONSENSUS_CASES = st.reference_and_documents(
+    violations=_ALL_VIOLATIONS,
+    max_samples=2,
+    max_records=4,
+    max_contigs=2,
+    max_contig_len=2000,
+    max_repeats=3,
 )
-def test_haplotypes_match_consensus(src, case_inputs):
+_AF_CASES = st.reference_and_documents(
+    violations=frozenset(),
+    max_samples=2,
+    max_records=4,
+    max_contigs=2,
+    max_contig_len=2000,
+    max_repeats=3,
+)
+
+
+def _check_haplotypes_match_consensus(src, case_inputs):
     spec, doc, _truth = case_inputs
     # Zero-record documents produce no BED regions and nothing to reconstruct;
     # skip them rather than treating them as failures.
@@ -178,6 +199,21 @@ def test_haplotypes_match_consensus(src, case_inputs):
                     desired,
                     f"src={src} region={region} sample={sample} hap={h}",
                 )
+
+
+@pytest.mark.parametrize("src", ["vcf", "pgen", "svar"])
+@_FAST
+@given(case_inputs=_CONSENSUS_CASES)
+def test_haplotypes_match_consensus(src, case_inputs):
+    _check_haplotypes_match_consensus(src, case_inputs)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("src", ["vcf", "pgen", "svar"])
+@settings(max_examples=25, deadline=None, suppress_health_check=_SUPPRESS)
+@given(case_inputs=_CONSENSUS_CASES)
+def test_haplotypes_match_consensus_thorough(src, case_inputs):
+    _check_haplotypes_match_consensus(src, case_inputs)
 
 
 # ---------------------------------------------------------------------------
@@ -302,18 +338,7 @@ def test_track1b_af_matches_vcf_oracle_on_session_case(synthetic_case):
     )
 
 
-@settings(max_examples=15, deadline=None, suppress_health_check=_SUPPRESS)
-@given(
-    case_inputs=st.reference_and_documents(
-        violations=frozenset(),
-        max_samples=2,
-        max_records=4,
-        max_contigs=2,
-        max_contig_len=2000,
-        max_repeats=3,
-    )
-)
-def test_af_and_dosage_consistent(case_inputs):
+def _check_af_and_dosage_consistent(case_inputs):
     """Property test: AF bounds + AF consistency on the svar backend.
 
     Tests the svar backend only (the only backend with cached AFs via
@@ -395,6 +420,20 @@ def test_af_and_dosage_consistent(case_inputs):
                         )
 
 
+@_FAST
+@given(case_inputs=_AF_CASES)
+def test_af_and_dosage_consistent(case_inputs):
+    """AF bounds + AF consistency on svar (fast tier); see the checker."""
+    _check_af_and_dosage_consistent(case_inputs)
+
+
+@pytest.mark.slow
+@settings(max_examples=15, deadline=None, suppress_health_check=_SUPPRESS)
+@given(case_inputs=_AF_CASES)
+def test_af_and_dosage_consistent_thorough(case_inputs):
+    _check_af_and_dosage_consistent(case_inputs)
+
+
 # ---------------------------------------------------------------------------
 # Track 2 — clean rejection of non-canonical raw input
 # ---------------------------------------------------------------------------
@@ -461,10 +500,7 @@ def _spec_and_violating_doc(draw, violation):
     return spec, doc
 
 
-@settings(max_examples=10, deadline=None, suppress_health_check=_SUPPRESS)
-@given(case_inputs=_spec_and_violating_doc("multiallelic"))
-def test_multiallelic_raw_is_rejected(case_inputs):
-    """gvl.write rejects raw multiallelic input (already enforced)."""
+def _check_multiallelic_rejected(case_inputs):
     _spec, doc = case_inputs
     # violations={"multiallelic"} enables but does not guarantee a multiallelic
     # record appears in every draw; skip draws that contain none.
@@ -474,10 +510,29 @@ def test_multiallelic_raw_is_rejected(case_inputs):
             _raw_write_vcf(doc, tmp)
 
 
+@_FAST
+@given(case_inputs=_spec_and_violating_doc("multiallelic"))
+def test_multiallelic_raw_is_rejected(case_inputs):
+    """gvl.write rejects raw multiallelic input (already enforced)."""
+    _check_multiallelic_rejected(case_inputs)
+
+
+@pytest.mark.slow
+@settings(max_examples=10, deadline=None, suppress_health_check=_SUPPRESS)
+@given(case_inputs=_spec_and_violating_doc("multiallelic"))
+def test_multiallelic_raw_is_rejected_thorough(case_inputs):
+    _check_multiallelic_rejected(case_inputs)
+
+
 @pytest.mark.xfail(
     strict=False, reason="gvl #199: gvl.write does not validate atomization"
 )
-@settings(max_examples=10, deadline=None, suppress_health_check=_SUPPRESS)
+@settings(
+    max_examples=10,
+    deadline=None,
+    suppress_health_check=_SUPPRESS,
+    phases=_NO_SHRINK,
+)
 @given(case_inputs=_spec_and_violating_doc("non_atomic"))
 def test_non_atomic_raw_is_rejected(case_inputs):
     """gvl SHOULD reject raw non-atomic input; currently it does not (xfail #199)."""
@@ -493,7 +548,12 @@ def test_non_atomic_raw_is_rejected(case_inputs):
 @pytest.mark.xfail(
     strict=False, reason="gvl #200: gvl.write does not validate left-alignment"
 )
-@settings(max_examples=10, deadline=None, suppress_health_check=_SUPPRESS)
+@settings(
+    max_examples=10,
+    deadline=None,
+    suppress_health_check=_SUPPRESS,
+    phases=_NO_SHRINK,
+)
 @given(case_inputs=_spec_and_violating_doc("non_left_aligned"))
 def test_non_left_aligned_raw_is_rejected(case_inputs):
     """gvl SHOULD reject raw non-left-aligned input; currently it does not (xfail #200)."""

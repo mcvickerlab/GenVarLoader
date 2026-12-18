@@ -6,6 +6,7 @@ from genvarloader import Table
 from genvarloader._table import annot_overlap
 from genvarloader._utils import lengths_to_offsets
 from hypothesis import given, settings
+import pytest
 from hypothesis import strategies as st
 
 
@@ -58,17 +59,13 @@ def _brute(df, stored_df, contig, starts, ends, samples):
     return counts, cells
 
 
-@settings(max_examples=100, deadline=None)
-@given(
-    seed=st.integers(0, 2**32 - 1),
-    n_samples=st.integers(1, 3),
-    n_contigs=st.integers(1, 3),
-    n_intervals=st.integers(0, 40),
-    n_regions=st.integers(1, 6),
-)
-def test_count_and_intervals_match_oracle(
-    seed, n_samples, n_contigs, n_intervals, n_regions
-):
+# Two-tier budgets: a small derandomized default and the original 100-example
+# randomized sweep behind ``@pytest.mark.slow``.
+_FAST = settings(max_examples=20, deadline=None, derandomize=True)
+_THOROUGH = settings(max_examples=100, deadline=None)
+
+
+def _check_count_and_intervals(seed, n_samples, n_contigs, n_intervals, n_regions):
     rng = np.random.default_rng(seed)
     df = _rand_table(rng, n_samples, n_contigs, n_intervals)
     if df.height == 0:
@@ -112,14 +109,29 @@ def _rand_annot(rng, n_contigs, n_intervals):
     )
 
 
-@settings(max_examples=100, deadline=None)
-@given(
+_COUNT_ARGS = dict(
     seed=st.integers(0, 2**32 - 1),
+    n_samples=st.integers(1, 3),
     n_contigs=st.integers(1, 3),
     n_intervals=st.integers(0, 40),
     n_regions=st.integers(1, 6),
 )
-def test_annot_overlap_matches_oracle(seed, n_contigs, n_intervals, n_regions):
+
+
+@_FAST
+@given(**_COUNT_ARGS)
+def test_count_and_intervals_match_oracle(*args, **kw):
+    _check_count_and_intervals(*args, **kw)
+
+
+@pytest.mark.slow
+@_THOROUGH
+@given(**_COUNT_ARGS)
+def test_count_and_intervals_match_oracle_thorough(*args, **kw):
+    _check_count_and_intervals(*args, **kw)
+
+
+def _check_annot_overlap(seed, n_contigs, n_intervals, n_regions):
     rng = np.random.default_rng(seed)
     annot = _rand_annot(rng, n_contigs, n_intervals)
 
@@ -178,3 +190,24 @@ def test_annot_overlap_matches_oracle(seed, n_contigs, n_intervals, n_regions):
         np.testing.assert_array_equal(got_s, exp_s)
         np.testing.assert_array_equal(got_e, exp_e)
         np.testing.assert_array_equal(got_v, exp_v)
+
+
+_ANNOT_ARGS = dict(
+    seed=st.integers(0, 2**32 - 1),
+    n_contigs=st.integers(1, 3),
+    n_intervals=st.integers(0, 40),
+    n_regions=st.integers(1, 6),
+)
+
+
+@_FAST
+@given(**_ANNOT_ARGS)
+def test_annot_overlap_matches_oracle(*args, **kw):
+    _check_annot_overlap(*args, **kw)
+
+
+@pytest.mark.slow
+@_THOROUGH
+@given(**_ANNOT_ARGS)
+def test_annot_overlap_matches_oracle_thorough(*args, **kw):
+    _check_annot_overlap(*args, **kw)
