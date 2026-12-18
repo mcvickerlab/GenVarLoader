@@ -30,7 +30,7 @@ jobs:
           pixi-version: v0.68.1
           cache: true
           environments: ${{ matrix.environment }}
-          locked: false
+          locked: true
       - name: Cache hg38 reference
         uses: actions/cache@v4
         with:
@@ -73,7 +73,7 @@ jobs:
           pixi-version: v0.68.1
           cache: true
           environments: dev
-          locked: false
+          locked: true
       - name: Generate test data
         run: pixi run -e dev gen
       - name: Test
@@ -95,7 +95,7 @@ jobs:
           pixi-version: v0.68.1
           cache: true
           environments: py312
-          locked: false
+          locked: true
       - name: Cache hg38 reference
         uses: actions/cache@v4
         with:
@@ -134,7 +134,7 @@ jobs:
           pixi-version: v0.68.1
           cache: true
           environments: py312
-          locked: false
+          locked: true
       - name: Cache hg38 reference
         uses: actions/cache@v4
         with:
