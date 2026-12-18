@@ -600,7 +600,7 @@ dependencies = [
 [[package]]
 name = "genoray"
 version = "0.1.0"
-source = "git+https://github.com/d-laub/genoray.git?rev=9223c786f95968fa6891319a76dacdcec5702543#9223c786f95968fa6891319a76dacdcec5702543"
+source = "git+https://github.com/d-laub/genoray.git?tag=6.4.0#f714d24033a72ac9d12c19b28fd923244353ef02"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -1766,7 +1766,7 @@ dependencies = [
 [[package]]
 name = "svar2-codec"
 version = "0.1.0"
-source = "git+https://github.com/d-laub/genoray.git?rev=9223c786f95968fa6891319a76dacdcec5702543#9223c786f95968fa6891319a76dacdcec5702543"
+source = "git+https://github.com/d-laub/genoray.git?tag=6.4.0#f714d24033a72ac9d12c19b28fd923244353ef02"
 
 [[package]]
 name = "syn"

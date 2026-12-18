@@ -21,7 +21,10 @@ dependencies = [
     # uses; >=6.0.1 is the first genoray that allows seqpro 0.23. 6.2.0 adds
     # SparseVar3 (+ site-id batch query) and fixes SVAR1 batch range lookup
     # when >16 regions on a contig share a first variant (d-laub/genoray#233).
-    "genoray>=6.2.0,<7",
+    # 6.4.0 reads/writes cold (`cold_chunks`) and hap-dict SVAR3 stores; older
+    # genoray refuses such stores, so a user's genoray must be able to read
+    # what the Rust reader (same 6.4.0 tag) and newer writers produce.
+    "genoray>=6.4.0,<7",
     "numpy",
     "loguru",
     "natsort",
