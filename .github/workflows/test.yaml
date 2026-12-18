@@ -54,6 +54,8 @@ jobs:
           key: 1kg-source-bcf-3bdfed58-8f190a43
       - name: Test
         run: pixi run -e ${{ matrix.environment }} test
+      - name: Test (slow tier)
+        run: pixi run -e ${{ matrix.environment }} test-slow
 
   triton-kernels:
     runs-on: ubuntu-latest
