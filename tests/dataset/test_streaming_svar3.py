@@ -1,0 +1,262 @@
+"""``StreamingDataset(variants="*.svar3")`` (issue #463).
+
+The oracles are ``Dataset.from_svar3`` (write-free) and the same store written with
+``gvl.write`` and reopened with ``Dataset.open``: every streamed batch must be
+byte-identical to the oracle queried with the same ``(region, sample)`` index arrays.
+Streaming has no strand handling, so oracles run with ``rc_neg=False``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import genvarloader as gvl
+from tests.dataset import test_svar3_dataset as _parity
+from tests.dataset.test_svar3_dataset import _BED, _MAX_JITTER
+
+src = _parity.src
+stores = _parity.stores
+written = _parity.written
+
+_PLOIDY = 2
+
+
+def _sorted_samples(svar3: Path) -> list[str]:
+    from genoray import SparseVar3
+
+    return sorted(SparseVar3(svar3).available_samples)
+
+
+def _oracle(which: str, stores, written, ref: Path):
+    """The SVAR3 oracle, samples in sorted order (streaming's `samples` order)."""
+    svar3 = stores[1]
+    if which == "written":
+        ds = gvl.Dataset.open(written[1], reference=ref, rc_neg=False)
+        return ds.subset_to(samples=_sorted_samples(svar3))
+    return gvl.Dataset.from_svar3(
+        svar3,
+        _BED,
+        reference=ref,
+        max_jitter=_MAX_JITTER,
+        samples=_sorted_samples(svar3),
+        rc_neg=False,
+    )
+
+
+def _stream(stores, ref: Path, **kw) -> gvl.StreamingDataset:
+    return gvl.StreamingDataset(_BED, reference=ref, variants=stores[1], **kw)
+
+
+def _assert_ragged_same(got, exp) -> None:
+    if isinstance(exp, np.ndarray):  # fixed-length oracle (with_len(int)) is dense
+        got = got.to_padded(b"N")
+        assert got.shape == exp.shape, (got.shape, exp.shape)
+        assert np.array_equal(got.view("u1"), exp.view("u1"))
+        return
+    assert got.shape == exp.shape, (got.shape, exp.shape)
+    assert np.array_equal(np.asarray(got.offsets), np.asarray(exp.offsets))
+    assert np.array_equal(
+        np.asarray(got.data).view("u1"), np.asarray(exp.data).view("u1")
+    )
+
+
+def _assert_variants_same(got, exp) -> int:
+    n = 0
+    for name in ("alt", "ilen", "start"):
+        g, e = getattr(got, name), getattr(exp, name)
+        assert g.shape == e.shape, name
+        assert np.array_equal(np.asarray(g.lengths), np.asarray(e.lengths)), name
+    n_rows = got.start.shape[0]
+    for b in range(n_rows):
+        for h in range(_PLOIDY):
+            assert list(got.alt[b][h]) == list(exp.alt[b][h])
+            for name in ("ilen", "start"):
+                assert np.array_equal(
+                    np.asarray(getattr(got, name)[b][h]),
+                    np.asarray(getattr(exp, name)[b][h]),
+                )
+            n += len(list(got.alt[b][h]))
+    return n
+
+
+def _assert_dict_same(got: dict, exp: dict) -> int:
+    assert set(got) == set(exp)
+    for k in got:
+        assert got[k].shape == exp[k].shape, k
+        fill = np.iinfo(got[k].dtype).max if got[k].dtype.kind in "iu" else -1
+        assert np.array_equal(got[k].to_padded(fill), exp[k].to_padded(fill)), k
+    return int(np.asarray(got["start"].lengths).sum())
+
+
+def _drive(sds, oracle, batch_size: int, check) -> tuple[set, int]:
+    seen: set[tuple[int, int]] = set()
+    total = 0
+    for data, r_idx, s_idx in sds.to_iter(batch_size=batch_size, return_indices=True):
+        r, s = np.asarray(r_idx), np.asarray(s_idx)
+        out = check(data, oracle[r, s])
+        total += out or 0
+        seen.update(zip(r.tolist(), s.tolist()))
+    return seen, total
+
+
+def _all_cells(sds) -> set[tuple[int, int]]:
+    return {(r, s) for r in range(sds.shape[0]) for s in range(sds.shape[1])}
+
+
+@pytest.mark.parametrize("which", ["from_svar3", "written"])
+@pytest.mark.parametrize("batch_size", [1, 5, 64])
+def test_haplotypes_match(src, stores, written, which, batch_size):
+    _, ref = src
+    sds = _stream(stores, ref).with_seqs("haplotypes")
+    assert sds.samples == _sorted_samples(stores[1])
+    oracle = _oracle(which, stores, written, ref).with_seqs("haplotypes")
+    seen, _ = _drive(sds, oracle, batch_size, _assert_ragged_same)
+    assert seen == _all_cells(sds)
+
+
+@pytest.mark.parametrize("length", [50, 7])
+def test_with_len_matches(src, stores, written, length):
+    _, ref = src
+    sds = _stream(stores, ref).with_seqs("haplotypes").with_len(length)
+    oracle = _oracle("from_svar3", stores, written, ref).with_len(length)
+    seen, _ = _drive(sds, oracle, 8, _assert_ragged_same)
+    assert seen == _all_cells(sds)
+
+
+@pytest.mark.parametrize("max_mem", ["512MB", 3 * _PLOIDY * 16 * 2])
+def test_window_chunking_does_not_change_output(src, stores, written, max_mem):
+    """A tiny `max_mem` forces many (region, sample) windows; output is unchanged."""
+    _, ref = src
+    sds = _stream(stores, ref, max_mem=max_mem).with_seqs("haplotypes")
+    if max_mem != "512MB":
+        assert sds._window_regions * sds._window_samples < len(sds)
+    oracle = _oracle("from_svar3", stores, written, ref).with_seqs("haplotypes")
+    seen, _ = _drive(sds, oracle, 4, _assert_ragged_same)
+    assert seen == _all_cells(sds)
+    assert sds.n_batches(4) == sum(1 for _ in sds.to_iter(batch_size=4))
+
+
+@pytest.mark.parametrize("which", ["from_svar3", "written"])
+@pytest.mark.parametrize(
+    "fields", [None, ["alt", "ilen", "start", "ref"]], ids=["default", "ref"]
+)
+def test_variants_match(src, stores, written, which, fields):
+    _, ref = src
+    sds = _stream(stores, ref).with_seqs("variants")
+    oracle = _oracle(which, stores, written, ref).with_seqs("variants")
+    if fields is not None:
+        sds = sds.with_settings(var_fields=fields)
+        oracle = oracle.with_settings(var_fields=fields)
+    seen, total = _drive(sds, oracle, 7, _assert_variants_same)
+    assert seen == _all_cells(sds)
+    assert total > 0, "vacuous pass"
+
+
+@pytest.mark.parametrize(
+    "ref_mode,alt_mode", [("window", "window"), ("allele", "allele")]
+)
+def test_variant_windows_match(src, stores, written, ref_mode, alt_mode):
+    _, ref = src
+    opt = gvl.VarWindowOpt(
+        flank_length=8,
+        token_alphabet=b"ACGT",
+        unknown_token=4,
+        ref=ref_mode,
+        alt=alt_mode,
+    )
+    sds = _stream(stores, ref).with_seqs("variant-windows", opt)
+    oracle = (
+        _oracle("from_svar3", stores, written, ref)
+        .with_output_format("flat")
+        .with_seqs(opt)
+    )
+    seen, total = _drive(
+        sds, oracle, 6, lambda got, exp: _assert_dict_same(got, exp.to_ragged())
+    )
+    assert seen == _all_cells(sds)
+    assert total > 0
+
+
+def test_jitter_translates_regions(src, stores, written):
+    """`jitter>0` translates each region by one per-region offset (reproducible)."""
+    _, ref = src
+    j = 3
+    sds = _stream(stores, ref, jitter=j).with_settings(rng=7)
+    runs = [
+        [
+            np.asarray(d.data).tobytes()
+            for d in sds.to_iter(batch_size=16, return_indices=False)
+        ]
+        for _ in range(2)
+    ]
+    assert runs[0] == runs[1]
+    # Oracle: the same offsets drawn by streaming, applied to the BED.
+    offs = np.random.default_rng(7).integers(-j, j + 1, size=_BED.height)
+    starts = np.maximum(_BED["chromStart"].to_numpy() + offs, 0)
+    widths = (_BED["chromEnd"] - _BED["chromStart"]).to_numpy()
+    import polars as pl
+
+    shifted = _BED.with_columns(
+        chromStart=pl.Series(starts), chromEnd=pl.Series(starts + widths)
+    )
+    oracle = gvl.Dataset.from_svar3(
+        stores[1],
+        shifted,
+        reference=ref,
+        samples=_sorted_samples(stores[1]),
+        rc_neg=False,
+    ).with_seqs("haplotypes")
+    seen, _ = _drive(sds, oracle, 16, _assert_ragged_same)
+    assert seen == _all_cells(sds)
+
+
+def test_jitter_variants_and_len(src, stores):
+    _, ref = src
+    sds = _stream(stores, ref, jitter=3).with_settings(rng=1).with_seqs("variants")
+    assert sum(1 for _ in sds.to_iter(batch_size=16)) == sds.n_batches(16)
+    sds = _stream(stores, ref, jitter=3).with_settings(rng=1).with_len(50)
+    for d in sds.to_iter(batch_size=16, return_indices=False):
+        assert np.all(np.asarray(d.lengths) == 50)
+
+
+def test_rejections(src, stores):
+    _, ref = src
+    base = _stream(stores, ref)
+    with pytest.raises(ValueError, match="annotated"):
+        next(iter(base.with_seqs("annotated").to_iter(batch_size=4)))
+    with pytest.raises(ValueError, match="AF|af"):
+        next(
+            iter(
+                base.with_seqs("variants")
+                .with_settings(min_af=0.1)
+                .to_iter(batch_size=4)
+            )
+        )
+    with pytest.raises(ValueError, match="reference"):
+        gvl.StreamingDataset(_BED, variants=stores[1])
+    with pytest.raises(ValueError, match="var_fields"):
+        base.with_seqs("variants").with_settings(var_fields=["nope"])
+
+
+def test_cold_store_opens_or_reports_clearly(src, stores, tmp_path):
+    """A compressed (cold) store is read identically, or rejected with a clear error."""
+    from genoray import SparseVar3
+
+    if not hasattr(SparseVar3, "compress"):
+        pytest.skip("installed genoray has no SparseVar3.compress (genoray#239)")
+    _, ref = src
+    cold = tmp_path / "cold.svar3"
+    SparseVar3(stores[1]).compress(cold)
+    hot = _stream(stores, ref).with_seqs("haplotypes")
+    cold_ds = gvl.StreamingDataset(_BED, reference=ref, variants=cold).with_seqs(
+        "haplotypes"
+    )
+    for (a, ra, sa), (b, rb, sb) in zip(
+        hot.to_iter(batch_size=8, return_indices=True),
+        cold_ds.to_iter(batch_size=8, return_indices=True),
+    ):
+        assert np.array_equal(ra, rb) and np.array_equal(sa, sb)
+        _assert_ragged_same(b, a)
