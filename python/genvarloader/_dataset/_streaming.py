@@ -2153,27 +2153,6 @@ class StreamingDataset:
                     "wired only through the SVAR1/VCF/PGEN engines (issues #277, #304). "
                     "Use ragged haplotype output with jitter=0 for .svar2 sources."
                 )
-            # `with_seqs("annotated")` emits per-position dataset-GLOBAL variant ids
-            # (`AnnotatedHaps.var_idxs`). SVAR1 carries these for free and PGEN derives
-            # them from the `.pvar` absolute row index, but a VCF source has no cheap
-            # per-record global id: genoray leaves `RawRecord.global_idx = -1` for VCF
-            # (`vcf_reader.rs`), so the local->global gather is skipped and the emitted
-            # ids are silently WRONG for any window that is multi-contig, mid-contig
-            # (narrowed), or drops an interior variant behind a spanning deletion --
-            # i.e. essentially every real training window (issues #305, #311). Rather
-            # than return silently-wrong ids, fail fast: annotated output requires a
-            # PGEN or SVAR source. Populating VCF global ids needs a one-time full-source
-            # record scan and is deferred until there is a concrete use case (#305).
-            if isinstance(self._backend, _VcfBackend) and _annotated:
-                raise NotImplementedError(
-                    'with_seqs("annotated") is not supported for the VCF backend: '
-                    "AnnotatedHaps.var_idxs are dataset-global variant ids, which a VCF "
-                    "source cannot produce without an expensive full-file scan (genoray "
-                    "leaves them unset, so they would be silently wrong for multi-contig, "
-                    "narrowed, or interior-exclusion windows; issues #305, #311). Use a "
-                    "PGEN (.pgen) or SVAR (.svar/.svar2) source for annotated output, or "
-                    'plain with_seqs("haplotypes") for the VCF backend.'
-                )
             if self._prefetch_strategy == "engine":
                 # "engine" drives the record-style backends (SVAR1, VCF, PGEN), which
                 # share the same `build_engine(jobs, batch_size, out_len, annotated,
@@ -3017,11 +2996,10 @@ class StreamingDataset:
         supported for the SVAR1, VCF, and PGEN backends; none is yet wired for
         ``.svar2``. ``"reference"`` is a later follow-up.
 
-        ``"annotated"`` is **not supported for the VCF backend** (its
-        ``var_idxs`` are dataset-global variant ids a VCF source cannot produce
-        cheaply; issues #305, #311) -- materializing such a dataset raises
-        :class:`NotImplementedError`. Use a PGEN or SVAR source for annotated
-        output.
+        ``"annotated"`` is supported for the SVAR1, VCF, and PGEN backends with
+        dataset-global ``var_idxs``. For a VCF source the global ids come from the
+        ``.gvi`` index (built on first use, as ``gvl.write`` does) plus a one-time
+        scan of each contig the first time a window needs it (issue #305).
 
         Args:
             kind: The sequence output kind.
@@ -4876,6 +4854,33 @@ class _VcfBackend:
             self, r_idx, s_idx, t_starts, t_ends, row_starts, row_ends, engine
         )
 
+    def _contig_var_bases(self) -> dict[str, int]:
+        """Dataset-global id of each contig's first record (issue #305).
+
+        `gvl.write` numbers variants by their row in the VCF's `.gvi` index (the
+        written dataset's `variants.arrow`), which lists every record in file
+        order. Loading it builds it on first use (one pass over the file, as
+        `gvl.write` does) and is cached on disk afterwards.
+
+        Returns:
+            Contig name -> row of its first record in the `.gvi` index.
+        """
+        from genoray import VCF
+
+        vcf = VCF(self._vcf_path)
+        if vcf._index is None:
+            if not vcf._valid_index():
+                vcf._write_gvi_index()
+            vcf._load_index()
+        assert vcf._index is not None
+        first = (
+            vcf._index.select("CHROM")
+            .with_row_index("row")
+            .group_by("CHROM", maintain_order=True)
+            .agg(pl.col("row").min())
+        )
+        return dict(zip(first["CHROM"].to_list(), first["row"].to_list()))
+
     def build_engine(
         self,
         jobs: list[tuple[int, NDArray[np.uint32], NDArray[np.uint32], int, int]],
@@ -4904,10 +4909,12 @@ class _VcfBackend:
         (issue #277 Wave A Task 4) selects whether the engine computes
         `annot_v_idxs`/`annot_ref_pos`, remapped window-local -> dataset-global
         per-variant via `slot.global_v_idxs` (genoray `DenseChunk.global_idx`,
-        gathered by `generate_batch_core`). VCF's genoray ids are hard-coded
-        `-1` until Phase 3, so the gather is a no-op and emitted ids stay
-        window-local -- the known VCF gap (see `vcf.rs`'s `WindowFiller::fill`
-        doc comment and GitHub issue #305). `min_af`/`max_af` are forwarded
+        gathered by `generate_batch_core`). genoray hard-codes VCF ids to `-1`,
+        so for annotated output this backend passes `contig_var_bases` (each
+        contig's first-record row in the `.gvi` index, see
+        `_contig_var_bases`) and `VcfWindowFiller` stamps each record with
+        base + its ordinal in a lazily scanned per-contig record table (issue
+        #305). `min_af`/`max_af` are forwarded
         straight to the engine constructor's trailing bounds params; the Rust
         `#[new]` derives `want_af` from them (`min_af.is_some() ||
         max_af.is_some()`) so the `VcfWindowFiller` requests the AF
@@ -4995,6 +5002,7 @@ class _VcfBackend:
             max_af,
             info_fields=info_fields,
             want_ref=want_ref,
+            contig_var_bases=self._contig_var_bases() if annotated else None,
             **_win_mode_kwargs(var_window),
         )
 
@@ -5138,14 +5146,13 @@ class _PgenBackend:
         is `-1` for ragged or a fixed length >= 1 (issue #277 Wave A `with_len`).
         `annotated` (issue #277 Wave A Task 4) selects whether the engine
         computes `annot_v_idxs`/`annot_ref_pos`, remapped window-local ->
-        dataset-global per-variant via `slot.global_v_idxs`. Unlike VCF, PGEN's
+        dataset-global per-variant via `slot.global_v_idxs`. PGEN's
         genoray ids are sourced from the `.pvar` row index for each kept
         variant -- always known/correct, including across the region-overlap
         gap that made the earlier scalar `var_base` (derived from the padded
         `var_start` search bound, not the first KEPT variant) silently
-        undercount `annot_v_idxs` for narrowed windows. PGEN no longer shares
-        VCF's Phase-3 gap (see `pgen.rs`'s `PgenWindowFiller::fill` doc comment
-        and GitHub issue #305).
+        undercount `annot_v_idxs` for narrowed windows. (see `pgen.rs`'s
+        `PgenWindowFiller::fill` doc comment and GitHub issue #305).
 
         `var_fields` (Wave B PR-B3a, #304) selects `want_ref` (`"ref" in
         var_fields`, default `["alt", "ilen", "start"]` when `None`) -- PGEN has no
