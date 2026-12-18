@@ -68,7 +68,7 @@ plink2 --pgen-info $prefix
 GVL's read path (haplotype reconstruction and track re-alignment) is parallelized in Rust with [rayon](https://github.com/rayon-rs/rayon). By default it uses one worker per available CPU, detected from the Linux cgroup cpuset (`sched_getaffinity`) so it respects container limits, and falling back to `os.cpu_count()` elsewhere. Three environment variables tune this:
 
 - **`GVL_NUM_THREADS`** — set the worker count explicitly (e.g. `GVL_NUM_THREADS=4`). Overrides cgroup detection. Resolved once, on first use, so set it before your first GVL call.
-- **`GVL_FORCE_PARALLEL`** — set to a truthy value (`1`, `true`, `yes`, `on`) to force the multithreaded paths even on small inputs. By default GVL runs a batch serially when its output is under 1 MiB, because thread overhead would dominate; this bypasses that size gate. Mainly useful for benchmarking. The gate is an **absolute** byte floor — it does not scale with `GVL_NUM_THREADS`, so raising the worker count never pushes a batch back onto the serial path. This variable sets the *default*; a dataset that states its own policy overrides it (see below).
+- **`GVL_FORCE_PARALLEL`** (**deprecated**; use `ds.with_settings(parallel=True)`, see below. Still honoured for one release, with a `DeprecationWarning`) — set to a truthy value (`1`, `true`, `yes`, `on`) to force the multithreaded paths even on small inputs. By default GVL runs a batch serially when its output is under 1 MiB, because thread overhead would dominate; this bypasses that size gate. Mainly useful for benchmarking. The gate is an **absolute** byte floor — it does not scale with `GVL_NUM_THREADS`, so raising the worker count never pushes a batch back onto the serial path. This variable sets the *default*; a dataset that states its own policy overrides it (see below).
 - **`RAYON_NUM_THREADS`** — GVL **overwrites** this with its own resolved count so an inherited value (e.g. baked into a base image) can't defeat the cgroup-aware cap. To size the pool yourself, use `GVL_NUM_THREADS` instead.
 
 ### Setting parallelism in code instead of the environment
@@ -81,9 +81,9 @@ ds = ds.with_settings(parallel=False)   # True | False | "auto"
 
 - `True` — always hand batches to rayon, whatever their size.
 - `False` — always run serial.
-- `"auto"` (default) — decide per batch from the output size, deferring to `GVL_FORCE_PARALLEL`.
+- `"auto"` (default) — decide per batch from the output size, deferring to the deprecated `GVL_FORCE_PARALLEL`.
 
-**An explicit `True`/`False` beats `GVL_FORCE_PARALLEL`.** Precedence is *explicit setting > environment > size gate*, so a script that says `parallel=False` runs serial no matter what the environment says. Datasets that never set it stay on `"auto"` and behave exactly as before.
+**An explicit `True`/`False` beats the deprecated `GVL_FORCE_PARALLEL`.** Precedence is *explicit setting > environment > size gate*, so a script that says `parallel=False` runs serial no matter what the environment says. Datasets that never set it stay on `"auto"` and behave exactly as before.
 
 The setting is per-dataset and travels with it, including into dataloader worker processes. One exception: in a **forked** process, such as a worker of `ds.to_dataloader(num_workers=...)` under the default fork start method, gvl's own Rust kernels, SVAR3 reads, and the padding and reverse-complement of sequence outputs run serially, whatever the setting or `GVL_FORCE_PARALLEL`. Rayon's thread pool does not survive a fork, so a parallel call in a forked worker could hang; the worker processes already supply the parallelism.
 
