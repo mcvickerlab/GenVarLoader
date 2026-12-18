@@ -53,7 +53,7 @@ def _annot_as_interval_track(name: str, source: AnnotSource) -> "IntervalTrack |
         (the written path stores empty rows for it).
     """
     from .._bigwig import BigWigs
-    from .._table import Table
+    from .._table import Table, with_default_score
 
     if isinstance(source, (str, Path)) and Path(source).suffix.lower() in (
         ".bw",
@@ -69,6 +69,7 @@ def _annot_as_interval_track(name: str, source: AnnotSource) -> "IntervalTrack |
         annot = sp.bed.read(str(source))
     if annot.height == 0:
         return None
+    annot = with_default_score(annot)
     return Table(
         name,
         annot.select(

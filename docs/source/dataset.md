@@ -541,7 +541,7 @@ ploidy axis) or rank-3 (without one), never rank-3/rank-2 for the one-track case
 **Annotation tracks (`annot_tracks=`).** `StreamingDataset(..., annot_tracks={name: source})`
 streams the sample-independent tracks `gvl.write(annot_tracks=...)` stores in `annot_intervals/`.
 `source` is a bigWig path, a BED-like path, or a BED-like frame
-(`chrom, chromStart, chromEnd, score`). Each region's annotation intervals are read once and
+(`chrom, chromStart, chromEnd, score`; `score` defaults to 1 if absent, e.g. a 4-column BED). Each region's annotation intervals are read once and
 shared by every sample, then re-aligned to haplotypes like any per-sample track; the output is
 byte-identical to a written dataset built with the same `annot_tracks`. It composes with
 `variants=` and/or `tracks=`; names must be unique across `tracks=` and `annot_tracks=`.

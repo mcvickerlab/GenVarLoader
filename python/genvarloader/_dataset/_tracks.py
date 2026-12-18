@@ -219,6 +219,13 @@ _T = TypeVar("_T", RaggedTracks, RaggedIntervals)
 _NewT = TypeVar("_NewT", RaggedTracks, RaggedIntervals)
 
 
+def _read_array(path: Path, dtype: type[np.generic]) -> NDArray:
+    """Memory-map a raw array file; zero-length files (empty tracks) can't be mmapped, so return an empty array."""
+    if path.stat().st_size == 0:
+        return np.empty(0, dtype=dtype)
+    return np.memmap(path, dtype=dtype, mode="r")
+
+
 @dataclass(slots=True)
 class Tracks(Reconstructor[_T]):
     intervals: dict[str, TrackIntervals]
@@ -371,10 +378,10 @@ class Tracks(Reconstructor[_T]):
             shape = (n_regions, n_samples, None)
         if is_encoded(path):
             return open_encoded(path, shape)
-        starts_data = np.memmap(path / "starts.npy", dtype=np.int32, mode="r")
-        ends_data = np.memmap(path / "ends.npy", dtype=np.int32, mode="r")
-        values_data = np.memmap(path / "values.npy", dtype=np.float32, mode="r")
-        offsets = np.memmap(path / "offsets.npy", dtype=np.int64, mode="r")
+        starts_data = _read_array(path / "starts.npy", np.int32)
+        ends_data = _read_array(path / "ends.npy", np.int32)
+        values_data = _read_array(path / "values.npy", np.float32)
+        offsets = _read_array(path / "offsets.npy", np.int64)
         starts = Ragged.from_offsets(starts_data, shape, offsets)
         ends = Ragged.from_offsets(ends_data, shape, offsets)
         values = Ragged.from_offsets(values_data, shape, offsets)

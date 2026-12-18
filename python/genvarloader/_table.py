@@ -95,6 +95,11 @@ class Table:
             len(self._contig_list),
         )
 
+    def __reduce__(self):
+        # `RustTable` holds a raw pointer and cannot be pickled (e.g. by loky);
+        # rebuild it from the canonical frame instead.
+        return (Table, (self.name, self._df))
+
     @classmethod
     def from_path(
         cls,
@@ -244,6 +249,13 @@ class Table:
         )
 
 
+def with_default_score(annot: pl.DataFrame) -> pl.DataFrame:
+    """Add a ``score`` column of 1.0 to a BED-like frame that lacks one (e.g. a 4-column BED)."""
+    if "score" in annot.columns:
+        return annot
+    return annot.with_columns(score=pl.lit(1.0, dtype=pl.Float32))
+
+
 def annot_overlap(regions: pl.DataFrame, annot: pl.DataFrame) -> "RaggedIntervals":
     """Sample-less interval overlap of `regions` (chrom/chromStart/chromEnd) against a BED-like `annot` (chrom/chromStart/chromEnd/score).
 
@@ -255,6 +267,7 @@ def annot_overlap(regions: pl.DataFrame, annot: pl.DataFrame) -> "RaggedInterval
     from ._ragged import RaggedIntervals
     from ._utils import lengths_to_offsets
 
+    annot = with_default_score(annot)
     if annot.height == 0:
         n_regions = regions.height
         offsets = np.zeros(n_regions + 1, dtype=np.int64)
