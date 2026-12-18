@@ -18,6 +18,11 @@ iterate in a **fixed, layout-optimal order** — no `gvl.write()`, no on-disk ca
 epoch than a written `Dataset`, but zero preprocessing and zero disk footprint. **Iterable
 only** (no map-style random access).
 
+> **Format policy (2026-12-18):** `.svar3` is the primary genotype format. The SVAR1 (`.svar`)
+> and SVAR2 (`.svar2`) backends are in **maintenance mode**: they stay supported and their bugs get
+> fixed, but no new capabilities, parity extensions or performance work target them. New work
+> targets `.svar3`, VCF/PGEN and format-agnostic code.
+
 ## Key design decisions
 
 - **A shared framework, one backend per source family.** The Python `StreamingDataset` surface,
