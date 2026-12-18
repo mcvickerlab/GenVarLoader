@@ -18,9 +18,18 @@ prefer adding it inside the integration test file that needs it.
 # tests/dataset/test_streaming_phase2_pr2.py needs >= 3 busy threads.
 import os  # noqa: E402
 
+
+# Cores this process may run on: its affinity on Linux, ``cpu_count`` on macOS
+# (which has no ``sched_getaffinity``).
+if hasattr(os, "sched_getaffinity"):
+    _USABLE_CORES = len(os.sched_getaffinity(0))
+else:
+    _USABLE_CORES = os.cpu_count() or 1
+
+
 if "PYTEST_XDIST_WORKER" in os.environ:
     _n_workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
-    _cap = str(max(4, len(os.sched_getaffinity(0)) // _n_workers))
+    _cap = str(max(4, _USABLE_CORES // _n_workers))
     for _var in (
         "GVL_NUM_THREADS",
         "NUMBA_NUM_THREADS",
@@ -43,7 +52,7 @@ _MAX_XDIST_WORKERS = 8
 
 
 def pytest_xdist_auto_num_workers(config: pytest.Config) -> int:
-    return max(1, min(_MAX_XDIST_WORKERS, len(os.sched_getaffinity(0))))
+    return max(1, min(_MAX_XDIST_WORKERS, _USABLE_CORES))
 
 
 # --- root paths --------------------------------------------------------------

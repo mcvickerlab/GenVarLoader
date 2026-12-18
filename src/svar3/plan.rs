@@ -116,7 +116,8 @@ pub struct HapPlan {
 /// `out_offsets`: `output_length >= 0` fixes every row to it; `-1` (ragged)
 /// gives each row its haplotype length, `end - start` plus the store's length
 /// delta over `[start, end)` (as `Svar3Haps` sizes the CPU output).
-/// `ref_global_offset` is added to every REF `seg_src`.
+/// `ref_global_offset` is added to every REF `seg_src`. `filter_exonic` applies
+/// (and counts in the row lengths) only the calls inside each read region.
 ///
 /// Errors on a store read failure.
 #[allow(clippy::too_many_arguments)]
@@ -132,6 +133,7 @@ pub fn plan_haplotypes(
     pad_char: u8,
     output_length: i64,
     parallel: bool,
+    filter_exonic: bool,
 ) -> Result<HapPlan, ReconError> {
     let (n, ploidy) = haps.dim();
     let n_work = n * ploidy;
@@ -140,7 +142,7 @@ pub fn plan_haplotypes(
     } else {
         let diffs = match reader {
             Some(r) => Some(
-                hap_diffs(r, regions.slice(s![.., 1..3]), haps)
+                hap_diffs(r, regions.slice(s![.., 1..3]), haps, filter_exonic)
                     .map_err(|e| ReconError::Read(e.to_string()))?,
             ),
             None => None,
@@ -156,6 +158,7 @@ pub fn plan_haplotypes(
 
     let calls =
         query_cells(reader, windows, haps, &[]).map_err(|e| ReconError::Read(e.to_string()))?;
+    let exonic = filter_exonic.then(|| calls.exonic_keep(regions, ploidy));
     let ref_s = ref_.as_slice().expect("ref_ must be contiguous");
 
     let plan_row = |k: usize| -> SegmentSink {
@@ -172,7 +175,9 @@ pub fn plan_haplotypes(
             contig_ref.len() as i64,
             regions[[q, 1]] as i64,
             row_len[k],
-            None,
+            exonic
+                .as_ref()
+                .map(|(kp, ko)| ArrayView1::from(&kp[ko[k] as usize..ko[k + 1] as usize])),
             &mut sink,
         );
         sink

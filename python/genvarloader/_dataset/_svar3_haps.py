@@ -15,8 +15,9 @@ built at open from ``regions.npy`` and the input regions for a written dataset,
 or per batch when no ``fetch_end`` is stored.
 
 Supported: ``with_seqs("haplotypes")`` / ``"reference"`` with any output length,
-jitter, ``deterministic`` and ``rc_neg``, and spliced haplotypes
-(``splice_info``). With ``with_seqs(HapOpt(deferred=True))`` (or a
+jitter, ``deterministic`` and ``rc_neg``, spliced haplotypes (``splice_info``)
+and ``var_filter="exonic"`` (only the calls inside each region, or each exon
+when spliced, are applied, as SVAR1 does). With ``with_seqs(HapOpt(deferred=True))`` (or a
 ``HapOpt(device=...)``) haplotypes come back as a :class:`HapPayload` planned by the
 same Rust core (``plan_svar3_haplotype_segments``) instead of bytes.
 ``with_seqs("variants")`` returns each cell's calls (``alt``, ``ilen``, ``start``,
@@ -30,7 +31,7 @@ built on the CPU or, with ``deferred=True`` / ``device=``, as a ``WindowPayload`
 Every output needs a reference: a deletion's ALT anchor base and the ``ref``
 field are read from it. Everything else (annotated haps, spliced variant
 windows, haplotype-source flanks with ``unphased_union`` or a deferred/device
-build, haplotype-realigned tracks, the exonic filter on haplotypes) raises ``ValueError``; so do the deprecated ``min_af``/``max_af``,
+build, haplotype-realigned tracks with the exonic filter) raises ``ValueError``; so do the deprecated ``min_af``/``max_af``,
 which SVAR3 never supports.
 """
 
@@ -308,6 +309,8 @@ class Svar3Haps(Haps[_H]):
                 or the exonic filter.
         """
         self._guard_unsupported()
+        if self.filter == "exonic":
+            _unsupported("var_filter='exonic' with tracks")
         if splice_plan is not None:
             _unsupported("Spliced haplotypes with tracks")
         if issubclass(self.kind, RaggedAnnotatedHaps):
@@ -639,20 +642,22 @@ class Svar3Haps(Haps[_H]):
         )
         return cast(_H, haps)
 
-    def _guard_unsupported(self, variants: bool = False) -> None:
-        """Raise for the settings this read path does not support.
-
-        Args:
-            variants: The caller is the ``"variants"`` output, which applies
-                ``var_filter="exonic"`` itself; haplotype paths do not.
+    def _guard_unsupported(self) -> None:
+        """Raise for the settings no SVAR3 read path supports.
 
         Raises:
-            ValueError: ``min_af``/``max_af`` is set, or the exonic filter is set
-                on a haplotype path.
+            ValueError: ``min_af``/``max_af`` is set.
         """
         reject_af(self.min_af, self.max_af)
-        if self.filter == "exonic" and not variants:
-            _unsupported("var_filter='exonic' with haplotype output")
+
+    @property
+    def _exonic(self) -> bool:
+        """Whether ``var_filter="exonic"`` is set.
+
+        The Rust kernels then apply only the calls inside each read region (each
+        exon when spliced).
+        """
+        return self.filter == "exonic"
 
     # ---- lengths ----
 
@@ -743,6 +748,7 @@ class Svar3Haps(Haps[_H]):
                 g_regions,
                 np.ascontiguousarray(haps[qsel], np.uint32),
                 should_parallelize(span * self.ploidy),
+                filter_exonic=self._exonic,
             )
             diffs[qsel] = np.asarray(d, np.int32)
         return diffs
@@ -757,13 +763,14 @@ class Svar3Haps(Haps[_H]):
     ) -> NDArray[np.int32]:
         """Per-haplotype length deltas. Backs ``Dataset.haplotype_lengths``.
 
+        The exonic filter is applied from :attr:`filter`, not a ``keep`` mask.
+
         Raises:
-            ValueError: ``min_af``/``max_af`` or the exonic filter is
-                set, or a ``keep`` mask is given.
+            ValueError: ``min_af``/``max_af`` is set, or a ``keep`` mask is given.
         """
         self._guard_unsupported()
         if keep is not None or keep_offsets is not None:
-            _unsupported("var_filter='exonic'")
+            _unsupported("A caller-supplied keep mask")
         return self._haplotype_diffs(idx, np.asarray(regions, np.int32))
 
     def haplotype_lengths_for_plan(
@@ -772,7 +779,7 @@ class Svar3Haps(Haps[_H]):
         """Per-query haplotype lengths (reference span plus deltas).
 
         Raises:
-            ValueError: ``min_af``/``max_af`` or the exonic filter is set.
+            ValueError: ``min_af``/``max_af`` is set.
         """
         self._guard_unsupported()
         regions = np.asarray(regions, np.int32)
@@ -862,6 +869,7 @@ class Svar3Haps(Haps[_H]):
                     pad,
                     ffi_len,
                     should_parallelize(int(g_off[-1])),
+                    filter_exonic=self._exonic,
                     to_rc=None if rc is None else np.ascontiguousarray(rc[rows]),
                 ),
                 np.uint8,
@@ -959,6 +967,7 @@ class Svar3Haps(Haps[_H]):
                     pad,
                     ffi_len,
                     should_parallelize(len(qsel) * P),
+                    filter_exonic=self._exonic,
                 )
             )
             rows.append((qsel[:, None] * P + np.arange(P)).ravel())
@@ -1120,6 +1129,7 @@ class Svar3Haps(Haps[_H]):
                 pad,
                 should_parallelize(int(off[-1])),
                 rc,
+                filter_exonic=self._exonic,
             )
         return cast(
             "Ragged[np.bytes_]",

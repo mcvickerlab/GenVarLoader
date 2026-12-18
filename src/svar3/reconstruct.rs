@@ -77,12 +77,19 @@ fn clip_region(start: i32, end: i32) -> (u32, u32) {
 ///
 /// `haps` is `(n, P)` store hap indices. A negative start is clipped to 0,
 /// which is equivalent for the delta (no call starts before 0).
+///
+/// With `filter_exonic` the delta sums only the calls [`is_exonic`] keeps, as
+/// SVAR1's `get_diffs_sparse` does with the exonic keep mask.
 pub fn hap_diffs(
     reader: &ContigReader3,
     regions: ArrayView2<i32>,
     haps: ArrayView2<u32>,
+    filter_exonic: bool,
 ) -> Result<Array2<i32>, ReadError> {
     let (n, ploidy) = haps.dim();
+    if filter_exonic {
+        return exonic_hap_diffs(reader, regions, haps);
+    }
     let qregions: Vec<(u32, u32)> = (0..n)
         .map(|q| clip_region(regions[[q, 0]], regions[[q, 1]]))
         .collect();
@@ -94,13 +101,49 @@ pub fn hap_diffs(
         .expect("region_ilen_batch returns one value per cell"))
 }
 
+/// Whether a call at `pos` with indel length `ilen` lies inside `[start, end)`:
+/// the `var_filter="exonic"` rule of SVAR1 (`choose_exonic_variants`) and SVAR2.
+/// A call spans `[pos, pos + max(-ilen, 0) + 1)`.
+pub fn is_exonic(pos: i32, ilen: i32, start: i32, end: i32) -> bool {
+    let (pos, ilen) = (pos as i64, ilen as i64);
+    // The span's last base, `pos - min(ilen, 0)`, is before `end`.
+    pos >= start as i64 && pos - ilen.min(0) < end as i64
+}
+
+/// [`hap_diffs`] restricted to the calls inside each region ([`is_exonic`]).
+///
+/// The cells' calls come from [`query_cells`] with the window
+/// `(start, end, end)`: its walk keeps every call starting before `end`, so
+/// every call inside the region is among them.
+fn exonic_hap_diffs(
+    reader: &ContigReader3,
+    regions: ArrayView2<i32>,
+    haps: ArrayView2<u32>,
+) -> Result<Array2<i32>, ReadError> {
+    let (n, ploidy) = haps.dim();
+    let windows = Array2::from_shape_fn((n, 3), |(q, j)| regions[[q, (j > 0) as usize]]);
+    let calls = query_cells(Some(reader), windows.view(), haps, &[])?;
+    Ok(Array2::from_shape_fn((n, ploidy), |(q, p)| {
+        let (lo, n_kept) = calls.spans[q * ploidy + p];
+        (lo..lo + n_kept)
+            .filter(|&i| {
+                is_exonic(
+                    calls.pos[i],
+                    calls.ilen[i],
+                    regions[[q, 0]],
+                    regions[[q, 1]],
+                )
+            })
+            .map(|i| calls.ilen[i])
+            .sum()
+    }))
+}
+
 /// Why [`reconstruct_haplotypes`] failed.
 #[derive(Debug)]
 pub enum ReconError {
     /// The store read failed.
     Read(String),
-    /// `keep`/`keep_offsets` do not match the cells' kept calls.
-    Keep(String),
     /// A malformed splice plan (spliced entry only).
     Plan(String),
 }
@@ -119,6 +162,28 @@ pub(crate) struct CellCalls {
 }
 
 impl CellCalls {
+    /// The `var_filter="exonic"` keep mask over every cell's kept calls, and its
+    /// `n * P + 1` offsets: call `i` of cell `k = q * P + p` is kept when it lies
+    /// inside `regions[q] = (_, start, end)` ([`is_exonic`]).
+    pub(crate) fn exonic_keep(
+        &self,
+        regions: ArrayView2<i32>,
+        ploidy: usize,
+    ) -> (Vec<bool>, Vec<i64>) {
+        let mut keep = Vec::with_capacity(self.spans.iter().map(|s| s.1).sum());
+        let mut offsets = Vec::with_capacity(self.spans.len() + 1);
+        offsets.push(0i64);
+        for (k, &(lo, n_kept)) in self.spans.iter().enumerate() {
+            let q = k / ploidy;
+            let (start, end) = (regions[[q, 1]], regions[[q, 2]]);
+            keep.extend(
+                (lo..lo + n_kept).map(|i| is_exonic(self.pos[i], self.ilen[i], start, end)),
+            );
+            offsets.push(keep.len() as i64);
+        }
+        (keep, offsets)
+    }
+
     /// The kernel's `provide` closure for the cell whose calls start at `lo`:
     /// call `v` -> `(pos, ilen, allele, v)`.
     ///
@@ -219,10 +284,10 @@ pub(crate) fn query_cells(
 /// - `windows`: `(n, 3)` `(fetch_start, walk_end, fetch_end)`; see the
 ///   module doc.
 /// - `haps`, `shifts`: `(n, P)` store hap indices and per-hap shifts.
-/// - `keep`/`keep_offsets`: optional per-cell mask over that cell's kept calls
-///   (`keep_offsets` is `n * P + 1`).
+/// - `filter_exonic`: apply only the calls inside each read region
+///   ([`is_exonic`]), as SVAR1 does with `var_filter="exonic"`.
 ///
-/// Errors on a store read failure or a malformed `keep`.
+/// Errors on a store read failure.
 #[allow(clippy::too_many_arguments)]
 pub fn reconstruct_haplotypes(
     reader: Option<&ContigReader3>,
@@ -235,8 +300,7 @@ pub fn reconstruct_haplotypes(
     ref_offsets: ArrayView1<i64>,
     pad_char: u8,
     parallel: bool,
-    keep: Option<ArrayView1<bool>>,
-    keep_offsets: Option<ArrayView1<i64>>,
+    filter_exonic: bool,
 ) -> Result<Vec<u8>, ReconError> {
     let n_work = haps.len();
     let total = out_offsets[n_work] as usize;
@@ -260,8 +324,7 @@ pub fn reconstruct_haplotypes(
         ref_offsets,
         pad_char,
         parallel,
-        keep,
-        keep_offsets,
+        filter_exonic,
         chunks,
     )?;
     Ok(out)
@@ -300,8 +363,7 @@ pub fn reconstruct_haplotypes_spliced(
     ref_offsets: ArrayView1<i64>,
     pad_char: u8,
     parallel: bool,
-    keep: Option<ArrayView1<bool>>,
-    keep_offsets: Option<ArrayView1<i64>>,
+    filter_exonic: bool,
 ) -> Result<(), ReconError> {
     let (n, ploidy) = haps.dim();
     let n_perm = permutation.len();
@@ -366,8 +428,7 @@ pub fn reconstruct_haplotypes_spliced(
         ref_offsets,
         pad_char,
         parallel,
-        keep,
-        keep_offsets,
+        filter_exonic,
         chunks,
     )?;
     // RC per exon element, in place (matches `rc_flat_rows_inplace` in SVAR1's
@@ -392,24 +453,13 @@ fn reconstruct_cells_into(
     ref_offsets: ArrayView1<i64>,
     pad_char: u8,
     parallel: bool,
-    keep: Option<ArrayView1<bool>>,
-    keep_offsets: Option<ArrayView1<i64>>,
+    filter_exonic: bool,
     chunks: Vec<(usize, &mut [u8])>,
 ) -> Result<(), ReconError> {
     let ploidy = haps.ncols();
     let calls =
         query_cells(reader, windows, haps, &[]).map_err(|e| ReconError::Read(e.to_string()))?;
-    if let (Some(k), Some(ko)) = (keep.as_ref(), keep_offsets.as_ref()) {
-        for (w, &(_, n_kept)) in calls.spans.iter().enumerate() {
-            let (s, e) = (ko[w], ko[w + 1]);
-            if s < 0 || e < s || e as usize > k.len() || (e - s) as usize != n_kept {
-                return Err(ReconError::Keep(format!(
-                    "keep_offsets[{w}..{}] = ({s}, {e}) does not cover the cell's {n_kept} calls",
-                    w + 1
-                )));
-            }
-        }
-    }
+    let exonic = filter_exonic.then(|| calls.exonic_keep(regions, ploidy));
 
     let ref_s = ref_.as_slice().expect("ref_ must be contiguous");
 
@@ -419,10 +469,9 @@ fn reconstruct_cells_into(
         let (c_s, c_e) = (ref_offsets[c_idx] as usize, ref_offsets[c_idx + 1] as usize);
         let contig_ref = &ref_s[c_s..c_e];
         let (lo, n_kept) = calls.spans[k];
-        let keep_k = match (keep.as_ref(), keep_offsets.as_ref()) {
-            (Some(kp), Some(ko)) => Some(kp.slice(ndarray::s![ko[k] as usize..ko[k + 1] as usize])),
-            _ => None,
-        };
+        let keep_k = exonic
+            .as_ref()
+            .map(|(kp, ko)| ArrayView1::from(&kp[ko[k] as usize..ko[k + 1] as usize]));
         let length = out_chunk.len() as i64;
         let mut sink = ByteSink::new(
             ArrayViewMut1::from(out_chunk),
@@ -527,8 +576,7 @@ mod tests {
             ref_offsets.view(),
             b'N',
             false,
-            None,
-            None,
+            false,
         )
         .unwrap();
         // row 2 = ref[5..7] "CG"; row 1 untouched; row 0 = rc("ACG") = "CGT".
@@ -550,10 +598,22 @@ mod tests {
             ref_offsets.view(),
             b'N',
             false,
-            None,
-            None,
+            false,
         );
         assert!(matches!(err, Err(ReconError::Plan(_))));
+    }
+
+    #[test]
+    fn exonic_rule_matches_svar1() {
+        // [10, 20): a SNP at the edges, a DEL ending at the end, one crossing it,
+        // one starting before the region, and an insertion at the last base.
+        assert!(is_exonic(10, 0, 10, 20));
+        assert!(is_exonic(19, 0, 10, 20));
+        assert!(!is_exonic(20, 0, 10, 20));
+        assert!(is_exonic(15, -4, 10, 20)); // spans [15, 20)
+        assert!(!is_exonic(15, -5, 10, 20)); // spans [15, 21)
+        assert!(!is_exonic(9, -2, 10, 20));
+        assert!(is_exonic(19, 3, 10, 20));
     }
 
     #[test]

@@ -78,7 +78,7 @@ def svar3_variants_flat(
     """
     from ._svar3_haps import _BUILTIN_VAR_FIELDS
 
-    haps._guard_unsupported(variants=True)
+    haps._guard_unsupported()
     want_flank = bool(haps.flank_length) and haps.token_lut is not None
     ref = haps.reference
     assert ref is not None, "SVAR3 variants need a reference"
@@ -193,7 +193,7 @@ def svar3_variant_windows_flat(
     """
     from ._svar3_haps import _BUILTIN_VAR_FIELDS
 
-    haps._guard_unsupported(variants=True)
+    haps._guard_unsupported()
     opt = haps.window_opt
     assert opt is not None and haps.token_lut is not None
     ref = haps.reference
