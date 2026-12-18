@@ -74,15 +74,7 @@ def _assert_dev_equal(dev, cpu) -> None:
         raise AssertionError(f"bytes differ at {bad[:10]}")
 
 
-@pytest.mark.parametrize("rc_neg", [True, False])
-@pytest.mark.parametrize("deterministic", [True, False])
-@pytest.mark.parametrize("jitter", [0, 3])
-# The brief asked for 64; the fixture caps output at 56 (min region 50 + 2 *
-# max_jitter 3), so the L1 parity lengths 50 and 7 stand in for it.
-@pytest.mark.parametrize("output_length", ["ragged", "variable", 50, 7])
-def test_device_parity_matrix(
-    written, src, device, output_length, jitter, deterministic, rc_neg
-):
+def _check_parity(written, src, device, output_length, jitter, deterministic, rc_neg):
     _, ref = src
     _, p3 = written
     cpu = _configure(_open(p3, ref), output_length, jitter, deterministic, rc_neg)
@@ -92,6 +84,38 @@ def test_device_parity_matrix(
     for _ in range(2):
         for r, s in _INDICES:
             _assert_dev_equal(dev[r, s], cpu[r, s])
+
+
+# The brief asked for 64; the fixture caps output at 56 (min region 50 + 2 *
+# max_jitter 3), so the L1 parity lengths 50 and 7 stand in for it.
+_LENGTHS = ["ragged", "variable", 50, 7]
+# Default: each output length twice; the (jitter, deterministic, rc_neg) triples
+# are a 4-row orthogonal array, so every pair of those axes sees all 4 value combos.
+# The full 32-way cross product is the slow tier.
+_TRIPLES = [(0, True, True), (0, False, False), (3, True, False), (3, False, True)]
+_PAIRWISE = [
+    (length, *_TRIPLES[(i + k) % 4])
+    for i, length in enumerate(_LENGTHS)
+    for k in (0, 2)
+]
+
+
+@pytest.mark.parametrize("output_length,jitter,deterministic,rc_neg", _PAIRWISE)
+def test_device_parity_matrix(
+    written, src, device, output_length, jitter, deterministic, rc_neg
+):
+    _check_parity(written, src, device, output_length, jitter, deterministic, rc_neg)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("rc_neg", [True, False])
+@pytest.mark.parametrize("deterministic", [True, False])
+@pytest.mark.parametrize("jitter", [0, 3])
+@pytest.mark.parametrize("output_length", _LENGTHS)
+def test_device_parity_matrix_full(
+    written, src, device, output_length, jitter, deterministic, rc_neg
+):
+    _check_parity(written, src, device, output_length, jitter, deterministic, rc_neg)
 
 
 @pytest.mark.parametrize("output_length", ["ragged", "variable"])
@@ -193,7 +217,11 @@ def _loader_main(p3: str, ref: str, device: str, output_length) -> None:
             _assert_dev_equal(batch, cpu[r, s])
 
 
-@pytest.mark.parametrize("output_length", ["ragged", 50])
+# The 50 (fixed-length) case differs only in output shape, which the in-process
+# parity matrix covers; its subprocess run is slow-tier.
+@pytest.mark.parametrize(
+    "output_length", ["ragged", pytest.param(50, marks=pytest.mark.slow)]
+)
 def test_dataloader_device(written, src, device, output_length):
     _, ref = src
     _, p3 = written

@@ -118,12 +118,12 @@ def test_gpu_reference_offsets_match_reference(ref, device):
     )
 
 
-def test_gather_matches_cpu_executor_random(ref, device):
+def _check_gather_random(ref, device, n_iter):
     gref = GpuReference.from_reference(ref, device, cache=False)
     rng = np.random.default_rng(0)
     n_long = 0
-    for t in range(300):
-        long_row = t % 50 == 7
+    for t in range(n_iter):
+        long_row = t % 20 == 7
         n_rows = int(rng.integers(0, 12))
         if long_row:
             n_rows = max(n_rows, 1)
@@ -139,6 +139,15 @@ def test_gather_matches_cpu_executor_random(ref, device):
         np.testing.assert_array_equal(out.offsets.cpu().numpy(), exp_off)
         np.testing.assert_array_equal(out.data.cpu().numpy(), exp, err_msg=f"{t=}")
     assert n_long >= 5
+
+
+def test_gather_matches_cpu_executor_random(ref, device):
+    _check_gather_random(ref, device, 100)
+
+
+@pytest.mark.slow
+def test_gather_matches_cpu_executor_random_many(ref, device):
+    _check_gather_random(ref, device, 300)
 
 
 def test_fixed_length_shape(ref, device):
