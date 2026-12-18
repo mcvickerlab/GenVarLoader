@@ -285,13 +285,11 @@ def test_record_window_csr_replicates_across_regions(
         4,
         -1,
     )
-    state, t_ends_ext = b.mixed_realign_window(
+    state = b.mixed_realign_window(
         r_idx, s_idx, t_starts, t_ends, row_starts, row_ends, engine
     )
     assert state.geno_offsets.shape == (2, n_reg * n_s * P)
     assert state.diffs.shape == (n_reg * n_s, P)
-    assert t_ends_ext.shape == (n_reg,)
-    assert (t_ends_ext >= t_ends).all()
 
     # Independent source of truth: a plan-less engine decodes this exact window in the
     # caller's thread (`debug_fill`), with no producer and no slot involved.
@@ -759,3 +757,40 @@ def test_mixed_record_realign_decodes_each_window_once(
             f"realign_tracks=True decoded {decoded_with} PGEN variants vs "
             f"{decoded_without} with realign_tracks=False (issue #400 regression)"
         )
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("L", [78, 79, 80])
+def test_record_fixed_length_past_deletion_shrunk_hap_matches_written(
+    streaming_record_tracks_fixture, backend, L
+):
+    """Issue #398: re-aligned tracks past a deletion-shrunk haplotype's end.
+
+    For `L` above a deletion-carrying haplotype's natural length the written
+    path zero-pads the track tail; streaming must not read real signal from
+    beyond the region end there.
+    """
+    f = streaming_record_tracks_fixture(backend)
+    written = (
+        gvl.Dataset.open(f.dataset_path, reference=f.reference_path)
+        .with_seqs("haplotypes")
+        .with_len(L)
+    )
+    sds = (
+        gvl.StreamingDataset(
+            f.bed,
+            reference=f.reference_path,
+            variants=f.variants_path,
+            tracks=[f.table, f.bigwigs],
+        )
+        .with_seqs("haplotypes")
+        .with_len(L)
+    )
+    for data, r_idx, s_idx in sds.to_iter(batch_size=4, return_indices=True):
+        haps, tracks = data
+        for i in range(len(r_idx)):
+            r, s = int(r_idx[i]), int(s_idx[i])
+            exp_haps, exp_tracks = written[r, s]
+            ctx = f"{backend} cell (r={r}, s={s}): "
+            _assert_haps_cell_equal(haps[i], exp_haps, sds.ploidy, ctx=ctx)
+            _assert_cell_equal(tracks[i], exp_tracks, ctx=ctx)
