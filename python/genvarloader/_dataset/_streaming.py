@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from ..genvarloader import Svar2Store
     from ._flat_variants import VarWindowOpt
     from ._insertion_fill import InsertionFill
+    from ._streaming_svar3 import _Svar3Backend
     from ._svar2_haps import _GatherInputs
     from ._track_stream import AnnotSource, _TrackBackend
 
@@ -1150,7 +1151,7 @@ class StreamingDataset:
     # The split read/generate backend (real SVAR1 path). When set, _iter_batches
     # generates per batch (output bounded by batch_size). The injected
     # `_reconstruct_window` remains a whole-window TEST seam used when `_backend` is None.
-    _backend: "_Svar1Backend | _Svar2Backend | _VcfBackend | _PgenBackend | None" = None
+    _backend: "_Svar1Backend | _Svar2Backend | _Svar3Backend | _VcfBackend | _PgenBackend | None" = None
     # Interval-track read backend (issue #279 Task 5), set whenever `tracks=`
     # was supplied (variants-only, tracks-only, or mixed). `None` means no
     # tracks were requested.
@@ -1288,6 +1289,16 @@ class StreamingDataset:
                 samples = backend._sample_names
                 _reconstruct_window = None
                 _backend_obj = backend
+            elif p.is_dir() and p.suffix == ".svar3":
+                from ._streaming_svar3 import _Svar3Backend
+
+                backend = _Svar3Backend(p, reference, regions)
+                n_samples = backend.n_samples
+                ploidy = backend.ploidy
+                samples = backend._sample_names
+                contigs = backend.contigs
+                _reconstruct_window = None
+                _backend_obj = backend
             elif p.is_dir() and p.suffix == ".svar2":
                 from genoray import SparseVar2
 
@@ -1328,7 +1339,7 @@ class StreamingDataset:
             else:
                 raise ValueError(
                     f"variants={p} has an unrecognized file type; expected a "
-                    "VCF, PGEN, or SparseVar (.svar) store."
+                    "VCF, PGEN, or SparseVar (.svar, .svar2, .svar3) store."
                 )
         elif _track_list:
             # Tracks-only: no variant backend. `contigs`/`samples` are derived
@@ -1913,6 +1924,13 @@ class StreamingDataset:
         injected `_reconstruct_window` path (tests) reconstructs the whole window and
         slices -- memory-unbounded, but only ever used with tiny fixtures.
         """
+        from ._streaming_svar3 import _Svar3Backend
+
+        if isinstance(self._backend, _Svar3Backend):
+            # SVAR3 queries the store per batch: no engine, no window state.
+            yield from self._backend.iter_batches(self, batch_size)
+            return
+
         if self._backend is None and self._track_backend is not None:
             # Tracks-only: no variant engine, so drive the plan directly. The
             # window is the read granularity; batches slice it.
