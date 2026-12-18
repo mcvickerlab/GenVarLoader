@@ -1,0 +1,25 @@
+# Wheel build env for Linux release wheels (used by .github/workflows/publish.yaml).
+# Mirrors genoray's ci/wheel recipe: genoray_core's `conversion` feature vendors
+# htslib (hts-sys), whose mandatory bindgen step needs libclang, which the
+# maturin-action manylinux containers lack. The conda toolchain targets an old
+# glibc sysroot, and auditwheel then assigns the manylinux tag.
+[workspace]
+name = "genvarloader-wheel-build"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64"]
+
+[dependencies]
+rust = "*"
+maturin = ">=1.13.1,<2"
+# C/C++ compiler builds vendored htslib; clangdev provides libclang for bindgen
+# (18: newer majors break rust-htslib's bindings, per genoray); zlib for zlib.h.
+cxx-compiler = "*"
+clangdev = "18.*"
+zlib = "*"
+# abi3 build interpreter: the wheel is tagged cp310-abi3.
+python = ">=3.10,<3.14"
+auditwheel = "*"
+patchelf = "*"
+
+[activation.env]
+LIBCLANG_PATH = "$CONDA_PREFIX/lib"
