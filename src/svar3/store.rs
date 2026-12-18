@@ -1,14 +1,20 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use genoray_core::svar3::cold::ChunkCache;
 use genoray_core::svar3::meta::Meta3;
-use genoray_core::svar3::reader::ContigReader3;
+use genoray_core::svar3::reader::{ContigReader3, OpenOptions3};
 use pyo3::exceptions::{PyIOError, PyKeyError};
 use pyo3::prelude::*;
 
 /// `(name, "INFO" | "FORMAT", numpy dtype name, default)` of a stored field.
 type FieldInfo = (String, String, String, Option<f64>);
+
+/// Decoded-chunk cache budget for cold (compressed) stores, shared by every
+/// contig of one store. genoray's per-reader default; hot chunks are mmapped
+/// and never cached, so hot stores never fill it.
+const CHUNK_CACHE_BYTES: u64 = 512 << 20;
 
 /// Handle onto a genoray SVAR3 store. Loads `Meta3` once and opens one
 /// `ContigReader3` per requested contig on first use (`OnceLock`, so readers are
@@ -18,6 +24,9 @@ pub struct Svar3Store {
     store_path: PathBuf,
     meta: Meta3,
     readers: HashMap<String, OnceLock<Result<ContigReader3, String>>>,
+    /// One cold-chunk cache for the whole store, so its budget is store-wide
+    /// rather than per contig.
+    chunk_cache: Arc<ChunkCache>,
 }
 
 impl Svar3Store {
@@ -29,7 +38,11 @@ impl Svar3Store {
             .get(contig)
             .ok_or_else(|| PyKeyError::new_err(contig.to_string()))?;
         cell.get_or_init(|| {
-            ContigReader3::open(&self.store_path, contig, &self.meta)
+            let opts = OpenOptions3 {
+                cache: Arc::clone(&self.chunk_cache),
+                ..OpenOptions3::default()
+            };
+            ContigReader3::open_with(&self.store_path, contig, &self.meta, opts)
                 .map_err(|e| format!("open contig {contig}: {e}"))
         })
         .as_ref()
@@ -50,26 +63,15 @@ impl Svar3Store {
     #[pyo3(signature = (store_path, contigs=None))]
     fn new(store_path: &str, contigs: Option<Vec<String>>) -> PyResult<Self> {
         let path = PathBuf::from(store_path);
-        let meta = Meta3::load(&path).map_err(|e| {
-            let msg = format!("load SVAR3 meta {store_path}: {e}");
-            // A cold store (genoray's `cold_chunks` feature) needs a newer genoray_core
-            // than this build links; say what to do instead of "upgrade genoray".
-            if msg.contains("cold_chunks") {
-                PyIOError::new_err(format!(
-                    "{msg}. This GenVarLoader build links a genoray_core that cannot \
-                     read cold (compressed) SVAR3 stores; use `SparseVar3.decompress()` \
-                     to make a hot copy, or upgrade genvarloader."
-                ))
-            } else {
-                PyIOError::new_err(msg)
-            }
-        })?;
+        let meta = Meta3::load(&path)
+            .map_err(|e| PyIOError::new_err(format!("load SVAR3 meta {store_path}: {e}")))?;
         let contigs = contigs.unwrap_or_else(|| meta.contigs.clone());
         let readers = contigs.into_iter().map(|c| (c, OnceLock::new())).collect();
         Ok(Self {
             store_path: path,
             meta,
             readers,
+            chunk_cache: Arc::new(ChunkCache::new(CHUNK_CACHE_BYTES)),
         })
     }
 
