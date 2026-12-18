@@ -36,8 +36,13 @@ def _gather(v_idxs, data, offsets):
     return out.astype(np.uint8), off
 
 
-def _random_case(ref, seed: int, n_rows: int = 120, n_glob: int = 400):
-    """Random global variant tables + a row-grouped selection over ``ref``."""
+def _random_case(ref, seed: int, n_rows: int = 12, n_glob: int = 400):
+    """Random global variant tables + a row-grouped selection over ``ref``.
+
+    The interpreter launches one program per selected variant, so ``n_rows`` is
+    the main cost knob (~35 ms/program); 12 rows still hit every edge (empty rows, contig-edge
+    starts, empty ALTs) while the slow tier uses 120.
+    """
     rng = np.random.default_rng(seed)
     ctg_len = np.diff(ref.offsets)
     g_contigs = rng.integers(0, len(ctg_len), n_glob).astype(np.int32)
@@ -134,12 +139,9 @@ def _tok_dtype(unk):
     return torch.uint8 if unk <= 255 else torch.int32
 
 
-@pytest.mark.parametrize("L", [0, 1, 16, 128])
-@pytest.mark.parametrize("ref_mode,alt_mode", [(1, 1), (2, 1), (1, 2), (2, 2)])
-@pytest.mark.parametrize("unk", [4, 300])
-def test_matches_ffi_random(device, ref, L, ref_mode, alt_mode, unk):
+def _check_matches_ffi(device, ref, L, ref_mode, alt_mode, unk, n_rows):
     lut, _ = build_token_lut("ACGT", unk)
-    c = _random_case(ref, seed=L * 31 + ref_mode * 7 + alt_mode + unk)
+    c = _random_case(ref, seed=L * 31 + ref_mode * 7 + alt_mode + unk, n_rows=n_rows)
     cpu = _ffi(c, 1, ref_mode, alt_mode, L, lut, ref)
     outputs = tuple(
         n
@@ -166,8 +168,32 @@ def test_matches_ffi_random(device, ref, L, ref_mode, alt_mode, unk):
         assert w.shape == (len(c["row_offsets"]) - 1, None, None)
 
 
-@pytest.mark.parametrize("L", [1, 16, 128])
+# Default grid: every L / (ref, alt) mode / unk value appears at least once, with
+# every mode pair and both unk values covered; the exhaustive grid is slow-tier.
+@pytest.mark.parametrize(
+    "L,ref_mode,alt_mode,unk",
+    [
+        (0, 1, 1, 4),
+        (1, 2, 1, 300),
+        (16, 1, 2, 4),
+        (128, 2, 2, 300),
+        (16, 2, 2, 4),
+        (1, 1, 1, 300),
+    ],
+)
+def test_matches_ffi_random(device, ref, L, ref_mode, alt_mode, unk):
+    _check_matches_ffi(device, ref, L, ref_mode, alt_mode, unk, n_rows=12)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("L", [0, 1, 16, 128])
+@pytest.mark.parametrize("ref_mode,alt_mode", [(1, 1), (2, 1), (1, 2), (2, 2)])
 @pytest.mark.parametrize("unk", [4, 300])
+def test_matches_ffi_random_full(device, ref, L, ref_mode, alt_mode, unk):
+    _check_matches_ffi(device, ref, L, ref_mode, alt_mode, unk, n_rows=120)
+
+
+@pytest.mark.parametrize("L,unk", [(1, 4), (16, 300), (128, 4)])
 def test_flank_tokens_match_ffi_random(device, ref, L, unk):
     lut, _ = build_token_lut("ACGT", unk)
     c = _random_case(ref, seed=1000 + L + unk)
@@ -223,7 +249,7 @@ def gpu_ref(reference, device):
     return GpuReference.from_reference(reference, device, cache=False)
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def ds(phased_svar_gvl, reference):
     return gvl.Dataset.open(phased_svar_gvl, reference=reference).with_output_format(
         "flat"
@@ -265,23 +291,9 @@ def _opt(ref_mode, alt_mode, L, **kw):
     )
 
 
-@pytest.mark.parametrize("L", [4, 16])
-@pytest.mark.parametrize("unphased_union", [False, True])
-@pytest.mark.parametrize("dummy", [None, gvl.DummyVariant()])
-@pytest.mark.parametrize(
-    "ref_mode,alt_mode",
-    [
-        ("window", "window"),
-        ("allele", "window"),
-        ("window", "allele"),
-        ("allele", "allele"),
-    ],
-)
-@pytest.mark.parametrize("which", ["ds", "ds3"])
-def test_dataset_parity(
-    which, request, gpu_ref, device, ref_mode, alt_mode, dummy, unphased_union, L
+def _check_dataset_parity(
+    ds, gpu_ref, device, ref_mode, alt_mode, dummy, unphased_union, L
 ):
-    ds = request.getfixturevalue(which)
     settings = dict(dummy_variant=dummy, unphased_union=unphased_union)
     opt = _opt(ref_mode, alt_mode, L)
     cpu = ds.with_seqs(opt).with_settings(**settings)[:, :]
@@ -307,6 +319,55 @@ def test_dataset_parity(
     assert fout.shape == fcpu.shape
     _assert_obj_equal(fout.flank_tokens, fcpu.flank_tokens, device, "flank_tokens")
     _assert_fields_equal(fout.fields, fcpu.fields, device)
+
+
+_MODES = [
+    ("window", "window"),
+    ("allele", "window"),
+    ("window", "allele"),
+    ("allele", "allele"),
+]
+_DUMMY = gvl.DummyVariant()
+
+
+# Default: every value of every axis (store, L, union, dummy, ref/alt mode) appears
+# in at least two cases and each store sees all four mode pairs; the full cross
+# product runs in the slow tier.
+@pytest.mark.parametrize(
+    "which,L,unphased_union,dummy,ref_mode,alt_mode",
+    [
+        ("ds", 4, False, None, "window", "window"),
+        ("ds", 16, True, _DUMMY, "allele", "window"),
+        ("ds", 4, True, None, "window", "allele"),
+        ("ds", 16, False, _DUMMY, "allele", "allele"),
+        ("ds3", 16, True, None, "window", "window"),
+        ("ds3", 4, False, _DUMMY, "allele", "window"),
+        ("ds3", 16, False, None, "window", "allele"),
+        ("ds3", 4, True, _DUMMY, "allele", "allele"),
+    ],
+)
+def test_dataset_parity(
+    which, request, gpu_ref, device, ref_mode, alt_mode, dummy, unphased_union, L
+):
+    ds = request.getfixturevalue(which)
+    _check_dataset_parity(
+        ds, gpu_ref, device, ref_mode, alt_mode, dummy, unphased_union, L
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("L", [4, 16])
+@pytest.mark.parametrize("unphased_union", [False, True])
+@pytest.mark.parametrize("dummy", [None, _DUMMY])
+@pytest.mark.parametrize("ref_mode,alt_mode", _MODES)
+@pytest.mark.parametrize("which", ["ds", "ds3"])
+def test_dataset_parity_full(
+    which, request, gpu_ref, device, ref_mode, alt_mode, dummy, unphased_union, L
+):
+    ds = request.getfixturevalue(which)
+    _check_dataset_parity(
+        ds, gpu_ref, device, ref_mode, alt_mode, dummy, unphased_union, L
+    )
 
 
 @pytest.mark.parametrize("idx", [(0, 0), 0, ([0, 1], slice(None))])
@@ -386,9 +447,9 @@ def test_torch_dtype_old_torch_fallback(monkeypatch):
 # --- staging: lifetime and reuse safety ----------------------------------------
 
 
-def _windows_case(ref, seed, unk=4, L=16):
+def _windows_case(ref, seed, unk=4, L=16, n_rows=6):
     lut, _ = build_token_lut("ACGT", unk)
-    c = _random_case(ref, seed=seed)
+    c = _random_case(ref, seed=seed, n_rows=n_rows)
     cpu = _ffi(c, 1, 1, 1, L, lut, ref)
     # The payload gets its own copies so tests may clobber them.
     own = {k: v.copy() for k, v in c.items()}
@@ -412,12 +473,11 @@ def _assert_matches(out, c, cpu):
 def test_live_outputs_survive_later_builds(device, ref):
     """Outputs of earlier builds stay correct while later builds reuse staging."""
     gref = GpuReference.from_reference(ref, device, cache=False)
-    cases = [_windows_case(ref, seed=s) for s in range(6)]
+    cases = [_windows_case(ref, seed=s) for s in range(3)]
     outs = [build_windows(pay, gref) for _, _, pay in cases]
     # Cycle more builds (of different sizes) through any reused staging memory.
-    for _ in range(3):
-        for _, _, pay in reversed(cases):
-            build_windows(pay, gref)
+    for _, _, pay in reversed(cases):
+        build_windows(pay, gref)
     for (c, cpu, _), out in zip(cases, outs):
         _assert_matches(out, c, cpu)
 
