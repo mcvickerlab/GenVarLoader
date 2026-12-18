@@ -17,7 +17,7 @@ import pytest
 
 import genvarloader as gvl
 
-from tests.dataset._mixed_assertions import _assert_cell_equal
+from tests.dataset._mixed_assertions import _assert_cell_equal, _assert_haps_cell_equal
 
 JITTER = 6
 
@@ -139,3 +139,49 @@ def test_jitter_reproducible_and_rng_sensitive(streaming_tracks_fixture):
 
     np.testing.assert_array_equal(run(0), run(0))
     assert not np.array_equal(run(0), run(1))
+
+
+# --- mixed (variants + tracks) + jitter + realign_tracks=True ---------------
+
+
+def _mixed_case(request, backend):
+    """`(bed, reference, variants, tracks)` for one mixed backend."""
+    if backend == "svar1":
+        f = request.getfixturevalue("streaming_tracks_fixture")
+        return f.bed, f.reference_path, f.svar_path, [f.table, f.bigwigs]
+    if backend == "svar2":
+        f = request.getfixturevalue("streaming_svar2_tracks_fixture")
+        return f.bed, f.reference_path, f.svar2_path, [f.table, f.bigwigs]
+    f = request.getfixturevalue("streaming_record_tracks_fixture")(backend)
+    return f.bed, f.reference_path, f.variants_path, [f.table, f.bigwigs]
+
+
+@pytest.mark.parametrize("backend", ["svar1", "vcf", "pgen"])
+@pytest.mark.parametrize("rng", [0, 1, 2])
+def test_mixed_jitter_realign_matches_translated_regions(request, backend, rng):
+    bed, ref, variants, tracks = _mixed_case(request, backend)
+
+    def mk(b):
+        return gvl.StreamingDataset(
+            b, reference=ref, variants=variants, tracks=tracks
+        ).with_settings(realign_tracks=True)
+
+    sds = mk(bed).with_settings(jitter=JITTER, rng=rng)
+    oracle = mk(_translated_bed(bed, sds))
+    got, exp = _cells(sds), _cells(oracle)
+    assert got.keys() == exp.keys() and len(got) > 0
+    for k in got:
+        (gd, gi), (ed, ei) = got[k], exp[k]
+        ctx = f"{backend} {k}: "
+        _assert_haps_cell_equal(gd[0][gi], ed[0][ei], sds.ploidy, ctx=ctx)
+        _assert_cell_equal(gd[1][gi], ed[1][ei], ctx=ctx)
+
+
+def test_svar2_jitter_still_rejected(request):
+    """`.svar2` rejects `jitter>0` outright (with or without tracks)."""
+    bed, ref, variants, tracks = _mixed_case(request, "svar2")
+    sds = gvl.StreamingDataset(
+        bed, reference=ref, variants=variants, tracks=tracks
+    ).with_settings(jitter=JITTER, rng=0)
+    with pytest.raises(NotImplementedError, match="jitter"):
+        next(iter(sds.to_iter(batch_size=1)))

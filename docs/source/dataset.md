@@ -616,17 +616,14 @@ hand — check the `iteration_order_is_active` property instead:
 sds.iteration_order_is_active  # True iff iteration_order actually changes anything here
 ```
 
-**Read-time jitter is not yet supported with tracks.** `with_settings(jitter=...)` raises
-`NotImplementedError` when combined with tracks, in both shapes it can take:
-
-- **tracks only** — there is no variant engine to derive jitter-translated region bounds from, so
-  a jittered read would silently use unjittered bounds.
-- **variants + tracks with `realign_tracks=True`** (the default) — the deletion-extension query
-  that sizes the track buffer would need the translated bounds too, and would otherwise
-  under-extend at a region boundary.
-
-Both fail fast rather than return wrong bytes. Use `jitter=0`, or
-`with_settings(realign_tracks=False)`, which skips the deletion-extension query entirely.
+**Read-time jitter with tracks.** `with_settings(jitter=..., rng=...)` works with tracks-only
+datasets and with variants + tracks (including the default `realign_tracks=True`) on the SVAR1,
+VCF/BCF and PGEN backends. Each region's window is translated by one offset, and the track read
+(including the deletion-extension query) follows the translated window, so the output is
+byte-identical to an un-jittered stream over the same regions translated by those offsets. As with
+variants-only streaming, jitter is a per-region translation, not a per-row draw, so it does not
+reproduce a written `Dataset`'s random jitter bytes for a given `rng`. `.svar2` sources still do
+not support `jitter>0`.
 
 ```{note}
 Two different knobs are called "jitter" and both bear on parity. `with_settings(jitter=...)` is

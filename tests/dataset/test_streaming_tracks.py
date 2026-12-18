@@ -961,25 +961,6 @@ def test_annotated_with_tracks_raises_streaming_gap(
         next(iter(sds.with_seqs("annotated").to_iter(batch_size=1)))
 
 
-def test_jitter_with_realigned_tracks_raises(streaming_tracks_fixture):
-    """`jitter>0` + `realign_tracks=True` (the default) has no oracle.
-
-    The deletion-extension track query always sizes itself off
-    `_Svar1Backend.read_window`'s RAW, un-jittered region bounds, while the
-    haplotype engine and the track query itself would use jitter-translated
-    bounds -- silently under-extending the buffer under jitter. The guard for
-    this already exists (`_streaming.py`'s realign_tracks branch just below
-    the SVAR1-only check); this closes the Task 7 review's "currently
-    untested" gap, not a new code change.
-    """
-    f = streaming_tracks_fixture
-    sds = gvl.StreamingDataset(
-        f.bed, reference=f.reference_path, variants=f.svar_path, tracks=f.bigwigs
-    ).with_settings(jitter=1)
-    with pytest.raises(NotImplementedError, match="jitter"):
-        next(iter(sds.to_iter(batch_size=1)))
-
-
 def test_jitter_with_unrealigned_tracks_produces_output(streaming_tracks_fixture):
     """`jitter>0` + `realign_tracks=False` + variants is a LIVE branch.
 
