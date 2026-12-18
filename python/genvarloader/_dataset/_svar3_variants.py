@@ -442,8 +442,19 @@ def _gather_svar3_records(
     all_pos = _cat(pos, np.int32)
     all_ilen = _cat(ilen, np.int32)
 
-    if haps.filter == "exonic":
-        rec, row_offsets = _exonic_keep(rec, row_offsets, all_pos, all_ilen, regions, P)
+    # Exonic keeps calls inside their row; otherwise clip to calls overlapping it
+    # (#202), the same set SVAR1's get_variants_flat keeps. Without the clip a row
+    # carries every call the haplotype walk fetched, including ones past the
+    # region end that only the deletion-extended fetch window reaches.
+    rec, row_offsets = _region_keep(
+        rec,
+        row_offsets,
+        all_pos,
+        all_ilen,
+        regions,
+        P,
+        contained=haps.filter == "exonic",
+    )
 
     # Unphased union: fold the C-order (b, P) rows onto b rows by keeping every
     # P-th offset, exactly as SVAR1 does (get_variants_flat): ploid 0's calls
@@ -473,19 +484,22 @@ def _gather_svar3_records(
     )
 
 
-def _exonic_keep(
+def _region_keep(
     rec: NDArray[np.int32],
     row_offsets: NDArray[np.int64],
     pos: NDArray[np.int32],
     ilen: NDArray[np.int32],
     regions: NDArray[np.int32],
     ploidy: int,
+    *,
+    contained: bool,
 ) -> tuple[NDArray[np.int32], NDArray[np.int64]]:
-    """Keep the records that lie inside their query's ``[start, end)`` row.
+    """Keep the records that overlap (or lie inside) their query's ``[start, end)`` row.
 
-    The SVAR2 exonic rule (``var_filter="exonic"``): a call is kept when
-    ``start >= row_start`` and ``start + max(-ilen, 0) + 1 <= row_end``. For a
-    spliced dataset each row is one exon, so a call must lie inside its exon.
+    A call spans ``[start, start + max(-ilen, 0) + 1)``. With ``contained`` (the
+    SVAR2 exonic rule, ``var_filter="exonic"``) a call is kept when that span lies
+    inside the row: for a spliced dataset each row is one exon. Otherwise a call is
+    kept when the span overlaps the row, SVAR1's region clip (#202).
 
     Args:
         rec: Record index of each output call, in row order.
@@ -494,6 +508,7 @@ def _exonic_keep(
         ilen: Indel length of every record (indexed by ``rec``).
         regions: ``(b, 3+)`` query rows ``(contig, start, end, ...)``.
         ploidy: Rows per query.
+        contained: Require containment instead of overlap.
 
     Returns:
         The kept records and their row offsets.
@@ -503,7 +518,12 @@ def _exonic_keep(
     q = row // ploidy
     start = pos[rec].astype(np.int64)
     end = start + np.maximum(-ilen[rec].astype(np.int64), 0) + 1
-    keep = (start >= regions[q, 1]) & (end <= regions[q, 2])
+    r_start = regions[q, 1].astype(np.int64)
+    r_end = regions[q, 2].astype(np.int64)
+    if contained:
+        keep = (start >= r_start) & (end <= r_end)
+    else:
+        keep = (start < r_end) & (end > r_start)
     counts = np.bincount(row[keep], minlength=n_rows)
     return np.ascontiguousarray(rec[keep]), lengths_to_offsets(counts, np.int64)
 

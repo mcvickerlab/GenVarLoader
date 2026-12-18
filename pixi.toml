@@ -25,6 +25,9 @@ RUSTFLAGS = "-C link-arg=-rpath -C link-arg=$CONDA_PREFIX/lib"
 # libpython loading in `cargo test` binaries).
 [target.linux-64.activation.env]
 LD_LIBRARY_PATH = "$CONDA_PREFIX/lib:$LD_LIBRARY_PATH"
+# genoray_core's `conversion` feature builds vendored htslib (hts-sys) whose
+# mandatory bindgen step needs conda's libclang. Mirror genoray's pixi setup.
+LIBCLANG_PATH = "$CONDA_PREFIX/lib"
 
 [dependencies]
 python = "<3.14"
@@ -42,6 +45,7 @@ pytest-cov = "*"
 pytest-benchmark = "*"
 pytest-codspeed = "*"
 pytest = "*"
+pytest-xdist = "*"
 py-spy = "*"
 icecream = "*"
 hypothesis = "*"
@@ -50,6 +54,9 @@ memray = "*"
 pyinstrument = "*"
 patchelf = "*"
 pyrefly = "*"
+# libclang for hts-sys's mandatory bindgen step (genoray_core `conversion` feature).
+# Pinned to 18: newer majors make bindgen 0.69 emit broken struct layouts (per genoray).
+clangdev = "18.*"
 # test-only (conda numba); runtime users get it via genvarloader[figwig]
 figwig = ">=0.3.2,<0.4"
 
@@ -148,17 +155,26 @@ gen = { cmd = "python tests/data/generate_ground_truth.py" }
 gen-1kg = { cmd = "python tests/data/generate_1kg_ground_truth.py", depends-on = [
     "gen",
 ] }
-test = { cmd = "pytest tests && cargo test --release", depends-on = [
+# `-n auto` is capped by tests/conftest.py to min(8, usable cores), so it neither
+# floods a 100+-core shared host nor oversubscribes a 4-vCPU CI runner; conftest
+# also caps each worker's rayon/numba/BLAS threads. Slow tests are deselected via
+# addopts; see `test-slow`.
+test = { cmd = "pytest tests -n auto --dist loadgroup && cargo test --release", depends-on = [
     "gen",
     "gen-1kg",
 ] }
-test-cov = { cmd = "pytest tests --cov --cov-report=term-missing --cov-report=html --cov-report=xml", depends-on = [
+# The slow tier only (``-m slow`` overrides addopts' ``-m 'not slow'``).
+test-slow = { cmd = "pytest tests -m slow -n auto --dist loadgroup", depends-on = [
+    "gen",
+    "gen-1kg",
+] }
+test-cov = { cmd = "pytest tests -m \"\" --cov --cov-report=term-missing --cov-report=html --cov-report=xml", depends-on = [
     "gen",
     "gen-1kg",
 ] }
 # Runs the suite with polars join row-order perturbed (see tests/_join_audit_plugin.py)
 # so any future order-unsafe polars join fails loudly. Opt-in; normal `test` is unaffected.
-test-join-audit = { cmd = "pytest tests -p tests._join_audit_plugin", depends-on = [
+test-join-audit = { cmd = "pytest tests -m \"\" -p tests._join_audit_plugin", depends-on = [
     "gen",
     "gen-1kg",
 ] }
@@ -184,6 +200,15 @@ memray-variants = { cmd = "memray run -fo tests/benchmarks/profiling/variants.me
 memray-bigwig-write = { cmd = "memray run -fo tests/benchmarks/profiling/bigwig_write.memray.bin tests/benchmarks/profiling/profile_bigwig_write.py --impl rust" }
 cargo-test = { cmd = "cargo test --release" }
 memray-write = { cmd = "memray run -fo tests/benchmarks/profiling/write.memray.bin tests/benchmarks/profiling/profile_write.py --op write" }
+# StreamingDataset VCF/PGEN benchmark fixtures (issue #276 Task 13). Requires
+# `vcfixture` (cargo install vcfixture --features cli) and `plink2` on PATH,
+# or VCFIXTURE_RS_DIR set to a vcfixture-rs checkout -- see
+# benchmarking/streaming/gen_fixtures.sh. Params via env vars, e.g.:
+#   N=1000 SIZE=50MB CONTIGS=chr1 pixi run gen-bench-vcf
+#   N=1000 pixi run gen-bench-pgen
+# Fixtures land in benchmarking/streaming/ and are gitignored (large; never commit).
+gen-bench-vcf = { cmd = "bash benchmarking/streaming/gen_fixtures.sh vcf" }
+gen-bench-pgen = { cmd = "bash benchmarking/streaming/gen_fixtures.sh pgen" }
 
 [feature.docs.tasks]
 i-kernel = "ipython kernel install --user --name 'gvl-docs' --display-name 'GVL Docs'"

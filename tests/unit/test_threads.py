@@ -72,9 +72,40 @@ def test_should_parallelize_is_thread_count_independent(monkeypatch, n_threads):
 
 @pytest.mark.parametrize("val", ["1", "true", "TRUE", "yes", "on", "On"])
 def test_force_parallel_truthy(monkeypatch, val):
+    """The deprecated env var is still honoured (issue #469), and warns."""
+    monkeypatch.setattr(th, "_WARNED_FORCE_PARALLEL", False)
     monkeypatch.setenv("GVL_FORCE_PARALLEL", val)
     # Below the byte threshold, but forced on → parallel.
-    assert th.should_parallelize(0) is True
+    with pytest.warns(DeprecationWarning, match=r"parallel=True"):
+        assert th.should_parallelize(0) is True
+
+
+def test_force_parallel_warns_once_per_process(monkeypatch, recwarn):
+    monkeypatch.setattr(th, "_WARNED_FORCE_PARALLEL", False)
+    monkeypatch.setenv("GVL_FORCE_PARALLEL", "1")
+    for _ in range(3):
+        assert th.should_parallelize(0) is True
+    dep = [w for w in recwarn if issubclass(w.category, DeprecationWarning)]
+    assert len(dep) == 1
+
+
+@pytest.mark.parametrize("val", [None, "0", "false", ""])
+def test_force_parallel_unset_or_falsy_does_not_warn(monkeypatch, recwarn, val):
+    monkeypatch.setattr(th, "_WARNED_FORCE_PARALLEL", False)
+    if val is None:
+        monkeypatch.delenv("GVL_FORCE_PARALLEL", raising=False)
+    else:
+        monkeypatch.setenv("GVL_FORCE_PARALLEL", val)
+    th.should_parallelize(0)
+    assert not [w for w in recwarn if issubclass(w.category, DeprecationWarning)]
+
+
+def test_explicit_parallel_policy_forces_parallel_without_env(monkeypatch, recwarn):
+    """The supported way to force parallel: no env var, no warning."""
+    monkeypatch.delenv("GVL_FORCE_PARALLEL", raising=False)
+    with th.parallel_policy(True):
+        assert th.should_parallelize(0) is True
+    assert not [w for w in recwarn if issubclass(w.category, DeprecationWarning)]
 
 
 @pytest.mark.parametrize("val", ["0", "false", "no", "off", "", "banana"])

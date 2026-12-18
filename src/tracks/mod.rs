@@ -84,6 +84,7 @@ pub fn hash4(a: u64, b: u64, c: u64, d: u64) -> u64 {
 /// - `params`: per-strategy parameter slot (f64); `params[0]` = flank_width,
 ///   constant value, or interpolation order depending on strategy
 /// - `base_seed`, `query`, `hap`: seed components for `FLANK_SAMPLE`
+#[allow(clippy::too_many_arguments)] // flat kernel signature; scalars are independent inputs
 pub fn apply_insertion_fill(
     out: &mut ArrayViewMut1<f32>,
     out_idx: usize,
@@ -1200,6 +1201,7 @@ mod tests {
     // ------------------------------------------------------------------ //
 
     /// Helper: allocate out, run apply_insertion_fill, return the filled slice.
+    #[allow(clippy::too_many_arguments)] // test helper mirrors kernel signature
     fn run_fill(
         out_size: usize,
         out_idx: usize,
@@ -1307,15 +1309,27 @@ mod tests {
 
     /// CONSTANT: fills every position with params[0] cast to f32.
     ///
-    /// params[0] = 3.14 (f64), writable_length = 4
-    /// expected: each position = 3.14f64 as f32 = 3.14f32
+    /// params[0] = PI (f64), writable_length = 4
+    /// expected: each position = PI as f32
     #[test]
     fn test_constant() {
         let track = [0.0f32, 0.0, 0.0, 0.0, 0.0];
-        let result = run_fill(5, 1, 4, 1, &track, 0, CONSTANT, &[3.14f64], 0, 0, 0);
-        let expected = 3.14f64 as f32;
-        for i in 1..5 {
-            assert_eq!(result[i], expected, "CONSTANT at position {i}");
+        let result = run_fill(
+            5,
+            1,
+            4,
+            1,
+            &track,
+            0,
+            CONSTANT,
+            &[std::f64::consts::PI],
+            0,
+            0,
+            0,
+        );
+        let expected = std::f64::consts::PI as f32;
+        for (i, &r) in result.iter().enumerate().take(5).skip(1) {
+            assert_eq!(r, expected, "CONSTANT at position {i}");
         }
         // position 0 should be untouched (still 0)
         assert_eq!(result[0], 0.0f32);
@@ -1397,7 +1411,7 @@ mod tests {
         //   h = xorshift64(42 ^ 7) = xorshift64(45) = ?
         let h0 = xorshift64(42 ^ 7); // xorshift64(45)
         let h1 = xorshift64(h0 ^ 1);
-        let h2 = xorshift64(h1 ^ 0);
+        let h2 = xorshift64(h1); // ^ 0 is a no-op
         let offset0 = (h2 % pool_size) as i64;
         assert_eq!(
             result[0],
@@ -1739,6 +1753,7 @@ mod tests {
     // ================================================================== //
 
     /// Helper to build the split (2, n) offsets and call `shift_and_realign_track_sparse`.
+    #[allow(clippy::too_many_arguments)] // test helper mirrors kernel signature
     fn run_singular(
         geno_v_idxs: &[i32],
         geno_offsets_1d: &[i64], // 1-D (n+1)
@@ -2212,6 +2227,7 @@ mod tests {
     // ================================================================== //
 
     /// Helper for the batch function.
+    #[allow(clippy::too_many_arguments)] // test helper mirrors kernel signature
     fn run_batch(
         out_len: usize,
         out_offsets: &[i64],
@@ -2392,7 +2408,7 @@ mod tests {
     /// - q0: empty (track_offsets[0]==track_offsets[1])  → 0 intervals
     /// - q1: all-constant [5.0, 5.0, 5.0] at region [0, 10, 13] → 1 interval [10,13) val=5.0
     /// - q2: two runs [1.0, 1.0, 2.0, 2.0, 2.0] at region [0, 20, 25] → 2 intervals
-    ///         [20,22) val=1.0  and  [22,25) val=2.0
+    ///   [20,22) val=1.0  and  [22,25) val=2.0
     ///
     /// Expected offsets: [0, 0, 1, 3]
     #[test]
@@ -2453,7 +2469,7 @@ mod tests {
         use ndarray::{Array1, Array2};
 
         let regions = Array2::from_shape_vec((1, 3), vec![0i32, 100, 107]).unwrap();
-        let tracks = Array1::from_vec(vec![3.14f32; 7]);
+        let tracks = Array1::from_vec(vec![std::f32::consts::PI; 7]);
         let track_offsets = Array1::from_vec(vec![0i64, 7]);
 
         let (starts, ends, values, offsets) =
@@ -2463,7 +2479,7 @@ mod tests {
         assert_eq!(starts.len(), 1);
         assert_eq!(starts[0], 100i32);
         assert_eq!(ends[0], 107i32);
-        assert_eq!(values[0], 3.14f32);
+        assert_eq!(values[0], std::f32::consts::PI);
     }
 
     /// Empty query: track_offsets[0] == track_offsets[1] → 0 intervals, no panic.

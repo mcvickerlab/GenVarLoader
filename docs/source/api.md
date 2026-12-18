@@ -102,6 +102,16 @@ Open a written dataset with [`Dataset.open()`](#genvarloader.Dataset.open), or a
     :exclude-members: __new__, __init__
 ```
 
+### Streaming (write-free)
+
+```{eval-rst}
+.. currentmodule:: genvarloader
+
+.. autoclass:: StreamingDataset
+    :members: __init__, shape, samples, with_seqs, to_iter, to_torch_dataset, to_dataloader, n_batches
+    :exclude-members: __new__
+```
+
 ### Reference genome(s)
 
 ```{eval-rst}

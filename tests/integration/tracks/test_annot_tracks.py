@@ -1,4 +1,5 @@
 import awkward as ak
+import numpy as np
 import genvarloader as gvl
 import polars as pl
 from genoray import VCF
@@ -96,3 +97,58 @@ def test_annot_bigwig_wide_intervals_full_width(tmp_path):
         # full width filled (catches the collapse), value correct
         assert np.count_nonzero(seg) == (e - s)
         assert np.isclose(np.nanmean(seg), sv.mean(), atol=1e-4)
+
+
+def _table_df() -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "sample_id": ["s0", "s1", "s2"],
+            "chrom": ["chr1"] * 3,
+            "start": [100, 110, 120],
+            "end": [110, 120, 130],
+            "value": [1.0, 2.0, 3.0],
+        }
+    )
+
+
+def test_write_table_and_annot_tracks(vcf_dir, bigwig_dir, tmp_path):
+    """#423: a Table track alongside annot_tracks must survive loky dispatch."""
+    out = tmp_path / "ds"
+    bed = pl.DataFrame({"chrom": ["chr1"], "chromStart": [100], "chromEnd": [200]})
+    vcf = VCF(vcf_dir / "filtered_source.vcf.gz")
+    gvl.write(
+        out,
+        bed,
+        variants=vcf,
+        tracks=[gvl.Table("tbl", _table_df())],
+        annot_tracks={"sig": str(bigwig_dir / "sample_0.bw")},
+    )
+    ds = gvl.Dataset.open(out)
+    assert {"tbl", "sig"} <= set(ds.available_tracks)
+
+
+def test_annot_bed_without_score_column(vcf_dir, tmp_path):
+    """#465: a 4-column BED annotation defaults score to 1."""
+    bed_path = tmp_path / "annot.bed"
+    bed_path.write_text("chr1\t100\t110\tfoo\n")
+    out = tmp_path / "ds"
+    bed = pl.DataFrame({"chrom": ["chr1"], "chromStart": [100], "chromEnd": [200]})
+    vcf = VCF(vcf_dir / "filtered_source.vcf.gz")
+    gvl.write(out, bed, variants=vcf, annot_tracks={"a": bed_path})
+    ds = gvl.Dataset.open(out).with_tracks("a", "tracks")
+    vals = ds.with_seqs(None)[0, 0]
+    assert float(np.asarray(vals.data).max()) == 1.0
+
+
+def test_empty_annot_track_opens_as_zeros(vcf_dir, tmp_path):
+    """#466: an annotation with no intervals opens and reads as zeros."""
+    out = tmp_path / "ds"
+    bed = pl.DataFrame({"chrom": ["chr1"], "chromStart": [100], "chromEnd": [200]})
+    empty = pl.DataFrame(
+        {"chrom": ["chr1"], "chromStart": [5000], "chromEnd": [5010], "score": [1.0]}
+    )
+    vcf = VCF(vcf_dir / "filtered_source.vcf.gz")
+    gvl.write(out, bed, variants=vcf, annot_tracks={"a": empty})
+    ds = gvl.Dataset.open(out).with_tracks("a", "tracks")
+    vals = ds.with_seqs(None)[0, 0]
+    assert not np.asarray(vals.data).any()

@@ -12,6 +12,8 @@ pytest.importorskip("torch")
 import genvarloader as gvl
 from seqpro.rag import to_padded
 
+from tests._fast_producers import forkserver_producers, real_spawn  # noqa: F401
+
 
 def _rv_eq(a, b):
     """Field-by-field equality for RaggedVariants.
@@ -55,7 +57,6 @@ def file_backed_ds(phased_vcf_gvl, reference):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("seq_kind", ["reference", "haplotypes"])
 def test_double_buffered_iter_matches_buffered(file_backed_ds, seq_kind):
     ds = file_backed_ds.with_seqs(seq_kind).with_tracks(False)
@@ -104,6 +105,7 @@ def test_double_buffered_iter_matches_buffered(file_backed_ds, seq_kind):
 
 
 @pytest.mark.slow
+@pytest.mark.usefixtures("real_spawn")  # the one true-spawn producer test
 def test_producer_exception_reraised(file_backed_ds, monkeypatch):
     """Inject failure via the GVL_TEST_PRODUCER_RAISE env var the producer respects."""
     ds = file_backed_ds.with_seqs("reference").with_tracks(False)
@@ -120,7 +122,6 @@ def test_producer_exception_reraised(file_backed_ds, monkeypatch):
             pass
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("seq_kind", ["reference", "haplotypes"])
 def test_double_buffered_schema_settings_parity(file_backed_ds, seq_kind):
     """rc_neg and deterministic are replayed correctly in the producer subprocess."""
@@ -159,7 +160,6 @@ def test_double_buffered_schema_settings_parity(file_backed_ds, seq_kind):
             )
 
 
-@pytest.mark.slow
 def test_double_buffered_producer_reaped_on_drop(file_backed_ds):
     """Dropping a loader must terminate its producer subprocess promptly.
 
@@ -197,7 +197,6 @@ def test_double_buffered_producer_reaped_on_drop(file_backed_ds):
     )
 
 
-@pytest.mark.slow
 def test_double_buffered_annotated_matches_buffered(file_backed_ds):
     """Regression: double_buffered must support ``annotated`` output.
 
@@ -279,7 +278,6 @@ def test_double_buffered_variants_offset_overflow_regression(
         assert len(b) == len(d), f"batch {i} instance-count mismatch"
 
 
-@pytest.mark.slow
 def test_shm_cleanup_after_close(file_backed_ds):
     """No gvl-prefixed entries leak in /dev/shm after the loader is closed."""
     if not os.path.isdir("/dev/shm"):
@@ -308,11 +306,12 @@ def test_shm_cleanup_after_close(file_backed_ds):
     gc.collect()
 
     after = set(os.listdir("/dev/shm"))
-    leaked = {n for n in after - before if n.startswith("gvl-")}
+    # Only this process's segments: the loader names them gvl-<creator pid>-...,
+    # and parallel test workers create their own concurrently.
+    leaked = {n for n in after - before if n.startswith(f"gvl-{os.getpid()}-")}
     assert not leaked, f"leaked shm segments: {leaked}"
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("seq_kind", ["reference", "haplotypes", "variants"])
 def test_double_buffered_flat_matches_ragged(file_backed_ds, seq_kind):
     """double_buffered in flat output equals double_buffered in ragged output,
@@ -349,7 +348,6 @@ def test_double_buffered_flat_matches_ragged(file_backed_ds, seq_kind):
             )
 
 
-@pytest.mark.slow
 def test_double_buffered_flat_annotated_matches_ragged(file_backed_ds):
     """double_buffered annotated flat output equals ragged output per batch.
 
@@ -387,7 +385,6 @@ def test_double_buffered_flat_annotated_matches_ragged(file_backed_ds):
             )
 
 
-@pytest.mark.slow
 def test_double_buffered_flat_consumer_avoids_awkward(file_backed_ds, monkeypatch):
     """In flat mode the consumer must reconstruct via the flat readers, never
     the awkward kind-2 reader."""
@@ -468,7 +465,6 @@ def test_reshape_ragged_for_chunk_passes_variant_windows():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize("ref,alt", [("window", "window"), ("window", "allele")])
 def test_double_buffered_variant_windows_matches_buffered(file_backed_ds, ref, alt):
     ds = (
@@ -498,7 +494,6 @@ def test_double_buffered_variant_windows_matches_buffered(file_backed_ds, ref, a
             assert da[k].to_ak().to_list() == dbb[k].to_ak().to_list()
 
 
-@pytest.mark.slow
 def test_double_buffered_variant_windows_unphased_union_matches_buffered(
     file_backed_ds,
 ):
@@ -543,7 +538,6 @@ def test_double_buffered_variant_windows_unphased_union_matches_buffered(
             assert da[k].to_ak().to_list() == dbb[k].to_ak().to_list()
 
 
-@pytest.mark.slow
 def test_double_buffered_variants_flank_tokens_matches_buffered(file_backed_ds):
     # unknown_token=0 collides with "A"'s own token id (0) in b"ACGT". This used
     # to make double_buffered raise (the producer schema recovered token_alphabet
@@ -579,7 +573,6 @@ def test_double_buffered_variants_flank_tokens_matches_buffered(file_backed_ds):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.slow
 def test_double_buffered_variant_windows_slot_fits(file_backed_ds):
     """Content-parity + no-raise check: double_buffered variant-windows vs. buffered.
 
@@ -615,7 +608,6 @@ def test_double_buffered_variant_windows_slot_fits(file_backed_ds):
     assert len(db) == len(buf)
 
 
-@pytest.mark.slow
 def test_double_buffered_dummy_variant_windows_slot_fits(file_backed_ds):
     """Content-parity + no-raise check: double_buffered variant-windows + dummy_variant.
 
@@ -658,7 +650,6 @@ def test_double_buffered_dummy_variant_windows_slot_fits(file_backed_ds):
             assert da[k].to_ak().to_list() == dbb[k].to_ak().to_list()
 
 
-@pytest.mark.slow
 def test_double_buffered_dummy_variant_flank_tokens_slot_fits(file_backed_ds):
     """Content-parity + no-raise check: double_buffered variants + flank_tokens + dummy_variant.
 

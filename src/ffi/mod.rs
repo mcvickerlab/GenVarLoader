@@ -9,6 +9,60 @@ use std::ops::Range;
 
 use crate::variants::windows::{assemble_variants_mode, assemble_windows_mode, VariantBufs};
 
+/// Python-facing tuple return shapes shared by the `#[pyfunction]`s below.
+pub(crate) type ArrOff<'py, T> = (Bound<'py, PyArray1<T>>, Bound<'py, PyArray1<i64>>);
+type FilledSeq<'py, T> = (
+    Bound<'py, PyArray1<T>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+);
+type I64x5<'py> = (
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+);
+type SeqAnnot<'py> = (
+    Bound<'py, PyArray1<u8>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+);
+pub(crate) type SeqAnnotOff<'py> = (
+    Bound<'py, PyArray1<u8>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i64>>,
+);
+type IntervalsOut<'py> = (
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<i64>>,
+);
+type FieldedRecords<'py> = (
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<u8>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Vec<Bound<'py, PyArray1<u8>>>,
+    Vec<usize>,
+);
+/// `(i32, i32, i32, i64)` arrays feeding window re-alignment.
+pub(crate) type RealignInputs<'py> = (
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i32>>,
+    Bound<'py, PyArray1<i64>>,
+);
+/// Per-region `[start, end)` range pairs flattened to `i64`, plus sample columns.
+type RangeVecs = (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>);
+
+pub(crate) mod stream_core;
+pub(crate) mod stream_engine;
+pub(crate) mod svar2_stream_engine;
+
 use crate::genotypes;
 use crate::intervals;
 use crate::reference;
@@ -53,10 +107,7 @@ fn arr2_to_ranges(a: numpy::ndarray::ArrayView2<i64>) -> Vec<Range<usize>> {
 /// `.as_array()` + direct ndarray indexing, `arr2_to_ranges`, or `.to_vec()` are
 /// already stride-safe and must NOT be gated here (doing so would reject
 /// currently-valid strided inputs).
-fn require_contiguous_1d<T: numpy::Element>(
-    arr: &PyReadonlyArray1<T>,
-    name: &str,
-) -> PyResult<()> {
+fn require_contiguous_1d<T: numpy::Element>(arr: &PyReadonlyArray1<T>, name: &str) -> PyResult<()> {
     arr.as_slice().map(|_| ()).map_err(|_| {
         pyo3::exceptions::PyValueError::new_err(format!("`{name}` must be C-contiguous"))
     })
@@ -70,9 +121,12 @@ fn require_contiguous_1d_mut<T: numpy::Element>(
     arr: &mut PyReadwriteArray1<T>,
     name: &str,
 ) -> PyResult<()> {
-    arr.as_array_mut().as_slice_mut().map(|_| ()).ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!("`{name}` must be C-contiguous"))
-    })
+    arr.as_array_mut()
+        .as_slice_mut()
+        .map(|_| ())
+        .ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(format!("`{name}` must be C-contiguous"))
+        })
 }
 
 /// Validate a caller-supplied `out_bounds` (scatter-write destinations) before it is
@@ -468,11 +522,7 @@ pub fn fill_empty_seq_u8<'py>(
     var_offsets: PyReadonlyArray1<i64>,
     seq_offsets: PyReadonlyArray1<i64>,
     dummy: PyReadonlyArray1<u8>,
-) -> (
-    Bound<'py, PyArray1<u8>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-) {
+) -> FilledSeq<'py, u8> {
     let (nd, nvar, nseq) = variants::fill_empty_seq_u8(
         data.as_array(),
         var_offsets.as_array(),
@@ -496,11 +546,7 @@ pub fn fill_empty_seq_i32<'py>(
     var_offsets: PyReadonlyArray1<i64>,
     seq_offsets: PyReadonlyArray1<i64>,
     dummy: PyReadonlyArray1<i32>,
-) -> (
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-) {
+) -> FilledSeq<'py, i32> {
     let (nd, nvar, nseq) = variants::fill_empty_seq_i32(
         data.as_array(),
         var_offsets.as_array(),
@@ -942,6 +988,483 @@ pub fn reconstruct_haplotypes_fused<'py>(
     (out_data.into_pyarray(py), out_offsets_vec.into_pyarray(py))
 }
 
+/// Read ONE cartesian window's sparse-genotype offsets from a live `.svar` store via
+/// genoray's ungated `svar1_query` (two binary-search stages, no record walk). Returns
+/// `(o_starts, o_stops)`, each `n_regions * n_samples * ploidy` long in C-order
+/// `(region, sample, ploid)` — ABSOLUTE indices into the store's `variant_idxs` mmap.
+/// Generation is a SEPARATE call (`svar1_generate_batch`) so output is batch-bounded,
+/// never whole-window (issue #284). Runs inside `py.detach`; `store` is `PyRef<'py>`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn svar1_read_window<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar1::store::Svar1Store>,
+    contig: &str,
+    v_starts_c: PyReadonlyArray1<u32>,
+    v_ends_c: PyReadonlyArray1<u32>,
+    region_bounds: PyReadonlyArray2<i32>,
+    sample_idx: PyReadonlyArray1<i64>,
+) -> PyResult<ArrOff<'py, i64>> {
+    require_contiguous_1d(&v_starts_c, "v_starts_c")?;
+    require_contiguous_1d(&v_ends_c, "v_ends_c")?;
+
+    let rb = region_bounds.as_array();
+    let n_regions = rb.nrows();
+    let regions_v: Vec<(u32, u32)> = (0..n_regions)
+        .map(|i| (rb[[i, 0]].max(0) as u32, rb[[i, 1]].max(0) as u32))
+        .collect();
+    let samples_v: Vec<usize> = sample_idx.as_array().iter().map(|&s| s as usize).collect();
+
+    let v_starts_c_a = v_starts_c.as_array();
+    let v_ends_c_a = v_ends_c.as_array();
+    let v_starts_c_s: &[u32] = v_starts_c_a
+        .as_slice()
+        .expect("contiguity checked by require_contiguous_1d above");
+    let v_ends_c_s: &[u32] = v_ends_c_a
+        .as_slice()
+        .expect("contiguity checked by require_contiguous_1d above");
+
+    let store_ref: &crate::svar1::store::Svar1Store = &store;
+
+    let result = py.detach(move || -> anyhow::Result<(Array1<i64>, Array1<i64>)> {
+        let w = store_ref.read_window(contig, v_starts_c_s, v_ends_c_s, &regions_v, &samples_v)?;
+        Ok((Array1::from_vec(w.o_starts), Array1::from_vec(w.o_stops)))
+    });
+
+    let (o_starts, o_stops) =
+        result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    Ok((o_starts.into_pyarray(py), o_stops.into_pyarray(py)))
+}
+
+/// Compute a window's SVAR2 read-bound ranges in Rust (GIL released), replacing the
+/// Python `SparseVar2._find_ranges` call. `sample_idx` are PHYSICAL store columns
+/// (public sorted-name -> physical translation happens Python-side). Returns flat i64
+/// range arrays: vk_snp/vk_indel are `[start, stop, ...]` in (region, sample, ploid)
+/// C-order (len n_reg*n_s*P*2); dense_snp/dense_indel per region (len n_reg*2);
+/// sample_cols len n_s. No genoray rev bump: `find_ranges` is public at the pinned rev.
+#[pyfunction]
+pub fn svar2_read_window<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar2::store::Svar2Store>,
+    contig: &str,
+    starts: PyReadonlyArray1<u32>,
+    ends: PyReadonlyArray1<u32>,
+    sample_idx: PyReadonlyArray1<i64>,
+) -> PyResult<I64x5<'py>> {
+    require_contiguous_1d(&starts, "starts")?;
+    require_contiguous_1d(&ends, "ends")?;
+
+    let starts_a = starts.as_array();
+    let ends_a = ends.as_array();
+    let regions_v: Vec<(u32, u32)> = starts_a
+        .iter()
+        .zip(ends_a.iter())
+        .map(|(&s, &e)| (s, e))
+        .collect();
+    let samples_v: Vec<usize> = sample_idx.as_array().iter().map(|&s| s as usize).collect();
+
+    let store_ref: &crate::svar2::store::Svar2Store = &store;
+
+    let result = py.detach(move || -> anyhow::Result<RangeVecs> {
+        let reader = store_ref
+            .reader(contig)
+            .ok_or_else(|| anyhow::anyhow!("no reader for contig {contig}"))?;
+        let rb = genoray_core::query::find_ranges(reader, &regions_v, Some(&samples_v));
+        let flat = |v: &[std::ops::Range<usize>]| -> Vec<i64> {
+            let mut out = Vec::with_capacity(v.len() * 2);
+            for r in v {
+                out.push(r.start as i64);
+                out.push(r.end as i64);
+            }
+            out
+        };
+        Ok((
+            flat(&rb.vk_snp_range),
+            flat(&rb.vk_indel_range),
+            flat(&rb.dense_snp_range),
+            flat(&rb.dense_indel_range),
+            rb.sample_cols.iter().map(|&c| c as i64).collect(),
+        ))
+    });
+
+    let (vk_snp, vk_indel, dense_snp, dense_indel, sample_cols) =
+        result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    Ok((
+        Array1::from_vec(vk_snp).into_pyarray(py),
+        Array1::from_vec(vk_indel).into_pyarray(py),
+        Array1::from_vec(dense_snp).into_pyarray(py),
+        Array1::from_vec(dense_indel).into_pyarray(py),
+        Array1::from_vec(sample_cols).into_pyarray(py),
+    ))
+}
+
+/// Read-through prefetch: fault the EXACT pages a later `generate_batch` call will
+/// read, warming the shared OS page cache (and triggering kernel readahead of
+/// subsequent pages that overlaps with the caller's own CPU work). `o_starts`/
+/// `o_stops` are ABSOLUTE indices into `vidx` (the store's `variant_idxs` mmap,
+/// zero-copy — see `Svar1Store::geno_v_idxs`'s contract). `black_box` stops the
+/// compiler eliding the fold. Shared by the streaming engine's producer
+/// (`stream_engine.rs`) AND the standalone [`svar1_prefetch_runs`] FFI entry (Design
+/// C's single-thread read-ahead drive, issue #283) — ONE implementation (DRY).
+pub(crate) fn prefetch_runs_core(vidx: &[i32], o_starts: &[i64], o_stops: &[i64]) {
+    for (&lo, &hi) in o_starts.iter().zip(o_stops.iter()) {
+        let (lo, hi) = (lo as usize, hi as usize);
+        let _ = std::hint::black_box(vidx[lo..hi].iter().fold(0i64, |a, &x| a ^ x as i64));
+    }
+}
+
+/// Standalone read-through prefetch FFI (Design C, issue #283): the SAME read-through
+/// the engine's producer does (`prefetch_runs_core`, shared), exposed directly so a
+/// single-thread Python drive can prefetch the NEXT window's runs before generating
+/// the CURRENT one, overlapping kernel readahead with CPU-side generation without a
+/// background thread. `o_starts`/`o_stops` come from `svar1_read_window`. Runs inside
+/// `py.detach`; `store` is `PyRef<'py>`. No return value — this only warms pages.
+#[pyfunction]
+pub fn svar1_prefetch_runs<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar1::store::Svar1Store>,
+    o_starts: PyReadonlyArray1<i64>,
+    o_stops: PyReadonlyArray1<i64>,
+) -> PyResult<()> {
+    require_contiguous_1d(&o_starts, "o_starts")?;
+    require_contiguous_1d(&o_stops, "o_stops")?;
+
+    let o_starts_a = o_starts.as_array();
+    let o_stops_a = o_stops.as_array();
+    let o_starts_s: &[i64] = o_starts_a
+        .as_slice()
+        .expect("contiguity checked by require_contiguous_1d above");
+    let o_stops_s: &[i64] = o_stops_a
+        .as_slice()
+        .expect("contiguity checked by require_contiguous_1d above");
+
+    let store_ref: &crate::svar1::store::Svar1Store = &store;
+
+    py.detach(move || {
+        let vidx = store_ref.geno_v_idxs();
+        prefetch_runs_core(vidx, o_starts_s, o_stops_s);
+    });
+
+    Ok(())
+}
+
+/// GIL-free core that generates haplotypes for ONE batch of window rows. Shared by the
+/// [`svar1_generate_batch`] FFI entry AND the streaming engine's consumer
+/// ([`crate::ffi::stream_engine::Svar1StreamEngine`]) so there is ONE implementation
+/// (DRY). Both call it inside a GIL-released context — the FFI wraps it in `py.detach`,
+/// the engine calls it from `next_batch_core` (itself run under `py.detach`).
+///
+/// `o_starts_b`/`o_stops_b` are the CSR-row offsets for exactly this batch (length
+/// `n_rows * ploidy`, ABSOLUTE indices into `variant_idxs`); `region_bounds_b` is
+/// `(n_rows, 2)`, already expanded per (region, sample). Output is `n_rows`-bounded —
+/// the #284 fix. Sparse input IS the store's `variant_idxs` mmap (zero copy). `ref_` /
+/// `ref_offsets` are the ACTIVE contig's slice (`ref_offsets = [0, contig_len]`), since
+/// the per-row `regions` this builds carry `contig_idx = 0`. `output_length` selects
+/// ragged (`-1`, per-hap actual length) vs fixed-length (`>=0`) output; `shifts`
+/// (`None` => zeros) supplies per-(query, hap) jitter shifts for fixed-length output
+/// (issue #277 Wave A) -- mirrors `reconstruct_haplotypes_fused`'s length/shift
+/// handling exactly.
+///
+/// This function does not touch Python and takes no GIL token; callers own the
+/// `into_pyarray` marshaling. It is infallible (all inputs are pre-validated by the
+/// caller / the store contract), so it returns the owned arrays directly.
+///
+/// `annotated` selects whether the two annotation outputs (`annot_v_idxs`/
+/// `annot_ref_pos`, issue #277 Wave A Task 4) are computed at all — when `false` the
+/// kernel is called with `None, None` for them (zero extra allocation/work), matching
+/// pre-Task-4 behavior exactly. When `true`, the emitted `annot_v_idxs` are remapped
+/// from window-LOCAL variant column ids (`geno_v_idxs`' own indexing space) to
+/// dataset-GLOBAL ids AFTER reconstruction, by a per-variant GATHER through
+/// `global_v_idxs` (see [`remap_annot_local_to_global`]): `annot_v[i]` becomes
+/// `global_v_idxs[annot_v[i]]`, preserving the `-1` no-variant sentinel — and, per
+/// variant, skipping the gather (leaving the local id as-is) if THAT variant's own
+/// global id is not yet known (`global_v_idxs[local] == -1`; VCF without
+/// `VcfWindowFiller::with_contig_bases`, i.e. non-annotated output, issue #305).
+/// A scalar offset is NOT sufficient here — the region-overlap filter can drop
+/// interior variants, so a window's kept variants are not necessarily a contiguous
+/// run of global ids. Callers whose `geno_v_idxs` is window-local (VCF/PGEN
+/// record-stream windows) pass `Some(global_v_idxs)` (the window's local-column ->
+/// global-id map). SVAR1's `geno_v_idxs` is already dataset-global, so it passes
+/// `None` (no remap needed).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_batch_core(
+    geno_v_idxs: &[i32],
+    ploidy: usize,
+    o_starts_b: &[i64],
+    o_stops_b: &[i64],
+    region_bounds_b: ndarray::ArrayView2<i32>,
+    v_starts: ndarray::ArrayView1<i32>,
+    ilens: ndarray::ArrayView1<i32>,
+    alt_alleles: ndarray::ArrayView1<u8>,
+    alt_offsets: ndarray::ArrayView1<i64>,
+    ref_: ndarray::ArrayView1<u8>,
+    ref_offsets: ndarray::ArrayView1<i64>,
+    pad_char: u8,
+    output_length: i64, // -1 = ragged (per-hap actual length), >=0 = fixed
+    shifts: Option<ndarray::ArrayView2<i32>>, // None => zeros (deterministic / jitter=0)
+    annotated: bool,    // issue #277 Wave A Task 4: emit annot_v_idxs/annot_ref_pos
+    global_v_idxs: Option<ndarray::ArrayView1<i32>>, // Some => remap window-local annot ids to global
+    parallel: bool,
+) -> crate::ffi::stream_core::HapBatch {
+    use crate::genotypes;
+    use crate::reconstruct;
+
+    let batch = region_bounds_b.nrows();
+    let n_work = batch * ploidy;
+
+    // Per-row region bounds (already (region, sample)-expanded by the caller).
+    let mut regions_arr = Array2::<i32>::zeros((batch, 3));
+    for bi in 0..batch {
+        regions_arr[[bi, 1]] = region_bounds_b[[bi, 0]];
+        regions_arr[[bi, 2]] = region_bounds_b[[bi, 1]];
+    }
+    let shifts_owned;
+    let shifts_view = match shifts {
+        Some(s) => s,
+        None => {
+            shifts_owned = Array2::<i32>::zeros((batch, ploidy));
+            shifts_owned.view()
+        }
+    };
+
+    // Local identity map over THIS batch's rows: batch row bi, hap p -> local CSR row
+    // bi*ploidy + p, indexing o_starts_b/o_stops_b (which are already the batch slice).
+    let mut geno_offset_idx = Array2::<i64>::zeros((batch, ploidy));
+    for bi in 0..batch {
+        for p in 0..ploidy {
+            geno_offset_idx[[bi, p]] = (bi * ploidy + p) as i64;
+        }
+    }
+
+    let o_starts_a = ndarray::ArrayView1::from(o_starts_b);
+    let o_stops_a = ndarray::ArrayView1::from(o_stops_b);
+
+    // ZERO COPY: kernel sparse input IS the caller's mmap/buffer (see geno_v_idxs contract).
+    let geno_v_idxs_view = numpy::ndarray::ArrayView1::from(geno_v_idxs);
+
+    let q_starts_owned: Array1<i32> = regions_arr.column(1).to_owned();
+    let q_ends_owned: Array1<i32> = regions_arr.column(2).to_owned();
+    let diffs = genotypes::get_diffs_sparse(
+        geno_offset_idx.view(),
+        geno_v_idxs_view,
+        o_starts_a,
+        o_stops_a,
+        ilens,
+        None,
+        None,
+        Some(q_starts_owned.view()),
+        Some(q_ends_owned.view()),
+        Some(v_starts),
+        parallel,
+    );
+
+    let mut out_offsets_vec: Array1<i64> = Array1::zeros(n_work + 1);
+    {
+        let mut acc: i64 = 0;
+        for k in 0..n_work {
+            let query = k / ploidy;
+            let hap = k % ploidy;
+            let per: i64 = if output_length >= 0 {
+                output_length
+            } else {
+                let ref_len = (regions_arr[[query, 2]] - regions_arr[[query, 1]]) as i64;
+                let diff = diffs[[query, hap]] as i64;
+                (ref_len + diff).max(0)
+            };
+            acc += per;
+            out_offsets_vec[k + 1] = acc;
+        }
+    }
+
+    let total = out_offsets_vec[n_work] as usize;
+    let mut out_data: Array1<u8> = uninit_output(total);
+    // Only allocate the annotation buffers when requested — the kernel writes every
+    // position when `Some`, so `uninit_output` (no zero-init) is safe here too.
+    let mut annot_v: Option<Array1<i32>> = annotated.then(|| uninit_output(total));
+    let mut annot_pos: Option<Array1<i32>> = annotated.then(|| uninit_output(total));
+
+    reconstruct::reconstruct_haplotypes_from_sparse(
+        out_data.view_mut(),
+        out_offsets_vec.view(),
+        regions_arr.view(),
+        shifts_view,
+        geno_offset_idx.view(),
+        o_starts_a,
+        o_stops_a,
+        geno_v_idxs_view,
+        v_starts,
+        ilens,
+        alt_alleles,
+        alt_offsets,
+        ref_,
+        ref_offsets,
+        pad_char,
+        None, // keep
+        None, // keep_offsets
+        annot_v.as_mut().map(|a| a.view_mut()),
+        annot_pos.as_mut().map(|a| a.view_mut()),
+        parallel,
+    );
+
+    // Remap window-LOCAL annotation column ids to dataset-GLOBAL ids by gather.
+    // `-1` (no-variant sentinel) is preserved. SVAR1 passes None (its ids are already global).
+    if let Some(gv) = global_v_idxs {
+        if let Some(av) = annot_v.as_mut() {
+            remap_annot_local_to_global(av, gv);
+        }
+    }
+
+    (out_data, annot_v, annot_pos, out_offsets_vec)
+}
+
+/// Remap window-LOCAL annotation column ids (indices into a window's own
+/// `geno_v_idxs`/`global_v_idxs`) to dataset-GLOBAL variant ids, in place, by a
+/// per-element gather through `global_v_idxs` (window-local column -> dataset-global
+/// id, issue #305). The `-1` no-variant sentinel in `annot_v` is left untouched. This
+/// is NOT a scalar offset: the region-overlap filter can exclude interior variants
+/// from a window, so kept global ids are not necessarily contiguous.
+///
+/// `global_v_idxs[local] == -1` means THAT variant's dataset-global id is not (yet)
+/// known — today this is VCF's genoray-level default (`RawRecord::global_idx` is
+/// hard-coded `-1` unless `VcfWindowFiller::with_contig_bases` stamps real ids, issue
+/// #305), never PGEN's (its `.pvar`-row-derived ids are always `>= 0`) or
+/// SVAR1's (which never calls this — its `geno_v_idxs` are already global, so callers
+/// pass `None`). Remapping through a `-1` entry would silently turn a real annotated
+/// variant into the no-variant sentinel, which is a worse regression than leaving the
+/// window-local id as a best-effort passthrough (byte-identical to the pre-gather
+/// scalar-offset no-op, the retired `var_base=0`, for VCF's currently-tested
+/// whole-contig fixtures) — so an unknown global id is skipped, not gathered.
+pub(crate) fn remap_annot_local_to_global(
+    annot_v: &mut ndarray::Array1<i32>,
+    global_v_idxs: ndarray::ArrayView1<i32>,
+) {
+    for x in annot_v.iter_mut() {
+        if *x >= 0 {
+            let g = global_v_idxs[*x as usize]; // window-local col -> dataset-global id
+            if g >= 0 {
+                *x = g;
+            } // else: global id not yet known for this variant (VCF without contig bases) — leave local id as-is
+        }
+    }
+}
+
+/// Generate haplotypes for ONE batch of window rows. `o_starts_b`/`o_stops_b` are the
+/// CSR-row offsets for exactly this batch (length `n_rows * ploidy`, ABSOLUTE indices
+/// into `variant_idxs`); `region_bounds_b` is `(n_rows, 2)`, already expanded per
+/// (region, sample). Output is `n_rows`-bounded — the #284 fix. `geno_v_idxs` is the
+/// shared `variant_idxs` mmap (zero copy). `output_length=-1` yields ragged (per-hap
+/// actual length) output; `>=0` yields fixed-length output (issue #277 Wave A). No
+/// shifts/jitter support here (always zeros) -- this standalone wrapper is only used
+/// by `_Svar1Backend`'s readahead ("Design C") path, which does not support jitter.
+///
+/// Thin FFI wrapper over [`generate_batch_core`] (which the streaming engine also uses).
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn svar1_generate_batch<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar1::store::Svar1Store>,
+    o_starts_b: PyReadonlyArray1<i64>,
+    o_stops_b: PyReadonlyArray1<i64>,
+    region_bounds_b: PyReadonlyArray2<i32>,
+    v_starts: PyReadonlyArray1<i32>,
+    ilens: PyReadonlyArray1<i32>,
+    alt_alleles: PyReadonlyArray1<u8>,
+    alt_offsets: PyReadonlyArray1<i64>,
+    ref_: PyReadonlyArray1<u8>,
+    ref_offsets: PyReadonlyArray1<i64>,
+    pad_char: u8,
+    output_length: i64,
+    parallel: bool,
+) -> PyResult<ArrOff<'py, u8>> {
+    require_contiguous_1d(&ref_, "ref_")?;
+    require_contiguous_1d(&o_starts_b, "o_starts_b")?;
+    require_contiguous_1d(&o_stops_b, "o_stops_b")?;
+
+    let o_starts_arr = o_starts_b.as_array();
+    let o_stops_arr = o_stops_b.as_array();
+    let o_starts_s: &[i64] = o_starts_arr
+        .as_slice()
+        .expect("contiguity checked by require_contiguous_1d above");
+    let o_stops_s: &[i64] = o_stops_arr
+        .as_slice()
+        .expect("contiguity checked by require_contiguous_1d above");
+    let rb = region_bounds_b.as_array();
+    let v_starts_a = v_starts.as_array();
+    let ilens_a = ilens.as_array();
+    let alt_alleles_a = alt_alleles.as_array();
+    let alt_offsets_a = alt_offsets.as_array();
+    let ref_a = ref_.as_array();
+    let ref_offsets_a = ref_offsets.as_array();
+
+    let store_ref: &crate::svar1::store::Svar1Store = &store;
+    let geno_v_idxs_s = store_ref.geno_v_idxs();
+    let ploidy = store_ref.ploidy();
+
+    let (out_data, _annot_v, _annot_pos, out_offsets_vec) = py.detach(move || {
+        generate_batch_core(
+            geno_v_idxs_s,
+            ploidy,
+            o_starts_s,
+            o_stops_s,
+            rb,
+            v_starts_a,
+            ilens_a,
+            alt_alleles_a,
+            alt_offsets_a,
+            ref_a,
+            ref_offsets_a,
+            pad_char,
+            output_length,
+            None,  // shifts -- SVAR1's standalone wrapper does not support jitter/shifts
+            false, // annotated -- the readahead-only wrapper does not support annotated output
+            None,  // global_v_idxs -- SVAR1 geno_v_idxs already dataset-global
+            parallel,
+        )
+    });
+    Ok((out_data.into_pyarray(py), out_offsets_vec.into_pyarray(py)))
+}
+
+/// Test hook: CSR entries spanned by SVAR1 window reads on this thread. See
+/// `crate::svar1::store::csr_entries_touched`.
+#[pyfunction]
+pub fn svar1_csr_entries_touched() -> usize {
+    crate::svar1::store::csr_entries_touched()
+}
+
+/// Deterministic transpose work counter — see `crate::record_stream::transpose::word_reads`.
+#[pyfunction]
+pub fn transpose_word_reads() -> usize {
+    crate::record_stream::transpose::word_reads()
+}
+
+#[pyfunction]
+pub fn transpose_word_reads_reset() {
+    crate::record_stream::transpose::word_reads_reset()
+}
+
+/// Deterministic PGEN decode-width counter — see `crate::record_stream::pgen::variants_decoded`.
+#[pyfunction]
+pub fn pgen_variants_decoded() -> usize {
+    crate::record_stream::pgen::variants_decoded()
+}
+
+#[pyfunction]
+pub fn pgen_variants_decoded_reset() {
+    crate::record_stream::pgen::variants_decoded_reset()
+}
+
+/// Deterministic VCF sample-name-resolution counter — see
+/// `crate::record_stream::vcf::vcf_sample_resolutions`.
+#[pyfunction]
+pub fn vcf_sample_resolutions() -> usize {
+    crate::record_stream::vcf::vcf_sample_resolutions()
+}
+
+#[pyfunction]
+pub fn vcf_sample_resolutions_reset() {
+    crate::record_stream::vcf::vcf_sample_resolutions_reset()
+}
+
 /// Fused SVAR2 two-source haplotype reconstruction: merge each hap's `var_key` ⋈
 /// `dense` channels and decode via `svar2-codec` inline (no materialized global
 /// variant table), sizing and allocating the output buffer in Rust — one FFI
@@ -1127,16 +1650,12 @@ pub fn reconstruct_haplotypes_from_svar2_readbound<'py>(
     output_length: i64,
     parallel: bool,
     filter_exonic: bool,
-) -> PyResult<(Bound<'py, PyArray1<u8>>, Bound<'py, PyArray1<i64>>)> {
-    use crate::reconstruct;
-    use crate::svar2;
-
+) -> PyResult<ArrOff<'py, u8>> {
     let reader = store.reader(contig).ok_or_else(|| {
         pyo3::exceptions::PyValueError::new_err(format!("contig {contig} not in store"))
     })?;
 
     let shifts_a = shifts.as_array();
-    let ploidy = shifts_a.ncols();
     let region_bounds_a = region_bounds.as_array();
     let n_q = region_bounds_a.nrows();
 
@@ -1181,96 +1700,209 @@ pub fn reconstruct_haplotypes_from_svar2_readbound<'py>(
     let ref_offsets_a = ref_offsets.as_array();
 
     let (out_data, out_offsets_vec) = py.detach(move || {
-        let rb = genoray_core::query::HapRanges::new(
+        let mut out_data: Vec<u8> = Vec::new();
+        let mut out_offsets: Vec<i64> = Vec::new();
+        crate::svar2::svar2_readbound_chain(
+            reader,
             &region_starts_v,
             &orig_samples_v,
             &vk_snp_range_v,
             &vk_indel_range_v,
             &dense_snp_range_v,
             &dense_indel_range_v,
-            ploidy,
-        );
-        let br = genoray_core::query::gather_haps_readbound(reader, &rb);
-
-        let (lut_bytes, lut_off_u64) = reader.lut_arrays();
-        let lut_off: Vec<i64> = lut_off_u64.iter().map(|&x| x as i64).collect();
-
-        let flat = svar2::split_to_flat(&br);
-        let dense_range_a =
-            numpy::ndarray::ArrayView2::from_shape((n_q, 2), &flat.dense_range).unwrap();
-
-        // Step 1: size via the same two-source diff core the union path uses.
-        let diffs = svar2::hap_diffs_svar2(
-            regions.view(),
-            ploidy,
-            &flat.vk_pos,
-            &flat.vk_key,
-            &flat.vk_off,
-            &flat.dense_pos,
-            &flat.dense_key,
-            dense_range_a,
-            &flat.dense_present,
-            &flat.dense_present_off,
-            &lut_bytes,
-            &lut_off,
-            filter_exonic,
-            parallel,
-        );
-
-        // Step 2: per-haplotype output lengths and prefix-sum offsets.
-        let n_work = n_q * ploidy;
-        let mut out_offsets_vec: Array1<i64> = Array1::zeros(n_work + 1);
-        {
-            let mut acc: i64 = 0;
-            out_offsets_vec[0] = 0;
-            for k in 0..n_work {
-                let query = k / ploidy;
-                let hap = k % ploidy;
-                let len: i64 = if output_length >= 0 {
-                    output_length
-                } else {
-                    let ref_len = (regions[[query, 2]] - regions[[query, 1]]) as i64;
-                    let diff = diffs[[query, hap]] as i64;
-                    (ref_len + diff).max(0)
-                };
-                acc += len;
-                out_offsets_vec[k + 1] = acc;
-            }
-        }
-
-        // Step 3: allocate the output buffer in Rust.
-        let total = out_offsets_vec[n_work] as usize;
-        let mut out_data: Array1<u8> = uninit_output(total);
-
-        // Step 4: reconstruct — reuse the byte-validated union-path kernel
-        // unchanged, now fed the read-bound gather's flat channels.
-        let out_bounds = reconstruct::bounds_from_offsets(out_offsets_vec.view());
-        reconstruct::reconstruct_haplotypes_from_svar2(
-            out_data.view_mut(),
-            out_bounds.view(),
             regions.view(),
             shifts_a,
-            numpy::ndarray::ArrayView1::from(flat.vk_pos.as_slice()),
-            numpy::ndarray::ArrayView1::from(flat.vk_key.as_slice()),
-            numpy::ndarray::ArrayView1::from(flat.vk_off.as_slice()),
-            numpy::ndarray::ArrayView1::from(flat.dense_pos.as_slice()),
-            numpy::ndarray::ArrayView1::from(flat.dense_key.as_slice()),
-            dense_range_a,
-            numpy::ndarray::ArrayView1::from(flat.dense_present.as_slice()),
-            numpy::ndarray::ArrayView1::from(flat.dense_present_off.as_slice()),
-            numpy::ndarray::ArrayView1::from(lut_bytes.as_slice()),
-            numpy::ndarray::ArrayView1::from(lut_off.as_slice()),
             ref_a,
             ref_offsets_a,
             pad_char,
+            output_length,
             parallel,
             filter_exonic,
+            &mut out_data,
+            &mut out_offsets,
         );
-
-        (out_data, out_offsets_vec)
+        (Array1::from_vec(out_data), Array1::from_vec(out_offsets))
     });
 
     Ok((out_data.into_pyarray(py), out_offsets_vec.into_pyarray(py)))
+}
+
+/// Fill a recycled [`crate::svar2::store::Svar2ReconBuf`] with the read-bound
+/// reconstruction of a streaming "super-batch" of (region, sample) rows — a coarser
+/// batch than [`reconstruct_haplotypes_from_svar2_readbound`]'s per-`batch_size` call,
+/// letting the sync/async drive amortize one Rust crossing (and, when `parallel`,
+/// one rayon fork/join) over many drained `batch_size` slices
+/// ([`crate::svar2::store::Svar2ReconBuf::batch`]).
+///
+/// `parallel` is supplied by Python (`should_parallelize(total_out_bytes)`); output is
+/// always ragged (`output_length = -1`, splicing out of scope so `filter_exonic` is
+/// hard-`false`). Mirrors `reconstruct_haplotypes_from_svar2_readbound`'s pre-detach
+/// prep (regions build, `arr2_to_ranges`, view builders) and GIL-free chain call.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+pub fn svar2_reconstruct_super_batch<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar2::store::Svar2Store>,
+    contig: &str,
+    region_starts: PyReadonlyArray1<u32>,
+    orig_samples: PyReadonlyArray1<i64>,
+    vk_snp_range: PyReadonlyArray2<i64>,
+    vk_indel_range: PyReadonlyArray2<i64>,
+    dense_snp_range: PyReadonlyArray2<i64>,
+    dense_indel_range: PyReadonlyArray2<i64>,
+    region_bounds: PyReadonlyArray2<i32>,
+    shifts: PyReadonlyArray2<i32>,
+    ref_: PyReadonlyArray1<u8>,
+    ref_offsets: PyReadonlyArray1<i64>,
+    pad_char: u8,
+    parallel: bool,
+    mut buf: PyRefMut<'py, crate::svar2::store::Svar2ReconBuf>,
+) -> PyResult<()> {
+    let reader = store.reader(contig).ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err(format!("contig {contig} not in store"))
+    })?;
+
+    let shifts_a = shifts.as_array();
+    let region_bounds_a = region_bounds.as_array();
+    let n_q = region_bounds_a.nrows();
+
+    // Build `regions` (n_q, 3) as [contig_idx=0, start, end) — same layout as
+    // `reconstruct_haplotypes_from_svar2_readbound`.
+    let mut regions = Array2::<i32>::zeros((n_q, 3));
+    for q in 0..n_q {
+        regions[[q, 1]] = region_bounds_a[[q, 0]];
+        regions[[q, 2]] = region_bounds_a[[q, 1]];
+    }
+
+    let region_starts_v: Vec<u32> = region_starts.as_array().to_vec();
+    let orig_samples_v: Vec<usize> = orig_samples
+        .as_array()
+        .iter()
+        .map(|&x| x as usize)
+        .collect();
+    let vk_snp_range_v = arr2_to_ranges(vk_snp_range.as_array());
+    let vk_indel_range_v = arr2_to_ranges(vk_indel_range.as_array());
+    let dense_snp_range_v = arr2_to_ranges(dense_snp_range.as_array());
+    let dense_indel_range_v = arr2_to_ranges(dense_indel_range.as_array());
+
+    // See `reconstruct_haplotypes_from_svar2_readbound` for why `ref_` (but not
+    // `ref_offsets`) needs this guard.
+    require_contiguous_1d(&ref_, "ref_")?;
+
+    let ref_a = ref_.as_array();
+    let ref_offsets_a = ref_offsets.as_array();
+
+    let (data, offsets) = py.detach(move || {
+        let mut out_data: Vec<u8> = Vec::new();
+        let mut out_offsets: Vec<i64> = Vec::new();
+        crate::svar2::svar2_readbound_chain(
+            reader,
+            &region_starts_v,
+            &orig_samples_v,
+            &vk_snp_range_v,
+            &vk_indel_range_v,
+            &dense_snp_range_v,
+            &dense_indel_range_v,
+            regions.view(),
+            shifts_a,
+            ref_a,
+            ref_offsets_a,
+            pad_char,
+            -1,
+            parallel,
+            false,
+            &mut out_data,
+            &mut out_offsets,
+        );
+        (out_data, out_offsets)
+    });
+    buf.set(data, offsets, n_q);
+    Ok(())
+}
+
+/// Thin GIL-holding wrapper around the GIL-free [`crate::svar2::window`] core
+/// (`Svar2WindowRanges::compute` -> [`crate::svar2::window::fill_super_batch_rs`]):
+/// runs the whole find_ranges -> gather -> reconstruct chain for window rows
+/// `[sb_lo, sb_hi)` in one call, returning a freshly allocated `(data, offsets)`
+/// pair instead of filling a recycled [`crate::svar2::store::Svar2ReconBuf`].
+///
+/// This exists to prove byte-identity against the existing "sync" fill+drain path
+/// (`svar2_read_window` + `svar2_reconstruct_super_batch`) before the streaming
+/// engine's producer thread is built (PR-3 Task 2) -- the producer thread has no
+/// GIL to hold, so it calls `fill_super_batch_rs` directly; this pyfunction is the
+/// parity harness, not the production call site.
+///
+/// `region_bounds` is the window's per-region `(start, end)` i32 pairs `(n_reg, 2)`.
+/// `ref_offsets` is accepted for signature symmetry with the sync path but unused --
+/// the ref slice the caller passes is always a single contiguous contig
+/// (`ref_offsets = [0, len]`), same convention `reconstruct_haplotypes_from_svar2_readbound`
+/// documents for `ref_`.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+pub fn svar2_fill_super_batch<'py>(
+    py: Python<'py>,
+    store: PyRef<'py, crate::svar2::store::Svar2Store>,
+    contig: &str,
+    starts: PyReadonlyArray1<u32>,
+    ends: PyReadonlyArray1<u32>,
+    sample_idx: PyReadonlyArray1<i64>,
+    region_bounds: PyReadonlyArray2<i32>,
+    ref_: PyReadonlyArray1<u8>,
+    ref_offsets: PyReadonlyArray1<i64>,
+    pad_char: u8,
+    sb_lo: usize,
+    sb_hi: usize,
+    parallel: bool,
+) -> PyResult<ArrOff<'py, u8>> {
+    let starts_v: Vec<u32> = starts.as_slice()?.to_vec();
+    let ends_v: Vec<u32> = ends.as_slice()?.to_vec();
+    let regions_v: Vec<(u32, u32)> = starts_v
+        .iter()
+        .zip(&ends_v)
+        .map(|(&s, &e)| (s, e))
+        .collect();
+    let samples_v: Vec<usize> = sample_idx.as_slice()?.iter().map(|&x| x as usize).collect();
+    let rbnd = region_bounds.as_array();
+    let region_bnd_v: Vec<(i32, i32)> = (0..rbnd.nrows())
+        .map(|i| (rbnd[[i, 0]], rbnd[[i, 1]]))
+        .collect();
+    // See `reconstruct_haplotypes_from_svar2_readbound` for why `ref_` (but not
+    // `ref_offsets`) needs to be contiguous. Use the shared helper for a friendly
+    // "ref_ must be C-contiguous" message, matching the sibling
+    // `svar2_reconstruct_super_batch` (#307).
+    require_contiguous_1d(&ref_, "ref_")?;
+    let ref_v: Vec<u8> = ref_
+        .as_slice()
+        .expect("contiguity checked by require_contiguous_1d above")
+        .to_vec();
+    let _ = ref_offsets; // ref slice is a single contiguous contig; offsets are [0, len]
+
+    let reader = store.reader(contig).ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err(format!("contig {contig} not in store"))
+    })?;
+    let ploidy = reader.ploidy();
+
+    let (data, offsets) = py.detach(move || -> (Vec<u8>, Vec<i64>) {
+        let ranges = crate::svar2::window::Svar2WindowRanges::compute(
+            reader, &regions_v, &samples_v, ploidy,
+        );
+        let mut out_data = Vec::new();
+        let mut out_offsets = Vec::new();
+        crate::svar2::window::fill_super_batch_rs(
+            reader,
+            &ranges,
+            &region_bnd_v,
+            &ref_v,
+            pad_char,
+            sb_lo,
+            sb_hi,
+            parallel,
+            &mut out_data,
+            &mut out_offsets,
+        );
+        (out_data, out_offsets)
+    });
+    Ok((data.into_pyarray(py), offsets.into_pyarray(py)))
 }
 
 /// One read-bound SVAR2 gather, materialised so both passes over a batch can share it.
@@ -1751,8 +2383,8 @@ pub fn hap_diffs_from_svar2_readbound<'py>(
             dense_range_a,
             &flat.dense_present,
             &flat.dense_present_off,
-            &lut_bytes,
-            &lut_off,
+            lut_bytes,
+            lut_off,
             filter_exonic,
             parallel,
         )
@@ -1796,7 +2428,7 @@ pub fn shift_and_realign_tracks_from_svar2_readbound<'py>(
     global_query: PyReadonlyArray1<i64>,
     parallel: bool,
     per_hap: bool,
-) -> PyResult<(Bound<'py, PyArray1<f32>>, Bound<'py, PyArray1<i64>>)> {
+) -> PyResult<ArrOff<'py, f32>> {
     use crate::svar2;
     use crate::tracks;
 
@@ -1992,15 +2624,7 @@ pub fn decode_variants_from_svar2_readbound<'py>(
     region_ends: PyReadonlyArray1<u32>,
     filter_exonic: bool,
     parallel: bool,
-) -> PyResult<(
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<u8>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-    Vec<Bound<'py, PyArray1<u8>>>,
-    Vec<usize>,
-)> {
+) -> PyResult<FieldedRecords<'py>> {
     use crate::svar2;
     use genoray_core::field::StorageDtype;
     use genoray_core::layout::{ContigPaths, FieldSub};
@@ -2034,9 +2658,7 @@ pub fn decode_variants_from_svar2_readbound<'py>(
                 ))
             })?;
             let width = dtype.width_bytes().ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(format!(
-                    "field {name}: unresolved dtype"
-                ))
+                pyo3::exceptions::PyValueError::new_err(format!("field {name}: unresolved dtype"))
             })?;
             // views MUST be in FieldSub::all() order — FieldGather indexes them by sub_ix.
             let mut views = Vec::with_capacity(4);
@@ -2403,11 +3025,7 @@ pub fn reconstruct_annotated_haplotypes_spliced_fused<'py>(
     keep_offsets: Option<PyReadonlyArray1<i64>>,
     to_rc: Option<PyReadonlyArray1<bool>>,
     parallel: bool,
-) -> (
-    Bound<'py, PyArray1<u8>>,
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<i32>>,
-) {
+) -> SeqAnnot<'py> {
     use crate::reconstruct;
 
     let go = geno_offsets.as_array();
@@ -2545,12 +3163,7 @@ pub fn reconstruct_annotated_haplotypes_fused<'py>(
     keep_offsets: Option<PyReadonlyArray1<i64>>,
     to_rc: Option<PyReadonlyArray1<bool>>,
     parallel: bool,
-) -> (
-    Bound<'py, PyArray1<u8>>,
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<i64>>,
-) {
+) -> SeqAnnotOff<'py> {
     use crate::genotypes;
     use crate::reconstruct;
 
@@ -2689,6 +3302,7 @@ pub fn reconstruct_annotated_haplotypes_fused<'py>(
 /// Fetch padded reference rows for each region into one flat buffer.
 /// `regions[i] = (contig_idx, start, end)`. Mirrors numba `_get_reference_par/_ser`.
 #[pyfunction]
+#[allow(clippy::too_many_arguments)] // signature is the Python API
 pub fn get_reference<'py>(
     py: Python<'py>,
     regions: PyReadonlyArray2<i32>,
@@ -2799,12 +3413,7 @@ pub fn tracks_to_intervals<'py>(
     tracks: PyReadonlyArray1<f32>,
     track_offsets: PyReadonlyArray1<i64>,
     parallel: bool,
-) -> (
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<i32>>,
-    Bound<'py, PyArray1<f32>>,
-    Bound<'py, PyArray1<i64>>,
-) {
+) -> IntervalsOut<'py> {
     use crate::tracks;
     let regions_a = regions.as_array();
     let tracks_a = tracks.as_array();
@@ -3047,6 +3656,28 @@ mod tests {
         assert_eq!(rpos, vec![102, 101, 100]);
     }
 
+    // ── remap_annot_local_to_global — window-local annot ids -> dataset-global (#304/#305) ──
+
+    #[test]
+    fn remap_annot_local_to_global_gathers_and_preserves_sentinel() {
+        // window-local annot ids [0, 1, -1, 0] with global map [0, 2]
+        // must become [0, 2, -1, 0] (never 1 — the interior-excluded id).
+        let mut annot = ndarray::Array1::from(vec![0i32, 1, -1, 0]);
+        let gmap = ndarray::Array1::from(vec![0i32, 2]);
+        crate::ffi::remap_annot_local_to_global(&mut annot, gmap.view());
+        assert_eq!(annot.to_vec(), vec![0, 2, -1, 0]);
+    }
+
+    #[test]
+    fn remap_annot_local_to_global_leaves_local_when_global_unknown() {
+        // global map all -1 (VCF's genoray default): every real
+        // local annot id must be LEFT AS-IS (not corrupted to -1), sentinel preserved.
+        let mut annot = ndarray::Array1::from(vec![0i32, 1, -1]);
+        let gmap = ndarray::Array1::from(vec![-1i32, -1]);
+        crate::ffi::remap_annot_local_to_global(&mut annot, gmap.view());
+        assert_eq!(annot.to_vec(), vec![0, 1, -1]);
+    }
+
     // ── guard tests — check_disjoint_bounds_within (Finding 1, PR #273 review) ──
 
     #[test]
@@ -3243,7 +3874,15 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
     let keep_a = keep.as_ref().map(|k| k.as_array());
     let keep_off_a = keep_offsets.as_ref().map(|k| k.as_array());
     let (n, ploidy) = haps_a.dim();
-    check_svar3_recon_inputs(regions_a, windows_a, haps_a, shifts_a, ref_off_a, keep_off_a, keep_a.is_some())?;
+    check_svar3_recon_inputs(
+        regions_a,
+        windows_a,
+        haps_a,
+        shifts_a,
+        ref_off_a,
+        keep_off_a,
+        keep_a.is_some(),
+    )?;
     let row_lens: Vec<i64> = off_a.windows(2).into_iter().map(|w| w[1] - w[0]).collect();
     if off_a.len() != n * ploidy + 1 || off_a[0] != 0 || row_lens.iter().any(|&l| l < 0) {
         return Err(PyValueError::new_err(
@@ -3281,7 +3920,6 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
     }
     Ok(out.into_pyarray(py))
 }
-
 
 /// Haplotype-realign one track for an SVAR3 contig group (see
 /// [`crate::svar3::tracks::realign_tracks`]). `tracks`/`track_offsets` hold one
@@ -3343,7 +3981,10 @@ pub fn realign_tracks_from_svar3<'py>(
             "track_offsets must be (n + 1,), start at 0, be non-decreasing and end at len(tracks)"
         }));
     }
-    if off_a.len() != n * ploidy + 1 || off_a[0] != 0 || off_a.windows(2).into_iter().any(|w| w[1] < w[0]) {
+    if off_a.len() != n * ploidy + 1
+        || off_a[0] != 0
+        || off_a.windows(2).into_iter().any(|w| w[1] < w[0])
+    {
         return Err(PyValueError::new_err(
             "out_offsets must be (n * P + 1,), start at 0 and be non-decreasing",
         ));
@@ -3359,8 +4000,21 @@ pub fn realign_tracks_from_svar3<'py>(
     py.detach(|| {
         crate::svar3::with_parallelism(parallel, || {
             crate::svar3::tracks::realign_tracks(
-                reader, regions_a, windows_a, haps_a, shifts_a, tracks_s, t_off_a, &mut out,
-                off_a, params_a, strategy_id, base_seed, qseed_a, per_hap, parallel,
+                reader,
+                regions_a,
+                windows_a,
+                haps_a,
+                shifts_a,
+                tracks_s,
+                t_off_a,
+                &mut out,
+                off_a,
+                params_a,
+                strategy_id,
+                base_seed,
+                qseed_a,
+                per_hap,
+                parallel,
             )
         })
     })?
@@ -3393,7 +4047,11 @@ fn check_svar3_recon_inputs(
         )));
     }
     let n_ref = ref_offsets.len().saturating_sub(1);
-    if regions.column(0).iter().any(|&c| c < 0 || c as usize >= n_ref) {
+    if regions
+        .column(0)
+        .iter()
+        .any(|&c| c < 0 || c as usize >= n_ref)
+    {
         return Err(PyValueError::new_err(
             "regions[:, 0] out of range for ref_offsets",
         ));
@@ -3491,7 +4149,10 @@ pub fn svar3_variants<'py>(
             })
         })?
         .map_err(|e| {
-            PyIOError::new_err(format!("svar3_variants {}: {e}", contig.unwrap_or("<none>")))
+            PyIOError::new_err(format!(
+                "svar3_variants {}: {e}",
+                contig.unwrap_or("<none>")
+            ))
         })?;
     let d = PyDict::new(py);
     d.set_item("cell_offsets", v.cell_offsets.into_pyarray(py))?;
@@ -3699,7 +4360,15 @@ pub fn reconstruct_haplotypes_spliced_from_svar3<'py>(
     let to_rc_a = to_rc.as_ref().map(|r| r.as_array());
     let keep_a = keep.as_ref().map(|k| k.as_array());
     let keep_off_a = keep_offsets.as_ref().map(|k| k.as_array());
-    check_svar3_recon_inputs(regions_a, windows_a, haps_a, shifts_a, ref_off_a, keep_off_a, keep_a.is_some())?;
+    check_svar3_recon_inputs(
+        regions_a,
+        windows_a,
+        haps_a,
+        shifts_a,
+        ref_off_a,
+        keep_off_a,
+        keep_a.is_some(),
+    )?;
     if qsel_a.len() != haps_a.nrows() {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
             "qsel must be ({},), got {}",

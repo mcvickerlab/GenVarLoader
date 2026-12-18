@@ -25,6 +25,7 @@ import polars as pl
 import seqpro as sp
 from genoray import PGEN, VCF, SparseVar, SparseVar2
 from genoray import exprs as _gexprs
+from genoray._io import atomic_write_path
 from genoray._svar import dense2sparse
 from genoray._svar._convert import _dense2sparse_with_length
 from genoray._svar2_batch import MAX_END_SHIFT
@@ -68,6 +69,79 @@ _TRACK_KIND_DIRS = ("intervals", "annot_intervals", "hap_intervals")
 MIN_READABLE_FORMAT_MAJOR = 2
 """Oldest format major this genvarloader still reads without migration (format 2
 tracks are the legacy uncompressed layout, read as-is)."""
+
+
+def _vcf_has_info_af(variants: VCF) -> bool:
+    """True iff the VCF header declares an INFO/AF field (Wave B PR-B2, #317/#319)."""
+    return bool(variants._declared_info_fields(("AF",)))
+
+
+def _attach_af_column(variants: VCF) -> None:
+    """Attach a POS-aligned ``AF`` column onto the just-written ``.gvi`` index.
+
+    Wave B PR-B2, #317/#319 -- lets a written VCF-sourced ``Dataset`` AF-filter
+    like the streaming path.
+
+    Deliberately does NOT use ``VCF._write_gvi_index(info=["AF"])`` -- as of
+    ``genoray>=3.0.0,<4`` that silently drops the requested INFO column.
+    ``_write_gvi_index``'s general ``info=`` parameter flows into
+    ``get_record_info(fields=[...], info=[...])``, which chains
+    ``.rename(str.upper)`` before collecting; polars' projection pushdown
+    through that rename calls the io-source builder with a ``columns`` set
+    that no longer contains the (lowercase) ``"info"`` sentinel the builder
+    case-sensitively checks for, so the builder resets ``info_fields=[]`` and
+    the column never materializes. Confirmed by direct reproduction: a bare
+    ``get_record_info(fields=["CHROM", "POS", "REF", "ALT"], info=["AF"])``
+    omits AF/INFO from its schema entirely (both lazy and eager), while
+    ``VCF._fetch_info_cols`` (genoray's own internal helper for SVLEN/END/
+    IMPRECISE, which reads with no subsequent rename) returns it correctly.
+    This helper uses ``_fetch_info_cols`` directly and attaches the result
+    onto the base index ourselves, mirroring how genoray's own SV-field
+    handling in ``_write_gvi_index`` works around the same defect -- including
+    its ``List`` -> scalar coercion (``pl.col(col).list.first()``) for
+    ``Number=A`` INFO fields.
+
+    TODO(#317/#319): drop this workaround once genoray fixes the
+    ``get_record_info`` INFO-pushdown bug -- filed as
+    https://github.com/d-laub/genoray/issues/139.
+
+    Only ever called with ``info=None`` already passed to
+    ``_write_gvi_index`` (i.e. this attaches AF as a follow-up step, never
+    concurrently with genoray's own broken ``info=`` path).
+    """
+    idx_path = variants._index_path()
+    base = pl.read_ipc(idx_path)
+    af = variants._fetch_info_cols(["AF"]).collect()
+    if isinstance(af.schema["AF"], pl.List):
+        # INFO/AF comes back as List(Float): `Number=A` (one per ALT) or `Number=.`
+        # (arbitrary). gvl's written variant table takes the first ALT per record
+        # (`_canonicalize_variant_table`'s `.list.first()`), so a properly bi-allelic
+        # record has exactly one AF value and `.list.first()` is lossless/aligned.
+        # A record with MORE than one AF value has an ambiguous ALT->AF mapping (e.g.
+        # a `bcftools norm -m` split that left `Number=.` AF un-subset, so a bi-allelic
+        # `G>A` record still carries the whole `AF=0.333,0.667` list). We cannot know
+        # which value the kept ALT maps to, so we DECLINE to cache AF (rather than
+        # guess or raise): the write still succeeds unchanged, and AF filtering on this
+        # dataset raises the usual "AF not cached" guard. Normalize so each record
+        # carries a single per-ALT AF (`bcftools norm -m -any`) to enable AF filtering.
+        if af["AF"].list.len().max() > 1:
+            logger.warning(
+                "VCF INFO/AF carries multiple values for at least one record "
+                "(ambiguous ALT->AF mapping, e.g. an un-subset Number=. field after "
+                "`bcftools norm -m`); NOT caching AF. AF filtering on this dataset "
+                "will raise until the VCF is normalized so each record has a single AF."
+            )
+            return
+        af = af.with_columns(pl.col("AF").list.first())
+    if base.height != af.height or not base["POS"].equals(af["POS"]):
+        raise ValueError(
+            "Row count or order mismatch between the .gvi index and the "
+            "fetched AF column; refusing to attach a misaligned AF column. "
+            "This should not happen -- please report it as a genvarloader bug."
+        )
+    base = base.with_columns(af["AF"])
+    with atomic_write_path(idx_path) as tmp:
+        base.write_ipc(tmp, compression="zstd")
 
 
 def _check_dataset_format_version(meta: "Metadata", path: Path) -> None:
@@ -299,6 +373,14 @@ def write(
                         if not variants._valid_index():
                             logger.info("VCF genoray index is invalid, writing")
                             variants._write_gvi_index()
+                            # Cache INFO/AF into the .gvi at index-BUILD time (Wave B
+                            # PR-B2, #317/#319) so a written VCF-sourced Dataset can
+                            # AF-filter like the streaming path. If a *valid* index
+                            # already exists without AF, it is not rewritten here --
+                            # AF filtering then hits the "no cached AF" guard, which
+                            # is an accepted limitation.
+                            if _vcf_has_info_af(variants):
+                                _attach_af_column(variants)
                         variants._load_index()
                 elif isinstance(variants, PGEN):
                     variants._init_index()
@@ -1719,24 +1801,14 @@ def _write_phased_variants_chunk(
 def _write_ragged_intervals(out_dir: Path, itvs: "RaggedIntervals") -> None:
     """Write a RaggedIntervals (values/starts/ends share offsets) to out_dir as struct-of-arrays: starts/ends/values.npy + offsets.npy. Single-chunk writer used for annotation tracks (format 2.0)."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    # `np.memmap` cannot create zero-length files, so write raw bytes instead.
     for name, data, dt in (
         ("starts", itvs.starts.data, np.int32),
         ("ends", itvs.ends.data, np.int32),
         ("values", itvs.values.data, np.float32),
+        ("offsets", itvs.values.offsets, itvs.values.offsets.dtype),
     ):
-        out = np.memmap(out_dir / f"{name}.npy", dtype=dt, mode="w+", shape=data.shape)
-        out[:] = data
-        out.flush()
-
-    offsets = itvs.values.offsets
-    out = np.memmap(
-        out_dir / "offsets.npy",
-        dtype=offsets.dtype,
-        mode="w+",
-        shape=len(offsets),
-    )
-    out[:] = offsets
-    out.flush()
+        np.ascontiguousarray(data, dtype=dt).tofile(out_dir / f"{name}.npy")
 
 
 def _annot_intervals(

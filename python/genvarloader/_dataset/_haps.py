@@ -102,6 +102,51 @@ class ReconstructionRequest:
     """If set, reconstruct into a spliced layout."""
 
 
+def _canonicalize_variant_table(variants: pl.DataFrame) -> pl.DataFrame:
+    """Canonicalize a variant table's ``ILEN`` and list-typed allele columns.
+
+    Materializes ``ILEN`` if missing and collapses list-typed ``ALT``/``ILEN``
+    columns to scalar-per-row.
+
+    Shared prep used by both :meth:`_Variants.from_table` (an Arrow file on
+    disk) and the streaming SVAR1 backend (an in-memory ``SparseVar.index``
+    table), which are otherwise the two independent readers of a
+    POS/REF/ALT/ILEN variant table.
+    """
+    if variants.schema["ALT"] == pl.List(pl.Utf8):
+        ilen = ILEN
+    else:
+        ilen = pl.col("ALT").str.len_bytes().cast(pl.Int32) - pl.col(
+            "REF"
+        ).str.len_bytes().cast(pl.Int32)
+
+    if "ILEN" not in variants:
+        variants = variants.with_columns(ILEN=ilen)
+
+    is_list_type = [col for col in ("ALT", "ILEN") if variants[col].dtype == pl.List]
+    return variants.with_columns(pl.col(is_list_type).list.first())
+
+
+def _variant_arrays_from_table(
+    variants: pl.DataFrame, one_based: bool = True
+) -> tuple[NDArray[POS_TYPE], NDArray[np.int32], RaggedAlleles | None, RaggedAlleles]:
+    """Split POS/ILEN/REF/ALT into ``(start, ilen, ref, alt)``.
+
+    Expects an already-canonicalized table (see
+    :func:`_canonicalize_variant_table`).
+    """
+    ref = (
+        RaggedAlleles.from_polars(variants["REF"]) if "REF" in variants.schema else None
+    )
+
+    return (
+        variants["POS"].to_numpy() - int(one_based),
+        variants["ILEN"].to_numpy(),
+        ref,
+        RaggedAlleles.from_polars(variants["ALT"]),
+    )
+
+
 @dataclass(slots=True)
 class _Variants:
     path: Path
@@ -128,21 +173,7 @@ class _Variants:
         """
         path = Path(path).resolve()
         variants = pl.read_ipc(path, memory_map=False)
-
-        if variants.schema["ALT"] == pl.List(pl.Utf8):
-            ilen = ILEN
-        else:
-            ilen = pl.col("ALT").str.len_bytes().cast(pl.Int32) - pl.col(
-                "REF"
-            ).str.len_bytes().cast(pl.Int32)
-
-        if "ILEN" not in variants:
-            variants = variants.with_columns(ILEN=ilen)
-
-        is_list_type = [
-            col for col in ("ALT", "ILEN") if variants[col].dtype == pl.List
-        ]
-        variants = variants.with_columns(pl.col(is_list_type).list.first())
+        variants = _canonicalize_variant_table(variants)
 
         info = {
             k: variants[k].to_numpy()
@@ -152,20 +183,9 @@ class _Variants:
             and (info_fields is None or k in info_fields)
         }
 
-        ref = (
-            RaggedAlleles.from_polars(variants["REF"])
-            if "REF" in variants.schema
-            else None
-        )
+        start, ilen, ref, alt = _variant_arrays_from_table(variants, one_based)
 
-        return cls(
-            path,
-            variants["POS"].to_numpy() - int(one_based),
-            variants["ILEN"].to_numpy(),
-            ref,
-            RaggedAlleles.from_polars(variants["ALT"]),
-            info,
-        )
+        return cls(path, start, ilen, ref, alt, info)
 
     def __len__(self) -> int:
         return len(self.start)
@@ -1058,7 +1078,11 @@ class Svar1Haps(Haps[_H]):
                 )
             from ._flat_variants import get_variants_flat
 
-            out = get_variants_flat(self, idx)
+            # `regions` is the SAME array the direct dispatch in `_get_haps`
+            # passes; without it `get_variants_flat` skips the #202 clip on its
+            # own `regions is None` guard, so a tracks-active query returned
+            # variants a tracks-off query over the same cell clipped out (#314).
+            out = get_variants_flat(self, idx, regions)
         else:
             assert_never(self.kind)
 

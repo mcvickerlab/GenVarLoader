@@ -150,10 +150,14 @@ All commands require the `pixi` package manager. Use `pixi run -e dev <task>` fo
 # Generate test data (required before first test run)
 pixi run -e dev gen
 
-# Run all tests (pytest + cargo) — runs the WHOLE tree (tests/dataset/, tests/unit/, etc.)
+# Run the default (fast) tier: pytest in parallel (-n auto, capped at min(8, cores); --dist loadgroup) + cargo.
+# Covers the WHOLE tree (tests/dataset/, tests/unit/, etc.) but deselects `slow` tests.
 pixi run -e dev test
 
-# Run a single pytest test
+# Run the slow tier only (also run in CI)
+pixi run -e dev test-slow
+
+# Run a single pytest test — bare pytest is SERIAL (no xdist), best for debugging
 pixi run -e dev pytest tests/dataset/test_dataset.py::test_name -v
 
 # Run a directory's tests (cover BOTH dataset and unit when changing shared code)
@@ -169,6 +173,8 @@ pixi run -e docs doc
 ```
 
 The build system uses Maturin (Rust + Python).
+
+**Test parallelism and the `slow` marker.** `pyproject.toml` sets `addopts = "-m 'not slow'"`, so every pytest invocation deselects `@pytest.mark.slow` tests. A `-m` on the command line replaces it (last wins): `pytest -m slow` runs only the slow tier, `pytest -m ""` runs everything. Parallelism is NOT in `addopts`; the pixi `test`/`test-slow` tasks pass `-n auto --dist loadgroup`, and `tests/conftest.py`'s `pytest_xdist_auto_num_workers` caps `auto` at min(8, usable cores). Without that cap xdist's `auto` starts one worker per core, and every gvl process sizes its rayon/numba/BLAS pools to all visible cores, so a big (often shared) host thrashes; a fixed `-n 8` instead oversubscribes 4-vCPU CI runners. Don't pass a larger fixed `-n`. Under xdist, `tests/conftest.py` caps each worker's threads (`GVL_NUM_THREADS`, `NUMBA_NUM_THREADS`, `OMP_/OPENBLAS_/MKL_NUM_THREADS`) to `max(4, usable_cores // n_workers)` via `setdefault`, so a launch-line value wins. The floor of 4 is needed by `test_super_batch_engages_multiple_cores`. Use `@pytest.mark.xdist_group("name")` to pin tests that must share a worker.
 
 **IMPORTANT — rebuild Rust before testing Rust changes:** `pixi run -e dev pytest` (and `pixi run -e dev test`) do **not** rebuild the Rust extension. After editing anything in `src/`, run `pixi run -e dev maturin develop --release` first, or pytest silently imports the *stale* compiled extension — parity/integration tests then pass or fail against the old binary, not your change. (`cargo test`/`cargo-test` compile from source and are unaffected; this only bites the Python tests that import the extension.)
 
@@ -256,6 +262,14 @@ python -c "import re,genvarloader as g; api=open('docs/source/api.md').read(); p
 
 The auto-generated `docs/source/changelog.md` (built from commit messages via `changelog.md.j2`) does **not** count as documentation — never treat a changelog entry as a substitute for prose docs. This gate complements the skill-maintenance rule above: public-API changes must update the skill, and any user-facing change must also keep the prose docs true.
 
+## Roadmaps
+
+Active roadmaps live in `docs/roadmaps/`. **Any task covered by an active roadmap must read it before starting and update it as part of the work** — tick completed tasks, set the status marker (⬜/🚧/✅), and add spec/plan/PR pointers. Keep each roadmap brief: high-level summary + task list only, pushing detail into linked specs/plans/PRs.
+
+- **`docs/roadmaps/streaming-dataset.md`** — the write-free, Rust-first streaming `StreamingDataset` effort (async double-buffered variant streaming). Read + update it for any work on that feature or its Rust engine.
+
+The Rust-migration roadmap was retired once that effort completed (commit `8f9d3c99`), and its file was removed rather than archived. It stays reachable in the repository's history as the reference for the **byte-identical parity contract** and the strangler-fig migration conventions that new Rust work still follows.
+
 ## Streaming dataset work
 
 All work on the write-free `StreamingDataset` effort (anything touching `python/genvarloader/_dataset/_streaming.py`, `src/stream/`, the SVAR1/SVAR2/VCF/PGEN `StreamBackend` path, or the StreamingDataset double-buffer engine) is coordinated through the **StreamingDataset** GitHub Project (`mcvickerlab/GenVarLoader`). Before starting streaming work:
@@ -265,13 +279,19 @@ All work on the write-free `StreamingDataset` effort (anything touching `python/
 - **Check the project board first** — it is the source of truth for what is in flight, sequencing (waves), and status. Don't start a piece of streaming work without a tracking issue on the board.
 - **File streaming issues with a `streaming:` title prefix and add them to the StreamingDataset project** (in addition to a `type:` label). Split-out and follow-up issues (e.g. deferred sub-tasks, bugs found in review) go on the board too, cross-linked to their parent.
 - **Target the long-lived `streaming` integration branch, not `main`.** Streaming PRs merge into `streaming` (keep the "Closes/relates to #…" references accurate and add the PR to the project). `streaming` accumulates the effort and merges into `main` as one integrated PR at milestone boundaries; periodically merge `main` into `streaming` to keep divergence small. This keeps `main`'s PR queue to a single streaming-facing PR instead of a deep stack.
+- **SVAR1 (`.svar`) and SVAR2 (`.svar2`) are in maintenance mode** (bug fixes only; no new features, parity extensions or perf work). `.svar3` is the primary format: new capabilities target `.svar3`, VCF/PGEN, and format-agnostic code.
 - `docs/roadmaps/streaming-dataset.md` holds the technical sequencing (plans/specs tables); the project board holds live status. Keep the two in sync — when a roadmap task splits or its status changes, reflect it on the board and vice versa.
 
 ## Development Notes
 
+- **genoray crates are git dependencies — never wait on a release.** `genoray_core` and
+  `svar2-codec` are pulled from GitHub pinned to a `rev` (see `Cargo.toml`); genoray is not
+  published to crates.io. **An unreleased/unpublished genoray API is never a blocker** — to use
+  new genoray code, bump the `rev`. Both crates must share the same rev (one clone, one repo).
+  Do not describe genoray work as gated on a "genoray release".
 - **Pixi environments**: Use `-e dev` for development, `-e docs` for documentation, `-e py310`/`py311`/`py312`/`py313` for Python version testing. Platform is linux-64.
 - **Ruff config**: E501 (line length) is ignored.
 - **Docstrings**: Google style, enforced by ruff's pydocstyle rules (`[tool.ruff] lint.pydocstyle.convention = "google"`) on `python/genvarloader/` only. The `D1xx` missing-docstring rules are off — style is enforced on docstrings that exist, not their presence. New/edited docstrings in the package must be Google-style (`Args:`/`Returns:`/`Raises:` with colons, no NumPy `----` underlines). Sphinx renders them via napoleon (`napoleon_google_docstring = True`). Run `python scripts/docstring_style.py --check python/genvarloader` to verify no NumPy/mixed docstrings remain.
 - **Pyrefly**: Configured permissively; type annotations follow patterns in `_types.py`.
 - **Conventional commits**: Project uses commitizen for versioning.
-- **Test markers**: `@pytest.mark.slow` for slow tests (excluded by default).
+- **Test markers**: `@pytest.mark.slow` for slow tests (deselected by default via `addopts`; run with `pixi run -e dev test-slow`).

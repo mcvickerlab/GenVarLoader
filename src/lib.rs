@@ -5,8 +5,11 @@ pub mod intervals;
 pub mod pool;
 pub mod ragged;
 pub mod reconstruct;
+pub mod record_stream;
 pub mod reference;
 pub mod reverse;
+pub mod stream;
+pub mod svar1;
 pub mod svar2;
 pub mod svar3;
 pub mod tables;
@@ -24,6 +27,11 @@ fn genvarloader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bigwig_write_track, m)?)?;
     m.add_class::<tables::RustTable>()?;
     m.add_class::<svar2::store::Svar2Store>()?;
+    m.add_class::<svar2::store::Svar2ReconBuf>()?;
+    m.add_class::<svar1::store::Svar1Store>()?;
+    m.add_class::<ffi::stream_engine::Svar1StreamEngine>()?;
+    m.add_class::<ffi::svar2_stream_engine::Svar2StreamEngine>()?;
+    m.add_class::<record_stream::engine::RecordStreamEngine>()?;
     m.add_class::<svar3::store::Svar3Store>()?;
     m.add_function(wrap_pyfunction!(svar3::extend::svar3_fetch_ends, m)?)?;
     m.add_function(wrap_pyfunction!(svar3::extend::svar3_fetch_ends_rows, m)?)?;
@@ -32,7 +40,10 @@ fn genvarloader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ffi::realign_tracks_from_svar3, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::svar3_variants, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::svar3_variant_sizes, m)?)?;
-    m.add_function(wrap_pyfunction!(ffi::reconstruct_haplotypes_spliced_from_svar3, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        ffi::reconstruct_haplotypes_spliced_from_svar3,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(ffi::plan_svar3_haplotype_segments, m)?)?;
     m.add_function(wrap_pyfunction!(ragged::ragged_to_padded, m)?)?;
     m.add_function(wrap_pyfunction!(ragged::ragged_reverse_complement, m)?)?;
@@ -60,6 +71,19 @@ fn genvarloader(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(ffi::reconstruct_haplotypes_fused, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar1_read_window, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar1_generate_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar2_read_window, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar2_reconstruct_super_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar2_fill_super_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar1_prefetch_runs, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar1_csr_entries_touched, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::transpose_word_reads, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::transpose_word_reads_reset, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::pgen_variants_decoded, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::pgen_variants_decoded_reset, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::vcf_sample_resolutions, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::vcf_sample_resolutions_reset, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::reconstruct_haplotypes_from_svar2, m)?)?;
     m.add_function(wrap_pyfunction!(
         ffi::reconstruct_haplotypes_from_svar2_readbound,

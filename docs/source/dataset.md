@@ -263,6 +263,405 @@ haplotype's alleles concatenated into one `bytes`, which misaligns against
 See the `genvarloader` skill's `.svar2` `var_fields` section for the field-provenance and
 dummy-fill details.
 
+## Skipping `gvl.write()` entirely: `StreamingDataset`
+
+Everything above describes [`Dataset`](api.md#genvarloader.Dataset), which reads from an on-disk
+directory produced by [`gvl.write()`](api.md#genvarloader.write). [`gvl.StreamingDataset`](api.md#genvarloader.StreamingDataset)
+skips that step: it reconstructs haplotype batches directly from a live variant source, with no
+`gvl.write()` call and no `.gvl` directory on disk. `variants=` accepts a `.svar`
+(SparseVar/SVAR1) store, a VCF/BCF path (`.vcf`, `.vcf.gz`/`.vcf.bgz`, `.bcf`; indexed, normalized the same
+way `gvl.write` requires — see [write.md](write.md)), or a PGEN file-set (`.pgen` with sibling
+`.pvar`/`.psam`, same trio `gvl.write` expects; **biallelic only**). All three read paths go through
+a shared Rust `RecordStreamEngine`, with VCF/BCF decoded window-by-window via genoray's Rust
+`VcfRecordSource → ChunkAssembler → DenseChunk` pipeline and PGEN via `PgenRecordSource →
+ChunkAssembler → DenseChunk`. **Streaming VCF/BCF makes htslib a hard runtime
+requirement** (statically linked into gvl's wheel via genoray's `conversion` feature; no separate
+install step).
+
+`StreamingDataset` also accepts `tracks=`, mirroring `gvl.write`'s `IntervalTrack |
+Sequence[IntervalTrack]` (a [`BigWigs`](api.md#genvarloader.BigWigs) or
+[`Table`](api.md#genvarloader.Table), or a sequence of them) — see "Interval track streaming
+(`tracks=`)" below. At least one of `variants=`/`tracks=` is required; `tracks=` alone builds a
+tracks-only dataset with no `reference` and no ploidy axis.
+
+For the VCF/BCF path, that normalization requirement is **not enforced**: genoray's
+`ChunkAssembler` applies atomization (biallelic split) automatically on read, but does not
+perform left-alignment or REF/FASTA check-ref, and does not validate the input at all —
+un-normalized or non-left-aligned records are silently accepted (no error) and will break
+byte-identical parity. Pre-normalize with `bcftools norm` as described in [write.md](write.md)
+before streaming. The `.svar` path is unaffected — it reads from a store validated at build time.
+
+The PGEN path is the opposite case: **multiallelic PGEN is validated and rejected**, loudly, at
+construction time (before any genotype decode) — `PgenWindowFiller` requires biallelic (split)
+input because it omits pgenlib's `allele_idx_offsets`, which is only correct for biallelic data.
+Build a PGEN file-set with `bcftools norm` (as `gvl.write` requires) followed by
+`plink2 --make-pgen`; a multiallelic ALT anywhere in the `.pvar` raises immediately rather than
+silently misdecoding genotypes.
+
+```python
+sds = gvl.StreamingDataset(
+    "rois.bed", reference="ref.fa", variants="normed.svar", max_mem="512MB"
+).with_seqs("haplotypes")
+# or: variants="normed.vcf.gz" / "normed.bcf" -- reads VCF/BCF directly, no .svar needed
+# or: variants="normed.pgen" -- reads a plink2 file-set directly (biallelic only)
+
+for data, region_idxs, sample_idxs in sds.to_iter(batch_size=32):
+    ...  # data: Ragged[S1], shape (batch, ploidy, ~length)
+```
+
+`to_iter` is the one iteration entry point; `to_torch_dataset()` and `to_dataloader()`
+are thin wrappers over it. There is no `__iter__` and no random access — `sds[r, s]`
+raises `TypeError`, because iteration order is fixed by the data layout.
+
+Peak memory is **independent of cohort size**. `max_mem` (default `"512MB"`, an int
+byte count or a size string like `"1g"`/`"2GiB"`) bounds the read-window's offsets
+buffer, which `StreamingDataset` derives into a region/sample chunking of the window
+so it never grows with the number of samples. Separately, `to_iter`'s `batch_size`
+bounds the per-batch haplotype *output* -- each window is read once, then generated
+one `batch_size` slice at a time, so output is never materialized for a whole window
+at once. Together, peak memory is bounded by `max_mem` (offsets) + `batch_size`
+(output), regardless of how many samples or regions the dataset has.
+
+Haplotype (and `with_seqs("annotated")`/`with_seqs("variants")`) output is byte-identical to
+`gvl.write(...)` followed by `Dataset.open(...)[r, s]` (at `jitter=0`), on the SVAR1, VCF, and
+PGEN backends (`with_seqs("variants")` is not yet wired for `.svar2`). It trades that write step for a slower per-epoch read,
+since every window re-reads the live store instead of hitting a pre-indexed dataset — prefer a
+written `Dataset` for repeated-epoch training, and `StreamingDataset` for one-shot/inference work
+or when you'd rather not pay for the write.
+
+A `.svar3` store is streamed too (`variants="cohort.svar3"`, reference required): each batch queries the store through the same reconstructor as `gvl.Dataset.from_svar3`, so haplotypes (ragged and `with_len(int)`), `with_seqs("variants")` (incl. `var_fields`), `with_seqs("variant-windows", opt)`, read-time `jitter` and haplotype-realigned `tracks=` (ragged, `with_len` and read-time `jitter`; `with_seqs("haplotypes")` only; the same `with_len` tail caveat as the other backends applies) are byte-identical to `from_svar3` / `gvl.write` + `Dataset.open` (run oracles with `rc_neg=False`: streaming never reverse-complements). Nothing is resident per window, so peak memory is set by `batch_size`, independent of cohort size. `with_seqs("annotated")` and `min_af`/`max_af` raise `ValueError` exactly as on a written `.svar3` dataset. Cold (compressed) `.svar3` stores need a genvarloader built against a genoray release that includes the cold tier (genoray#239); until then opening one raises an `OSError` that says so and suggests `SparseVar3.decompress()`.
+
+**Parallelism lives inside Rust, not in worker processes.** For a `.svar2` source, each
+read window's haplotypes are reconstructed in coarse *super-batches* dispatched across
+cores by a GIL-free Rust kernel — so a single `StreamingDataset` iterator saturates the
+machine on its own. `num_workers > 0` is therefore **not** the scaling path (and
+`to_dataloader(num_workers>0)` raises): sharding across worker processes would only add
+per-worker RAM, IPC, and idle-core overhead on top of work Rust already parallelizes. The
+super-batch is `max_mem`-bounded, so this costs no extra peak memory, and iteration order
+stays fixed regardless of core count — the `(region_idxs, sample_idxs)` that ride along
+with each batch identify every row.
+
+### Output-mode breadth: `with_len`, jitter, `with_seqs("annotated")`, `with_seqs("variants")`, `with_seqs("variant-windows")`
+
+`StreamingDataset` supports the following read-time knobs (issue
+[#277](https://github.com/mcvickerlab/GenVarLoader/issues/277)), mirroring the same-named
+`Dataset` methods. These Wave A knobs are wired for the **SVAR1, VCF, and PGEN** backends;
+the `.svar2` backend does not yet support them (see the `.svar2` note below):
+
+- **`with_len(length: int | "ragged")`** — `"ragged"` (the default) yields each hap's actual
+  length; a positive `int` yields exactly that many bases per hap. Unlike `Dataset.with_len`,
+  `"variable"` is **not** accepted — `to_iter` always yields `Ragged` (there is no `ArrayDataset`
+  analog for a streaming source), so pad the ragged output yourself if you need a dense array.
+  Fixed-length output is byte-identical to `Dataset.with_len(L)` at `jitter=0`.
+- **`with_settings(*, jitter=, rng=, deterministic=)`** — mirrors the relevant subset of
+  `Dataset.with_settings` (same parameter names, note `rng` rather than `seed`). `jitter` is a
+  non-negative int: each region's read window is translated by an offset drawn from
+  `Uniform[-jitter, jitter]` (window size unchanged), clamped so the translated start stays
+  `>= 0` (the translated end may run past the contig end, N-padded). `rng` (a seed int or
+  `numpy.random.Generator`) seeds those draws — one `Generator` is created per `to_iter()` call
+  and drawn from once per region in sweep order, so a fixed `rng` reproduces the same translated
+  windows across calls and runs. **`jitter>0` is a reproducible, rng-seeded *augmentation* — not
+  byte-parity** with a written `Dataset`; only `jitter=0` (the default) is parity-gated.
+  `jitter>0` currently requires the default engine prefetch mode (combining it with `readahead`
+  raises). `deterministic` is reserved for per-hap within-window sub-shifts on fixed-length
+  output; that path is a **documented Wave A deferral** (needs a Rust engine API addition) and
+  currently has no observable effect.
+- **`with_seqs("haplotypes" | "annotated")`** — `"annotated"` returns `RaggedAnnotatedHaps`
+  (haplotypes plus per-position `var_idxs`/`ref_coords`), byte-identical to
+  `Dataset.with_seqs("annotated")` at `jitter=0`. `var_idxs` are
+  dataset-global on every backend (SVAR1, PGEN, VCF), including narrowed/partial-prefix windows
+  and windows after the first contig in a multi-contig sweep (issue
+  [#305](https://github.com/mcvickerlab/GenVarLoader/issues/305)). For a VCF source the global
+  ids come from the `.gvi` index (built on first use, as `gvl.write` does) plus a one-time scan
+  of each contig the first time a window touches it.
+- **`with_seqs("variants")`** (Wave B PR-B1, issue
+  [#304](https://github.com/mcvickerlab/GenVarLoader/issues/304)) — returns `RaggedVariants`
+  with the default field set (`alt`, `start`, `ilen`), the same defaults as the written
+  `Dataset.with_seqs("variants")`. Variants are clipped to each region's read window (matching
+  the written path's region-overlap clip), and output is byte-identical to
+  `Dataset.open(...).with_seqs("variants")[r, s]` at `jitter=0`. Streamed variant records carry
+  no dataset-global variant id (unlike `AnnotatedHaps.var_idxs`) — each `RaggedVariants` entry is
+  self-contained. `min_af`/`max_af` filtering (Wave B PR-B2, below) is wired for this output
+  kind; non-default `var_fields` (Wave B PR-B3a, below) selects which extra fields ride along.
+- **`with_seqs("variant-windows", opt)`** (Wave B PR-B4, issue
+  [#304](https://github.com/mcvickerlab/GenVarLoader/issues/304)) — requires an `opt`
+  ([`VarWindowOpt`](api.md#genvarloader.VarWindowOpt)), same as the written path.
+  Unlike the written path's `Dataset.with_seqs("variant-windows", opt)[r, s]`, which returns a
+  [`FlatVariantWindows`](api.md#genvarloader.FlatVariantWindows), `StreamingDataset` yields a
+  plain `dict[str, Ragged]` per batch: keys `start`/`ilen` (one ragged axis, shape
+  `(batch, ploidy, ~variants)`) plus whichever of `ref_window`/`alt_window` (`opt.ref`/`opt.alt
+  == "window"`) or `ref`/`alt` (`== "allele"`) the options selected — those token buffers carry
+  a SECOND ragged axis (`(batch, ploidy, ~variants, ~window_len)`, since window/allele length
+  varies per variant). Token dtype (`uint8` or `int32`, from `build_token_lut`) is preserved
+  exactly. Byte-identical to `Dataset.open(...).with_output_format("flat")
+  .with_seqs("variant-windows", opt)[r, s].to_ragged()` at `jitter=0`, on the SVAR1, VCF, and
+  PGEN backends (`.svar2` raises `NotImplementedError` immediately, at `with_seqs` config time).
+`var_fields` ride-alongs **are** supported here as of issue
+  [#328](https://github.com/mcvickerlab/GenVarLoader/issues/328) — `with_settings(var_fields=[...])` adds the same scalar columns it adds to
+  `"variants"` output (and drops `ilen` when it isn't requested), matching the written
+  `FlatVariantWindows.fields` exactly. **Still not combinable with `min_af`/`max_af`,
+  `unphased_union`, or `dummy_variant`**: AF filtering raises `NotImplementedError` for any
+  output kind but `"variants"`, and `StreamingDataset.with_settings` has no
+  `unphased_union`/`dummy_variant` parameter at all (unlike `Dataset.with_settings`, which
+  supports both for `"variant-windows"` output) — passing either raises a plain `TypeError`
+  (unexpected keyword argument), not a documented `NotImplementedError` guard.
+
+`"reference"` output remains **not yet implemented** for `StreamingDataset` — a later Wave B
+follow-up (issue [#304](https://github.com/mcvickerlab/GenVarLoader/issues/304)); `with_seqs`
+raises `NotImplementedError` for `"reference"`.
+
+#### Variant fields on streaming output (`var_fields`, Wave B PR-B3a)
+
+`StreamingDataset.with_settings(var_fields=[...])` (issue
+[#304](https://github.com/mcvickerlab/GenVarLoader/issues/304)) selects which per-variant fields
+ride along on the two **variant** output kinds — `with_seqs("variants")` and, as of issue
+[#328](https://github.com/mcvickerlab/GenVarLoader/issues/328), `with_seqs("variant-windows", opt)` — mirroring
+`Dataset.with_settings(var_fields=...)` (see "Variant fields (`var_fields`)" above). Combining
+`var_fields` with a haplotype or annotated output kind raises `NotImplementedError` (the written
+path silently ignores it there; streaming fails fast). In window mode the ride-alongs join the
+dict alongside `start`/`ilen` and the token buffers, exactly as they join
+`FlatVariantWindows.fields` on the written path; `alt`/`ref` are **not** added as scalar columns
+there, because in window mode those names denote token buffers selected by `VarWindowOpt`. The
+requestable set is **backend-derived**, not read from an on-disk schema, since there is no
+written artifact:
+
+| Backend | `available_var_fields` |
+|---|---|
+| SVAR1 (`.svar`) | `alt`, `ilen`, `start`, every numeric index column except `POS`/`ILEN` (e.g. `AF`), `ref`, `dosage` (iff the store has a cached `dosages.npy`), every genoray custom Number=G FORMAT column the store carries |
+| VCF/BCF | `alt`, `ilen`, `start`, every numeric INFO field the live header declares, `ref` |
+| PGEN | `alt`, `ilen`, `start`, `ref` (a PGEN record stream has no INFO path) |
+
+**`dosage` and custom per-call FORMAT fields are SVAR1-only**, on both the streaming and written
+paths: `gvl.write()` never persists per-call dosage for a VCF/PGEN source, so a *written* dataset
+built from one can't serve `dosage` either — streaming declines it with the same `ValueError`
+(`"not available"`) a VCF/PGEN-backed `Dataset.with_settings(var_fields=[..., "dosage"])` raises.
+
+Field names that collide with the underlying FFI dict's fixed keys (`alt`, `alt_offsets`, `start`,
+`ilen`, `offsets`, `ref`, `ref_offsets`, and the window-mode token buffers `ref_window`,
+`ref_window_offsets`, `alt_window`, `alt_window_offsets`) are never advertised — a same-named
+source column simply cannot be requested via `var_fields`. The exclusion is uniform across output
+kinds rather than conditional on `with_seqs`/`VarWindowOpt`: `available_var_fields` is a
+construction-time property, and a field requestable only under some later configuration would be
+a worse API than one that is uniformly unavailable.
+
+`available_var_fields` is not always fully **servable**: `StreamingDataset.servable_var_fields`
+narrows it to fields the streaming engine can actually gather today. On SVAR1, a numeric INDEX
+column like `AF` is advertised (it is a real on-disk numeric column) but not yet servable — the
+Rust engine doesn't gather arbitrary SVAR1 index columns yet (deferred follow-up work); requesting
+it via `with_settings(var_fields=[..., "AF"])` raises `NotImplementedError` immediately, rather
+than failing later at iterate time. `dosage` and custom per-call FORMAT fields ARE servable (Wave B
+PR-B3b) — they live parallel to the store's sparse genotype CSR, so the Rust engine gathers them
+the same way it gathers genotypes, by CSR position rather than variant id, and the field's
+registered dtype is preserved **exactly** (not coerced) for `float32`/`int32`/`int16` — the three
+dtypes genoray custom FORMAT fields use today — matching the written path byte-for-byte. On
+VCF/BCF, every advertised field is servable (`servable_var_fields == available_var_fields`) — the
+Rust `VcfWindowFiller` wires every declared numeric INFO field through directly.
+
+`StreamingDataset.active_var_fields` reports the currently-configured list — the requested
+`var_fields`, or the builtin default `["alt", "ilen", "start"]` when never set (reproduced
+byte-for-byte so unconfigured streaming output matches `with_seqs("variants")`'s pre-`var_fields`
+behavior).
+
+```{caution}
+For a VCF/BCF source, streaming's `available_var_fields` can be a **strict superset** of the
+written path's: `gvl.write()` only ever persists one numeric INFO column into a written dataset's
+queryable schema (`AF`, when the header declares it — see the AF-filtering section below). Any
+*other* declared numeric INFO field (e.g. an `Integer DP`) is something streaming can serve live,
+but the written path cannot expose at all (it stays buried in a nested `INFO` struct column that
+the written-path schema scan never surfaces as a top-level field) — requesting it via
+`Dataset.with_settings(var_fields=[..., "DP"])` raises `ValueError: Missing variant fields: ['DP']`.
+This is a permanent asymmetry between the two paths for VCF/BCF sources, not a bug.
+```
+
+#### Allele-frequency filtering (`min_af`/`max_af`, Wave B PR-B2)
+
+`StreamingDataset.with_settings(min_af=, max_af=)` (issue
+[#317](https://github.com/mcvickerlab/GenVarLoader/issues/317)) mirrors
+`Dataset.with_settings(min_af=, max_af=)`: inclusive AF bounds applied as a per-variant filter,
+supported **only** for `with_seqs("variants")` output — combining `min_af`/`max_af` with any
+other output kind (`"haplotypes"`, `"annotated"`, `"reference"`, `"variant-windows"`) raises
+`NotImplementedError`, matching the written path. Where the AF comes from depends on the backend:
+
+| Backend | AF source | If unavailable |
+|---|---|---|
+| SVAR (`.svar`) | The `.svar` index, after running `SparseVar.cache_afs()` on the store | `RuntimeError` |
+| VCF/BCF | The VCF/BCF `INFO/AF` header field, read live per window | `RuntimeError` |
+| PGEN | Not supported — a PGEN record stream carries no INFO | `RuntimeError` (always) |
+
+When AF filtering is requested but unavailable (an uncached `.svar` store, a VCF/BCF with no
+`INFO/AF` field, or any PGEN source), streaming raises the **same** `RuntimeError` message as the
+written path ("Either this dataset is not backed by an SVAR file, or the SVAR file has not had
+AFs cached yet..."), so the guard behaves identically on both sides.
+
+**VCF/BCF AF now also flows into the written path.** `gvl.write()` caches an `AF` column into the
+written `.gvi` index whenever the source VCF/BCF header declares `INFO/AF` (see
+[write.md](write.md)), so a written `Dataset` opened from that same VCF/BCF can AF-filter it too
+— streaming and written agree by construction, since both read the same `INFO/AF` field.
+AF-less VCFs/BCFs are unaffected on both sides.
+
+```{caution}
+This VCF/BCF streaming⟺written AF agreement assumes a **single `AF` value per (bi-allelic)
+record** — normalize with `bcftools norm -m -any` before writing. If a record's `INFO/AF` carries
+multiple values (an ambiguous ALT→AF mapping, e.g. a `Number=.` `AF` left un-subset after a
+`bcftools norm -m` split), the two paths diverge: `gvl.write()` **declines** to cache AF (written
+filtering then raises the guard), while streaming reads AF **live** and resolves it to the first
+value — so streaming may filter where the written path raises. Normalize so each record carries a
+single per-ALT `AF` to keep the two byte-identical.
+```
+
+The **`.svar2` backend** does not yet support these knobs. It is currently
+**`with_seqs("haplotypes")`-only, `jitter=0`, ragged output only**; combining a `.svar2` source
+with `jitter>0`, `with_len(<int>)`, `with_seqs("annotated")`, or `with_seqs("variants")` raises
+`NotImplementedError` (SVAR2 support is a known follow-up).
+
+### Interval track streaming (`tracks=`)
+
+`StreamingDataset(..., tracks=...)` reads `BigWigs`/`Table` interval data directly, the same way
+it reads variants — no `gvl.write()` step. `tracks=` accepts an `IntervalTrack` (a
+[`BigWigs`](api.md#genvarloader.BigWigs) or [`Table`](api.md#genvarloader.Table)) or a sequence
+of them, exactly like `gvl.write`'s `tracks=`. Passing `tracks=` alone (no `variants=`) builds a
+tracks-only dataset — `reference` is not needed, there is no ploidy axis, and `with_seqs` raises;
+passing it alongside `variants=` attaches both sources to the same dataset.
+
+```python
+sds = gvl.StreamingDataset(
+    "rois.bed", tracks=gvl.BigWigs.from_table("signal", "bw_table.tsv")
+)  # tracks-only: no reference, no variants=
+
+for tracks, region_idxs, sample_idxs in sds.to_iter(batch_size=32):
+    ...  # tracks: Ragged[f32], shape (batch, n_tracks, ~length)
+```
+
+The track axis is ordered by track **name** (lexicographic sort), never by `tracks=` argument
+order — this matches the written path's sorted `available_tracks`. Annotation tracks
+(`annot_tracks=`, below) come after all per-sample tracks, name-sorted among themselves. The axis is **never
+squeezed**: even a single track yields a length-1 axis, so shapes are always rank-4 (with a
+ploidy axis) or rank-3 (without one), never rank-3/rank-2 for the one-track case.
+
+**Annotation tracks (`annot_tracks=`).** `StreamingDataset(..., annot_tracks={name: source})`
+streams the sample-independent tracks `gvl.write(annot_tracks=...)` stores in `annot_intervals/`.
+`source` is a bigWig path, a BED-like path, or a BED-like frame
+(`chrom, chromStart, chromEnd, score`; `score` defaults to 1 if absent, e.g. a 4-column BED). Each region's annotation intervals are read once and
+shared by every sample, then re-aligned to haplotypes like any per-sample track; the output is
+byte-identical to a written dataset built with the same `annot_tracks`. It composes with
+`variants=` and/or `tracks=`; names must be unique across `tracks=` and `annot_tracks=`.
+`annot_tracks=` alone raises `NotImplementedError` — with no per-sample source there is no
+sample axis to stream over.
+
+Output shape depends on whether the tracks are re-aligned to haplotype coordinates
+(`realign_tracks`, default `True`, same meaning as `Dataset.with_settings(realign_tracks=)`):
+
+| Case | Shape |
+|---|---|
+| No variant source, or `realign_tracks=False` | `(batch, n_tracks, ~length)` |
+| Variant source + `realign_tracks=True` (default) | `(batch, n_tracks, ploidy, ~length)` |
+
+````{important}
+**With a variant source AND tracks, `to_iter()` yields a `(haplotypes, tracks)` pair**, the same
+2-tuple (and the same order) a written `gvl.Dataset[r, s]` returns when both are configured.
+Tracks-only datasets (no `variants=`) yield the tracks alone — again matching the written path,
+which returns tracks alone when no sequences are active.
+
+```python
+sds = gvl.StreamingDataset("rois.bed", reference="ref.fa", variants="cohort.svar",
+                           tracks=gvl.BigWigs.from_table("signal", "bw_table.tsv"))
+
+for (haps, tracks), region_idxs, sample_idxs in sds.to_iter(batch_size=32):
+    ...  # haps:   Ragged[S1],  shape (batch, ploidy, ~length)
+    ...  # tracks: Ragged[f32], shape (batch, n_tracks, ploidy, ~length)
+```
+````
+
+**Mixed variants + tracks is supported on every variant backend**: `.svar` (SVAR1), `.svar2`
+(SVAR2), VCF/BCF and PGEN. Tracks alone (no `variants=`) work on every backend combination too,
+since there is nothing to re-align against.
+
+`with_seqs` combined with tracks only wires the default `"haplotypes"` kind; the written path
+supports more, and streaming's gaps raise rather than silently degrade:
+
+| `with_seqs(...)` + tracks | Written `Dataset` | `StreamingDataset` |
+|---|---|---|
+| `"variant-windows"`, `realign_tracks=True` | `ValueError` (windows are reference-oriented; re-alignment is refused) | same `ValueError` |
+| `"variant-windows"`, `realign_tracks=False` | supported | `NotImplementedError` (not yet wired) |
+| `"variants"` (either `realign_tracks`) | supported | `NotImplementedError` (not yet wired) |
+| `"annotated"` (either `realign_tracks`) | supported | `NotImplementedError` (not yet wired) |
+
+Two new methods configure track output, both mirroring their `Dataset` namesakes:
+
+- **`with_settings(realign_tracks=...)`** — `True` (default) re-aligns tracks to haplotype
+  coordinates (needs a variant source); `False` keeps reference coordinates and drops the ploidy
+  axis. Only meaningful when `tracks=` was given.
+- **`with_insertion_fill(fill)`** — sets the per-track insertion-fill strategy used while
+  re-aligning (a single `InsertionFill` for every track, or a `dict[str, InsertionFill]` keyed by
+  track name). Raises `ValueError` if the dataset has no tracks, or if `realign_tracks=False` (the
+  setting would have no effect) — same guard as `Dataset.with_insertion_fill`.
+
+  `FlankSample` caveat: its RNG mixes `base_seed` with the batch-local query index, so output is
+  reproducible for a fixed batching configuration but **not** across different `batch_size`
+  values (nor equal to single-cell `ds[r, s]`, which is always query index 0). This applies to
+  every batched path, written or streaming.
+
+**`iteration_order`** (`"auto" | "regions" | "samples"`, constructor arg) picks region-major vs
+sample-major sweeps. `"auto"` resolves at construction from the source mix:
+
+| Sources | `"auto"` resolves to | Why |
+|---|---|---|
+| variants only | `"regions"` | Variant stores are position-major; a region window is one contiguous span |
+| tracks only | `"samples"` | `BigWigs` holds one file per sample; sample-major walks a single file front-to-back |
+| variants + tracks | `"regions"` | Favours the variant axis — **deliberately non-optimal for the track axis** |
+
+For a mixed variants + tracks dataset, `"auto"` therefore optimises the variant side at the track
+side's expense. If track reads dominate your wall-clock, pass `iteration_order="samples"`
+explicitly — that is the intended escape hatch, not a workaround.
+
+Either way it is a **no-op unless `max_mem` forces the sample axis to chunk** —
+below that threshold both orders visit the identical plan. The threshold depends on how many
+tracks are attached and on their interval density (each track adds 12 B per interval per cell to the `max_mem` budget, with the density sampled from a small deterministic set of regions and samples at construction; if sampling is impossible a 768 B/cell/track fallback is used and logged), so don't compute it by
+hand — check the `iteration_order_is_active` property instead:
+
+```python
+sds.iteration_order_is_active  # True iff iteration_order actually changes anything here
+```
+
+**Read-time jitter with tracks.** `with_settings(jitter=..., rng=...)` works with tracks-only
+datasets and with variants + tracks (including the default `realign_tracks=True`) on the SVAR1,
+VCF/BCF and PGEN backends. Each region's window is translated by one offset, and the track read
+(including the deletion-extension query) follows the translated window, so the output is
+byte-identical to an un-jittered stream over the same regions translated by those offsets. As with
+variants-only streaming, jitter is a per-region translation, not a per-row draw, so it does not
+reproduce a written `Dataset`'s random jitter bytes for a given `rng`. `.svar2` sources still do
+not support `jitter>0`.
+
+```{note}
+Two different knobs are called "jitter" and both bear on parity. `with_settings(jitter=...)` is
+**read-time** jitter on a `StreamingDataset`; `gvl.write(..., max_jitter=...)` is a **write-time**
+parameter of the written dataset you compare against. Satisfying one says nothing about the other
+— a streaming dataset at `jitter=0` still fails the parity gate below if its oracle was written
+with `max_jitter>0`.
+```
+
+**Parity with `extend_to_length=True` / `max_jitter>0` writes.** Ragged output, and any fixed
+`with_len(L)` that does not exceed a haplotype's natural (deletion-shrunk) length, is
+byte-identical to the written dataset whichever way it was written. There is one deliberate
+difference. When `L` exceeds a re-aligned haplotype's natural length its track tail reads
+reference past the region end. A written dataset holds real signal there only out to its *stored
+extent*, which `extend_to_length=True` (the `gvl.write` default) and `max_jitter` widen and which
+depends on every sample in the cohort; a streaming window holds a sample chunk and does no
+whole-cohort scan, so it zero-fills past the region end. With `extend_to_length=False,
+max_jitter=None` the two agree for every `L`. To compare against a written dataset at such an `L`,
+write the oracle that way. Measurements and the reasoning are in
+`docs/superpowers/specs/2026-12-18-streaming-track-extension-parity.md`. **Exception — `.svar2`
+sources:** `gvl.write` rejects `extend_to_length=False` for a `.svar2` variant source, so build a
+`.svar2` mixed oracle with the default `extend_to_length=True`; SVAR2 mixed tracks are ragged-only
+and exact against it.
+
+`StreamingDataset` is otherwise more limited than `Dataset`: it accepts `.svar`, `.svar2`, VCF/BCF,
+and PGEN (biallelic only) variant sources, and is **iterable-only** — `sds[r, s]` raises
+`TypeError`; use `sds.to_iter(...)` (or `to_dataloader(...)` for torch). `sample_idxs` index into
+`sds.samples` (lexicographically-sorted sample names, matching `gvl.write()`), not the variant
+source's native column order. See the `genvarloader` skill for the
+full list of what's not yet wired.
+
 ## GPU variant windows
 
 `"variant-windows"` output and the ride-along `flank_tokens` of flat `"variants"` output can be assembled on a GPU instead of the CPU. The CPU workers only gather the per-variant inputs (positions, indel lengths, ALT bytes, precomputed offsets) into a small, picklable `WindowPayload`; a Triton kernel then reads a 2-bit packed copy of the reference on the device and writes the tokens. Results are byte-identical to the CPU path.

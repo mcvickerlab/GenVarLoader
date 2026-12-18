@@ -10,7 +10,10 @@ scripts/
 .ruff_cache/
 .benchmarks/
 .custom_benchmarks/
-benchmarking/
+benchmarking/*
+!benchmarking/streaming/
+benchmarking/streaming/*.cache/
+benchmarking/streaming/.*cache/
 genvarloader*.tar.gz
 .nfs*
 commit_msg.txt
@@ -185,3 +188,4 @@ tests/benchmarks/profiling/*.memray.bin
 tests/benchmarks/profiling/*.flamegraph.html
 tests/benchmarks/profiling/*.perf.data
 tmp/
+.xdeps/

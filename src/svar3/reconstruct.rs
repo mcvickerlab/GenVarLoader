@@ -397,7 +397,8 @@ fn reconstruct_cells_into(
     chunks: Vec<(usize, &mut [u8])>,
 ) -> Result<(), ReconError> {
     let ploidy = haps.ncols();
-    let calls = query_cells(reader, windows, haps, &[]).map_err(|e| ReconError::Read(e.to_string()))?;
+    let calls =
+        query_cells(reader, windows, haps, &[]).map_err(|e| ReconError::Read(e.to_string()))?;
     if let (Some(k), Some(ko)) = (keep.as_ref(), keep_offsets.as_ref()) {
         for (w, &(_, n_kept)) in calls.spans.iter().enumerate() {
             let (s, e) = (ko[w], ko[w + 1]);

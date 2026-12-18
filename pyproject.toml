@@ -178,6 +178,10 @@ platform = ['manylinux', 'musllinux', 'windows', 'macos']
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+# Slow tests are deselected by default. A later ``-m`` on the command line
+# replaces this one (last wins), so ``pytest -m slow`` runs only the slow tier
+# and ``pytest -m ""`` runs everything.
+addopts = "-m 'not slow'"
 filterwarnings = [
     "ignore::DeprecationWarning:ray.*",
     "ignore::DeprecationWarning:pkg_resources.*",

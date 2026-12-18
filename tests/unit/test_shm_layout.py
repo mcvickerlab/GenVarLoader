@@ -63,8 +63,10 @@ def test_dense_cross_process():
         q = ctx.Queue()
         p = ctx.Process(target=_child_read, args=(shm.name, q))
         p.start()
-        n_inst, views = q.get(timeout=10)
-        p.join(timeout=10)
+        # Generous: a cold ``spawn`` child re-imports gvl/numpy, which takes
+        # 10+ s on a loaded CI runner. The timeout only guards against a hang.
+        n_inst, views = q.get(timeout=120)
+        p.join(timeout=30)
         assert n_inst == 5
         np.testing.assert_array_equal(views[0], arr)
     finally:

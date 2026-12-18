@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - streaming
   push:
     branches:
       - main
@@ -27,3 +28,22 @@ jobs:
           locked: false
           activate-environment: true
       - uses: j178/prek-action@v2
+
+  clippy:
+    runs-on: ubuntu-latest
+    name: "cargo fmt + clippy"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Setup pixi (provides the Rust toolchain and native deps)
+        uses: prefix-dev/setup-pixi@v0.9.5
+        with:
+          pixi-version: v0.68.1
+          cache: true
+          environments: dev
+          locked: false
+      - name: Rustfmt
+        run: pixi run -e dev cargo fmt --check
+      - name: Clippy (lib + tests, warnings are errors)
+        run: pixi run -e dev cargo clippy --all-targets --release -- -D warnings

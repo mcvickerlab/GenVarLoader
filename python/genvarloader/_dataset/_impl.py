@@ -424,8 +424,9 @@ class Dataset:
             parallel: Parallelism policy for this dataset's reads. :code:`True` forces the
                 Rust kernels multithreaded, :code:`False` forces them serial, and
                 :code:`"auto"` (default) decides per batch from the output size. An
-                explicit :code:`True`/:code:`False` overrides the ``GVL_FORCE_PARALLEL``
-                environment variable; :code:`"auto"` defers to it. Note this governs
+                explicit :code:`True`/:code:`False` overrides the deprecated ``GVL_FORCE_PARALLEL``
+                environment variable (use ``parallel=True`` instead); :code:`"auto"`
+                still defers to it for now. Note this governs
                 *whether* to parallelize, not how many threads to use -- the worker
                 count is fixed at import from ``GVL_NUM_THREADS``, because rayon reads
                 it when its global pool initializes. In a forked process, such as a
@@ -1253,8 +1254,8 @@ class Dataset:
     kernels to run multithreaded, :code:`False` forces them serial, and
     :code:`"auto"` (default) decides per batch from the output size.
 
-    An explicit :code:`True`/:code:`False` beats the ``GVL_FORCE_PARALLEL``
-    environment variable, so a script's parallelism can be determined by reading
+    An explicit :code:`True`/:code:`False` beats the deprecated ``GVL_FORCE_PARALLEL``
+    environment variable (use ``parallel=True`` instead), so a script's parallelism can be determined by reading
     the script (issue #352). :code:`"auto"` defers to the environment, so a
     dataset that never sets this behaves exactly as it did before."""
     _recipe: "WrittenRecipe | Svar3Recipe | None" = None

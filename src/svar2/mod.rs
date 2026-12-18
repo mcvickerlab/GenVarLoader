@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use svar2_codec::{decode_key, DecodedKey};
 
 pub mod store;
+pub(crate) mod window;
 
 /// Decode one uniform key into `(v_diff, allele)`, resolving long-INS via the LUT
 /// arrays. Mirrors genoray's `decode_keyref`.
@@ -210,7 +211,10 @@ pub fn split_to_flat(br: &BatchResultSplit) -> FlatChannels {
     let dense_total: usize = (0..n_q)
         .map(|q| {
             let Range { start: ss, end: se } = br.dense_snp_range[q].clone();
-            let Range { start: is_, end: ie } = br.dense_indel_range[q].clone();
+            let Range {
+                start: is_,
+                end: ie,
+            } = br.dense_indel_range[q].clone();
             (se - ss) + (ie - is_)
         })
         .sum();
@@ -220,14 +224,17 @@ pub fn split_to_flat(br: &BatchResultSplit) -> FlatChannels {
     for q in 0..n_q {
         let base = dense_pos.len() as i32;
         let Range { start: ss, end: se } = br.dense_snp_range[q].clone();
-        for j in ss..se {
-            dense_pos.push(br.dense_snp[j].position as i32);
-            dense_key.push(br.dense_snp[j].key as i32);
+        for v in &br.dense_snp[ss..se] {
+            dense_pos.push(v.position as i32);
+            dense_key.push(v.key as i32);
         }
-        let Range { start: is_, end: ie } = br.dense_indel_range[q].clone();
-        for j in is_..ie {
-            dense_pos.push(br.dense_indel[j].position as i32);
-            dense_key.push(br.dense_indel[j].key as i32);
+        let Range {
+            start: is_,
+            end: ie,
+        } = br.dense_indel_range[q].clone();
+        for v in &br.dense_indel[is_..ie] {
+            dense_pos.push(v.position as i32);
+            dense_key.push(v.key as i32);
         }
         dense_range.push(base);
         dense_range.push(dense_pos.len() as i32);
@@ -241,7 +248,10 @@ pub fn split_to_flat(br: &BatchResultSplit) -> FlatChannels {
     let total_bits: usize = (0..n_q)
         .map(|q| {
             let Range { start: ss, end: se } = br.dense_snp_range[q].clone();
-            let Range { start: is_, end: ie } = br.dense_indel_range[q].clone();
+            let Range {
+                start: is_,
+                end: ie,
+            } = br.dense_indel_range[q].clone();
             ((se - ss) + (ie - is_)) * ploidy
         })
         .sum();
@@ -260,7 +270,10 @@ pub fn split_to_flat(br: &BatchResultSplit) -> FlatChannels {
     let mut h = 0usize;
     for q in 0..n_q {
         let Range { start: ss, end: se } = br.dense_snp_range[q].clone();
-        let Range { start: is_, end: ie } = br.dense_indel_range[q].clone();
+        let Range {
+            start: is_,
+            end: ie,
+        } = br.dense_indel_range[q].clone();
         for _hap in 0..ploidy {
             let snp_base = br.dense_snp_present_off[h];
             for k in 0..(se - ss) {
@@ -392,8 +405,16 @@ pub fn decode_variants_from_split(
         );
     }
     if filter_exonic {
-        assert_eq!(region_starts.len(), n_q, "one region start is required per query");
-        assert_eq!(region_ends.len(), n_q, "one region end is required per query");
+        assert_eq!(
+            region_starts.len(),
+            n_q,
+            "one region start is required per query"
+        );
+        assert_eq!(
+            region_ends.len(),
+            n_q,
+            "one region end is required per query"
+        );
     }
 
     struct ChunkDecoded {
@@ -430,7 +451,10 @@ pub fn decode_variants_from_split(
         for h in hap_range {
             let q = h / ploidy;
             let Range { start: ss, end: se } = br.dense_snp_range[q].clone();
-            let Range { start: is_, end: ie } = br.dense_indel_range[q].clone();
+            let Range {
+                start: is_,
+                end: ie,
+            } = br.dense_indel_range[q].clone();
             let vk_lo = br.vk_off[h];
             let vk_hi = br.vk_off[h + 1];
             let snp_base = br.dense_snp_present_off[h];
@@ -448,8 +472,7 @@ pub fn decode_variants_from_split(
                 while i_sn < se && !bits_get_bit(&br.dense_snp_present, snp_base + (i_sn - ss)) {
                     i_sn += 1;
                 }
-                while i_in < ie
-                    && !bits_get_bit(&br.dense_indel_present, indel_base + (i_in - is_))
+                while i_in < ie && !bits_get_bit(&br.dense_indel_present, indel_base + (i_in - is_))
                 {
                     i_in += 1;
                 }
@@ -459,9 +482,21 @@ pub fn decode_variants_from_split(
                 if !has_vk && !has_sn && !has_in {
                     break;
                 }
-                let p_vk = if has_vk { br.vk[i_vk].position } else { u32::MAX };
-                let p_sn = if has_sn { br.dense_snp[i_sn].position } else { u32::MAX };
-                let p_in = if has_in { br.dense_indel[i_in].position } else { u32::MAX };
+                let p_vk = if has_vk {
+                    br.vk[i_vk].position
+                } else {
+                    u32::MAX
+                };
+                let p_sn = if has_sn {
+                    br.dense_snp[i_sn].position
+                } else {
+                    u32::MAX
+                };
+                let p_in = if has_in {
+                    br.dense_indel[i_in].position
+                } else {
+                    u32::MAX
+                };
                 let (p, key, chan, cidx) = if has_vk && p_vk <= p_sn && p_vk <= p_in {
                     let e = &br.vk[i_vk];
                     let out = (e.position, e.key, 0u8, i_vk);
@@ -586,20 +621,8 @@ pub fn decode_variants_from_split(
         pos.extend_from_slice(&chunk.pos);
         ilen.extend_from_slice(&chunk.ilen);
         alt_bytes.extend_from_slice(&chunk.alt_bytes);
-        str_off.extend(
-            chunk
-                .str_off
-                .into_iter()
-                .skip(1)
-                .map(|o| byte_base + o),
-        );
-        var_off.extend(
-            chunk
-                .var_off
-                .into_iter()
-                .skip(1)
-                .map(|o| var_base + o),
-        );
+        str_off.extend(chunk.str_off.into_iter().skip(1).map(|o| byte_base + o));
+        var_off.extend(chunk.var_off.into_iter().skip(1).map(|o| var_base + o));
         for (dst, src) in field_bufs.iter_mut().zip(chunk.field_bufs) {
             dst.extend_from_slice(&src);
         }
@@ -617,7 +640,122 @@ pub fn decode_variants_from_split(
     )
 }
 
+/// Fill `out_data`/`out_offsets` (cleared + refilled, capacity reused) with the
+/// read-bound reconstruction of `n_q = region_starts_v.len()` regions x `ploidy`
+/// haplotypes. Identical logic to the original `reconstruct_haplotypes_from_svar2_readbound`
+/// py.detach body (`src/ffi/mod.rs`); `parallel` is passed straight to BOTH the sizing
+/// pass (`hap_diffs_svar2`) and the reconstruct kernel, so a caller's parallelism policy
+/// governs the whole chain rather than half of it (#352/#353). Runs
+/// GIL-free — callers wrap in `py.detach`. `out_offsets` has length `n_q*ploidy + 1`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn svar2_readbound_chain(
+    reader: &genoray_core::query::ContigReader,
+    region_starts_v: &[u32],
+    orig_samples_v: &[usize],
+    vk_snp_range_v: &[Range<usize>],
+    vk_indel_range_v: &[Range<usize>],
+    dense_snp_range_v: &[Range<usize>],
+    dense_indel_range_v: &[Range<usize>],
+    regions: numpy::ndarray::ArrayView2<i32>,
+    shifts_a: numpy::ndarray::ArrayView2<i32>,
+    ref_a: numpy::ndarray::ArrayView1<u8>,
+    ref_offsets_a: numpy::ndarray::ArrayView1<i64>,
+    pad_char: u8,
+    output_length: i64,
+    parallel: bool,
+    filter_exonic: bool,
+    out_data: &mut Vec<u8>,
+    out_offsets: &mut Vec<i64>,
+) {
+    use numpy::ndarray::{ArrayView1, ArrayView2};
+    let ploidy = shifts_a.ncols();
+    let n_q = regions.nrows();
+
+    let rb = genoray_core::query::HapRanges::new(
+        region_starts_v,
+        orig_samples_v,
+        vk_snp_range_v,
+        vk_indel_range_v,
+        dense_snp_range_v,
+        dense_indel_range_v,
+        ploidy,
+    );
+    let br = genoray_core::query::gather_haps_readbound(reader, &rb);
+    let (lut_bytes, lut_off_u64) = reader.lut_arrays();
+    let lut_off: Vec<i64> = lut_off_u64.iter().map(|&x| x as i64).collect();
+    let flat = crate::svar2::split_to_flat(&br);
+    let dense_range_a = ArrayView2::from_shape((n_q, 2), &flat.dense_range).unwrap();
+
+    let diffs = crate::svar2::hap_diffs_svar2(
+        regions,
+        ploidy,
+        &flat.vk_pos,
+        &flat.vk_key,
+        &flat.vk_off,
+        &flat.dense_pos,
+        &flat.dense_key,
+        dense_range_a,
+        &flat.dense_present,
+        &flat.dense_present_off,
+        &lut_bytes,
+        &lut_off,
+        filter_exonic,
+        parallel,
+    );
+
+    // Offsets (prefix sum) into the reused buffer.
+    let n_work = n_q * ploidy;
+    out_offsets.clear();
+    out_offsets.resize(n_work + 1, 0);
+    let mut acc: i64 = 0;
+    out_offsets[0] = 0;
+    for k in 0..n_work {
+        let query = k / ploidy;
+        let hap = k % ploidy;
+        let len: i64 = if output_length >= 0 {
+            output_length
+        } else {
+            let ref_len = (regions[[query, 2]] - regions[[query, 1]]) as i64;
+            let diff = diffs[[query, hap]] as i64;
+            (ref_len + diff).max(0)
+        };
+        acc += len;
+        out_offsets[k + 1] = acc;
+    }
+
+    // Output buffer (reused capacity; fully overwritten by reconstruct).
+    let total = out_offsets[n_work] as usize;
+    out_data.clear();
+    out_data.resize(total, 0u8);
+
+    let out_offsets_view = ArrayView1::from(out_offsets.as_slice());
+    let out_bounds = crate::reconstruct::bounds_from_offsets(out_offsets_view);
+    let out_data_view = numpy::ndarray::ArrayViewMut1::from(out_data.as_mut_slice());
+    crate::reconstruct::reconstruct_haplotypes_from_svar2(
+        out_data_view,
+        out_bounds.view(),
+        regions,
+        shifts_a,
+        ArrayView1::from(flat.vk_pos.as_slice()),
+        ArrayView1::from(flat.vk_key.as_slice()),
+        ArrayView1::from(flat.vk_off.as_slice()),
+        ArrayView1::from(flat.dense_pos.as_slice()),
+        ArrayView1::from(flat.dense_key.as_slice()),
+        dense_range_a,
+        ArrayView1::from(flat.dense_present.as_slice()),
+        ArrayView1::from(flat.dense_present_off.as_slice()),
+        ArrayView1::from(lut_bytes.as_slice()),
+        ArrayView1::from(lut_off.as_slice()),
+        ref_a,
+        ref_offsets_a,
+        pad_char,
+        parallel,
+        filter_exonic,
+    );
+}
+
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)] // single-element `Vec<Range<usize>>` fixtures are intended
 mod tests {
     use super::*;
 
@@ -933,9 +1071,8 @@ mod tests {
             ..Default::default()
         };
 
-        let (soa, _bufs) = decode_variants_from_split(
-            &br, &[], &[0], &[], &[], &[], &[], &[], &[], false, false,
-        );
+        let (soa, _bufs) =
+            decode_variants_from_split(&br, &[], &[0], &[], &[], &[], &[], &[], &[], false, false);
 
         // Position-sorted: var_key SNP@5, dense/snp@8, dense/indel@12.
         assert_eq!(soa.var_off, vec![0, 3]);
@@ -945,28 +1082,16 @@ mod tests {
         // Pure-del ALT is empty -> the 3rd variant's [start, end) is [2, 2).
         assert_eq!(soa.str_off, vec![0, 1, 2, 2]);
 
-        let (parallel, _bufs) = decode_variants_from_split(
-            &br, &[], &[0], &[], &[], &[], &[], &[], &[], false, true,
-        );
+        let (parallel, _bufs) =
+            decode_variants_from_split(&br, &[], &[0], &[], &[], &[], &[], &[], &[], false, true);
         assert_eq!(parallel.pos, soa.pos);
         assert_eq!(parallel.ilen, soa.ilen);
         assert_eq!(parallel.alt_bytes, soa.alt_bytes);
         assert_eq!(parallel.str_off, soa.str_off);
         assert_eq!(parallel.var_off, soa.var_off);
 
-        let (exonic, _bufs) = decode_variants_from_split(
-            &br,
-            &[],
-            &[0],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[0],
-            &[10],
-            true,
-            true,
-        );
+        let (exonic, _bufs) =
+            decode_variants_from_split(&br, &[], &[0], &[], &[], &[], &[], &[0], &[10], true, true);
         assert_eq!(exonic.pos, vec![5, 8]);
         assert_eq!(exonic.var_off, vec![0, 2]);
     }
@@ -998,12 +1123,30 @@ mod tests {
             vk: vec![],
             vk_off: vec![0, 0, 0, 0, 0],
             dense_snp: vec![
-                KeyRef { position: 10, key: k(b"A") },
-                KeyRef { position: 11, key: k(b"C") },
-                KeyRef { position: 12, key: k(b"G") },
-                KeyRef { position: 50, key: k(b"T") },
-                KeyRef { position: 51, key: k(b"A") },
-                KeyRef { position: 52, key: k(b"C") },
+                KeyRef {
+                    position: 10,
+                    key: k(b"A"),
+                },
+                KeyRef {
+                    position: 11,
+                    key: k(b"C"),
+                },
+                KeyRef {
+                    position: 12,
+                    key: k(b"G"),
+                },
+                KeyRef {
+                    position: 50,
+                    key: k(b"T"),
+                },
+                KeyRef {
+                    position: 51,
+                    key: k(b"A"),
+                },
+                KeyRef {
+                    position: 52,
+                    key: k(b"C"),
+                },
             ],
             dense_snp_range: vec![0..3, 3..6],
             // Per-hap snp-bit widths 3,3,3,3 -> offsets 0,3,6,9,12. Bitstream
@@ -1013,8 +1156,14 @@ mod tests {
             dense_snp_present: vec![213, 8],
             dense_snp_present_off: vec![0, 3, 6, 9, 12],
             dense_indel: vec![
-                KeyRef { position: 13, key: svar2_codec::encode_pure_del(-2) },
-                KeyRef { position: 14, key: svar2_codec::encode_pure_del(-5) },
+                KeyRef {
+                    position: 13,
+                    key: svar2_codec::encode_pure_del(-2),
+                },
+                KeyRef {
+                    position: 14,
+                    key: svar2_codec::encode_pure_del(-5),
+                },
             ],
             dense_indel_range: vec![0..2, 2..2],
             // Per-hap indel-bit widths 2,2,0,0 -> offsets 0,2,4,4,4.
@@ -1024,9 +1173,8 @@ mod tests {
             ..Default::default()
         };
 
-        let (soa, _bufs) = decode_variants_from_split(
-            &br, &[], &[0], &[], &[], &[], &[], &[], &[], false, false,
-        );
+        let (soa, _bufs) =
+            decode_variants_from_split(&br, &[], &[0], &[], &[], &[], &[], &[], &[], false, false);
 
         // hap0 (q0): snp present [1,0,1] -> keeps pos10("A"),pos12("G");
         //   indel present [1,0] -> keeps pos13(ilen -2).
@@ -1040,9 +1188,8 @@ mod tests {
         assert_eq!(soa.str_off, vec![0, 1, 2, 2, 3, 3, 4, 5, 6]);
         assert_eq!(soa.var_off, vec![0, 3, 5, 7, 8]);
 
-        let (parallel, _bufs) = decode_variants_from_split(
-            &br, &[], &[0], &[], &[], &[], &[], &[], &[], false, true,
-        );
+        let (parallel, _bufs) =
+            decode_variants_from_split(&br, &[], &[0], &[], &[], &[], &[], &[], &[], false, true);
         assert_eq!(parallel.pos, soa.pos);
         assert_eq!(parallel.ilen, soa.ilen);
         assert_eq!(parallel.alt_bytes, soa.alt_bytes);
@@ -1131,7 +1278,6 @@ mod tests {
             dense_indel_range: vec![0..1],
             dense_indel_present: vec![0b1],
             dense_indel_present_off: vec![0, 1],
-            ..Default::default()
         };
 
         let (_tmp, fields) = make_identity_i32_fields(); // keep _tmp alive: it owns the tempdir
@@ -1160,8 +1306,10 @@ mod tests {
         //   dense-snp     -> sub 2, abs row  3 -> 100*2+3   = 203
         //   dense-indel   -> sub 3, abs row  4 -> 100*3+4   = 304
         let vals: Vec<i32> = bufs[0]
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
             .collect();
         assert_eq!(vals, vec![5, 102, 203, 304]);
     }
@@ -1223,7 +1371,6 @@ mod tests {
             dense_indel_range: vec![0..0],
             dense_indel_present: vec![],
             dense_indel_present_off: vec![0, 0],
-            ..Default::default()
         };
 
         let (soa, bufs) = decode_variants_from_split(
@@ -1243,8 +1390,10 @@ mod tests {
         assert_eq!(soa.pos, vec![10, 20]);
 
         let vals: Vec<i32> = bufs[0]
-            .chunks_exact(4)
-            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
             .collect();
         // var_key FORMAT is UNSTRIDED: a var_key entry is already a per-CALL
         // value, so the element index is the call index directly (5), NOT

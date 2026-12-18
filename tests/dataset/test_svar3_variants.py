@@ -142,14 +142,17 @@ def test_svar3_variants_written_equals_from_svar3(written, stores, src):
 
 @pytest.mark.parametrize("which", ["written", "from_svar3"])
 def test_svar3_variants_subset_invariant(written, stores, src, which):
-    """A cell's records do not depend on the batch, the sample subset or jitter."""
+    """A cell's records do not depend on the batch or the sample subset.
+
+    They do depend on jitter: records are clipped to the (jittered) query window
+    (#202), as the haplotypes are.
+    """
     _, ref = src
     var_fields = _FIELDS["ref"]
     views = [
         _svar3(which, written, stores, ref, samples=["S1"]),
         _svar3(which, written, stores, ref, samples=["S2", "S1"]),
         _svar3(which, written, stores, ref, jitter=0),
-        _svar3(which, written, stores, ref, jitter=_MAX_JITTER),
     ]
     want = None
     for ds in views:
@@ -368,16 +371,16 @@ def _overlaps(rec: tuple, names: list[str], pad_start: int) -> bool:
 
 
 @pytest.mark.parametrize("max_jitter", [0, 3])
-def test_svar3_variants_skip_nonoverlapping_leading_calls(
+def test_svar3_variants_drop_nonoverlapping_leading_calls(
     lead_stores, tmp_path, max_jitter
 ):
-    """Documented difference from SVAR1.
+    """Calls that overlap nothing are dropped, by SVAR1 and SVAR3 alike.
 
     SVAR1 stores a region's calls from the first site that overlaps the
-    jitter-padded region in *any* haplotype, so a haplotype can also get calls
+    jitter-padded region in *any* haplotype, so a haplotype can also carry calls
     after that site that overlap nothing (here the SNP at 12, behind S0 ploid
-    0's deletion). SVAR3 returns only the calls the haplotype walk applies.
-    Every other record is identical, and so are the haplotypes.
+    0's deletion). The region clip (#202) drops them from the variants output,
+    so SVAR1's records equal SVAR3's, and so do the haplotypes.
     """
     from genoray import SparseVar
 
@@ -396,29 +399,83 @@ def test_svar3_variants_skip_nonoverlapping_leading_calls(
     ds1 = gvl.Dataset.open(p1, reference=ref)
     n1, want = _records(_variants(ds1, fields), flat=False)
 
-    def split(keep: bool) -> Records:
-        return {
-            k: [[r for r in p if _overlaps(r, n1, _LEAD_PAD_START) is keep] for p in c]
-            for k, c in want.items()
-        }
-
-    # SVAR1 returns the SNP at 12 for both haplotypes that carry it, and nothing
-    # else that overlaps nothing.
-    dropped = split(False)
-    assert [r[1] for r in dropped[(0, "S0")][1]] == [12], dropped
-    assert [r[1] for r in dropped[(0, "S1")][0]] == [12], dropped
-    assert not dropped[(0, "S0")][0] and not dropped[(0, "S1")][1], dropped
-    kept = split(True)
+    # The SNP at 12 overlaps nothing, so the #202 clip drops it everywhere.
+    assert not any(
+        r
+        for c in want.values()
+        for p in c
+        for r in p
+        if not _overlaps(r, n1, _LEAD_PAD_START)
+    ), want
     for ds3 in (
         gvl.Dataset.open(p3, reference=ref),
         gvl.Dataset.from_svar3(svar3, bed, reference=ref, max_jitter=max_jitter),
     ):
         n3, got = _records(_variants(ds3, fields), flat=False)
         assert n3 == n1
-        assert got == kept
+        assert got == want
         _parity._assert_same(
             ds1.with_seqs("haplotypes")[:, :], ds3.with_seqs("haplotypes")[:, :]
         )
+
+
+# ---- #456: calls past the region end ----
+
+_TAIL_SEQ = "".join("ACGT"[(i * 7 + i // 5) % 4] for i in range(2100))
+
+
+def _tail_vcf() -> str:
+    """One sample, haplotype 1: an 8 bp deletion at 989 and an SNV at 1002 (0-based)."""
+    seq = _TAIL_SEQ
+    snv = next(b for b in "ACGT" if b != seq[1002])
+    header = [
+        "##fileformat=VCFv4.2",
+        f"##contig=<ID=1,length={len(seq)}>",
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0",
+    ]
+    body = [
+        f"1\t990\t.\t{seq[989:998]}\t{seq[989]}\t.\t.\t.\tGT\t0|1",
+        f"1\t1003\t.\t{seq[1002]}\t{snv}\t.\t.\t.\tGT\t0|1",
+    ]
+    return "\n".join(header + body) + "\n"
+
+
+@pytest.mark.parametrize("which", ["written", "from_svar3"])
+def test_svar3_variants_stop_at_region_end(tmp_path, which):
+    """A net deletion must not pull the next region's calls into this one (#456).
+
+    Ragged haplotype reconstruction walks past ``end`` to fill the deleted bases,
+    but ``"variants"`` output is bounded by the region, like SVAR2: region 0 holds
+    only the deletion and region 1 only the SNV, so per-region records concatenate
+    without double counting.
+    """
+    from genoray import SparseVar3
+
+    ref = tmp_path / "ref.fa"
+    ref.write_text(f">1\n{_TAIL_SEQ}\n")
+    subprocess.run(["samtools", "faidx", str(ref)], check=True)
+    vcf = tmp_path / "in.vcf"
+    vcf.write_text(_tail_vcf())
+    bcf = tmp_path / "in.bcf"
+    subprocess.run(["bcftools", "view", "-Ob", "-o", str(bcf), str(vcf)], check=True)
+    subprocess.run(["bcftools", "index", str(bcf)], check=True)
+    store = tmp_path / "s.svar3"
+    SparseVar3.from_vcf(store, bcf, reference=ref, overwrite=True)
+    bed = pl.DataFrame(
+        {"chrom": ["1", "1"], "chromStart": [0, 1000], "chromEnd": [1000, 2000]}
+    )
+    if which == "written":
+        gvl.write(tmp_path / "ds.gvl", bed, variants=store)
+        ds = gvl.Dataset.open(tmp_path / "ds.gvl", reference=ref)
+    else:
+        ds = gvl.Dataset.from_svar3(store, bed, reference=ref)
+    names, recs = _records(_variants(ds, ["start", "ilen"]), flat=False)
+    starts = {
+        r: [dict(zip(names, rec))["start"] for rec in recs[(r, "S0")][1]]
+        for r in range(2)
+    }
+    assert starts == {0: [989], 1: [1002]}
 
 
 # ---- stored INFO/FORMAT var_fields ----
