@@ -626,14 +626,20 @@ parameter of the written dataset you compare against. Satisfying one says nothin
 with `max_jitter>0`.
 ```
 
-**v1 parity is gated on `gvl.write(..., extend_to_length=False, max_jitter=None)`.** Streaming
-tracks do not yet reproduce `extend_to_length=True` (the `gvl.write` default) or `max_jitter>0` —
-both require a whole-cohort, write-time scan (`max_ends`) that a write-free design can't do
-per-window. Build the parity oracle with `extend_to_length=False, max_jitter=None` until that
-follow-up lands. **Exception — `.svar2` sources:** `gvl.write` rejects `extend_to_length=False`
-for a `.svar2` variant source (the read-bound kernel sizes haplotype output at read time), so
-build a `.svar2` mixed oracle with the default `extend_to_length=True`; SVAR2 mixed parity is
-gated on `max_jitter=None` alone.
+**Parity with `extend_to_length=True` / `max_jitter>0` writes.** Ragged output, and any fixed
+`with_len(L)` that does not exceed a haplotype's natural (deletion-shrunk) length, is
+byte-identical to the written dataset whichever way it was written. There is one deliberate
+difference. When `L` exceeds a re-aligned haplotype's natural length its track tail reads
+reference past the region end. A written dataset holds real signal there only out to its *stored
+extent*, which `extend_to_length=True` (the `gvl.write` default) and `max_jitter` widen and which
+depends on every sample in the cohort; a streaming window holds a sample chunk and does no
+whole-cohort scan, so it zero-fills past the region end. With `extend_to_length=False,
+max_jitter=None` the two agree for every `L`. To compare against a written dataset at such an `L`,
+write the oracle that way. Measurements and the reasoning are in
+`docs/superpowers/specs/2026-12-18-streaming-track-extension-parity.md`. **Exception — `.svar2`
+sources:** `gvl.write` rejects `extend_to_length=False` for a `.svar2` variant source, so build a
+`.svar2` mixed oracle with the default `extend_to_length=True`; SVAR2 mixed tracks are ragged-only
+and exact against it.
 
 `StreamingDataset` is otherwise more limited than `Dataset`: it accepts `.svar`, `.svar2`, VCF/BCF,
 and PGEN (biallelic only) variant sources, and is **iterable-only** — `sds[r, s]` raises
