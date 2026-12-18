@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Sequence
 
@@ -10,15 +11,23 @@ import numpy as np
 import polars as pl
 from numpy.typing import NDArray
 
+from ._track_codec import decode_track_dir, encode_track_dir, is_encoded
 from .._atomic import atomic_dir
 from .._fasta_cache import fingerprint as _bounded_fingerprint
 from ._concat_io import copy_runs, gather_fixed, link_or_copy_buffered
-from ._concat_plan import Run, coalesce, provenance
+from ._concat_plan import ExplicitRunPlan, Run, RunPlan, as_plan
 from ._concat_validate import (
     ConcatInput,
     load_inputs,
     validate_concat,
     variants_fingerprint,
+)
+from ._svar2_ranges import (
+    ENTRY_DTYPE,
+    _ranges_reader,
+    _SparseRanges,
+    _SparseWriter,
+    merge_region_blocks,
 )
 from ._write import DATASET_FORMAT_VERSION, Metadata, _prep_bed
 
@@ -26,6 +35,23 @@ if TYPE_CHECKING:
     from ._impl import Dataset
 
 __all__ = ["concat"]
+
+
+def _legacy_track_dirs(src_dirs: list[Path], scratch: Path) -> list[Path]:
+    """Track directories in the legacy (format 2) layout, decoding encoded ones.
+
+    Encoded inputs are decoded into ``scratch/<i>`` so the byte-level run copy
+    below works on one layout; the merged output is re-encoded afterwards.
+    """
+    out = []
+    for i, d in enumerate(src_dirs):
+        if is_encoded(d):
+            dst = scratch / str(i)
+            decode_track_dir(d, dst)
+            out.append(dst)
+        else:
+            out.append(d)
+    return out
 
 
 def _merged_bed(
@@ -193,10 +219,15 @@ def _assert_annot_track_matches(name: str, src_dirs: list[Path]) -> None:
                 )
 
 
+def _region_plan(shapes: list[tuple[int, int]], order: "NDArray[np.int64]") -> RunPlan:
+    """Build the region-only (``n_samples=1, ploidy=1``) merge plan shared by both region-axis sites."""
+    return RunPlan("regions", [(r, 1) for r, _ in shapes], 1, order=order)
+
+
 def _gather_svar_offsets(
     paths: list[Path],
     out_dir: Path,
-    runs: list[Run],
+    runs: "RunPlan | ExplicitRunPlan | Sequence[Run]",
     shapes: list[tuple[int, int]],
     ploidy: int,
 ) -> None:
@@ -204,7 +235,7 @@ def _gather_svar_offsets(
 
     Stored as two leading planes (starts, then stops), each a flat ``(R*S*P,)``
     int64 array over the same ``(region, sample, ploid)`` C-order flat-slot
-    space ``runs`` was coalesced over (see ``_concat_plan``). ``gather_fixed``
+    space ``runs`` plans over (see ``_concat_plan``). ``gather_fixed``
     streams fixed-stride *records* through a single byte-addressed file and
     can't express this layout: the slot axis is nested *inside* the two
     leading planes, so a given slot's start and stop live ``R*S*P`` elements
@@ -215,6 +246,7 @@ def _gather_svar_offsets(
     backend) is the correct call here, not a shortcut around the "don't
     materialize a full array" constraint.
     """
+    plan = as_plan(runs)
     n_src_slots = [r * s * ploidy for r, s in shapes]
     planes = []
     for plane in (0, 1):
@@ -222,8 +254,8 @@ def _gather_svar_offsets(
         for p, n in zip(paths, n_src_slots):
             arr = np.fromfile(p / "genotypes" / "offsets.npy", dtype=np.int64)
             srcs.append(arr.reshape(2, -1)[plane])
-        out = np.empty(sum(r.src_stop - r.src_start for r in runs), np.int64)
-        for r in runs:
+        out = np.empty(plan.n_slots, np.int64)
+        for r in plan:
             n = r.src_stop - r.src_start
             out[r.dst_start : r.dst_start + n] = srcs[r.src][r.src_start : r.src_stop]
         planes.append(out)
@@ -244,34 +276,138 @@ def _concat_svar2_ranges(
 ) -> None:
     """Merge a .svar2 dataset's cached range arrays.
 
-    ``vk_snp_range``/``vk_indel_range`` are per-``(region, sample, ploid)``
-    fixed 16-byte (2 x int64) records in the same C-order flat-slot space as
-    genotype offsets, so they gather through ``gather_fixed`` using the same
-    ``runs`` the svar/svar2 offsets and per-sample tracks use (built from
-    ``provenance(axis, shapes, ploidy, order=order)``).
+    The per-``(region, sample, ploid)`` var-key ranges are sparse (#357), so they
+    merge rather than gather: each merged region batch is gathered from every
+    input, remapped into the merged keyspace, ordered, and appended. Legacy dense
+    inputs feed the same merge through ``_DenseRanges.entries_for_regions``.
+
+    No stage of this merge plans in core any more. The ``(R*S*P, 2)``
+    ``provenance`` array (64 GB at the All of Us chr22 grid) and the
+    ``list[Run]`` ``coalesce`` built from it (184 bytes per run, degenerating
+    to one run per slot on an interleaved sample merge) are gone from every
+    path in this module, per-sample tracks included: ``RunPlan`` derives the
+    same runs from ``order`` alone. What remains is the output offsets array
+    itself -- the merged file this function (or ``copy_runs``/``gather_fixed``
+    on its behalf) writes -- which is irreducible, not a planning artifact.
+    See ``_concat_plan.RunPlan``.
 
     ``dense_snp_range``/``dense_indel_range`` are per-region only (sample- and
-    ploidy-independent): on ``axis="samples"`` they're identical across inputs
-    and just linked from input #0; on ``axis="regions"`` they need the region
-    ordering (not a block concatenation), so they gather through a *separate*
-    ``gather_fixed`` call using region-only runs (``n_samples=1, ploidy=1``)
-    built from the same merged region ``order``.
+    ploidy-independent), and cannot be sparsified -- genoray's ``dense_abs_row``
+    uses ``.start`` as an index base. On ``axis="samples"`` they're identical
+    across inputs and just linked from input #0; on ``axis="regions"`` they need
+    the region ordering, so they gather through ``gather_fixed`` using region-only
+    runs (``n_samples=1, ploidy=1``) built from the merged region ``order``.
 
-    ``sample_cols`` maps merged sample slot -> index into the linked svar2
-    store's ``available_samples``; each input's own ``sample_cols.npy`` is
-    already indexed by that input's own (sorted) sample list, so the merged
-    array is a direct per-merged-sample lookup through ``order``.
+    ``sample_cols`` maps merged sample slot -> index into the linked svar2 store's
+    ``available_samples``; each input's own ``sample_cols.npy`` is already indexed
+    by that input's own (sorted) sample list, so the merged array is a direct
+    per-merged-sample lookup through ``order``.
+
+    Raises:
+        ValueError: If an input's ``svar2_meta.json`` disagrees with its
+            ``metadata.json`` about the grid, or if an input's own sample list is
+            not sorted on an ``axis="samples"`` merge.
     """
-    prov = provenance(axis, shapes, ploidy, order=order)
-    runs = coalesce(prov)
+    readers = [_ranges_reader(p / "genotypes" / "svar2_ranges") for p in paths]
 
-    for name in ("vk_snp_range", "vk_indel_range"):
-        gather_fixed(
-            [p / "genotypes" / "svar2_ranges" / f"{name}.npy" for p in paths],
-            out_dir / f"{name}.npy",
-            runs,
-            record_bytes=16,
-        )
+    # The merge trusts each reader's own (n_regions, n_samples, ploidy) to decode
+    # its keys, and `shapes` to place them. If the two files disagree, every key
+    # is decoded against the wrong stride and the output is silently scrambled
+    # rather than wrong-sized -- so check, rather than let it through.
+    for d, (rd, (R_d, S_d)) in enumerate(zip(readers, shapes)):
+        if (rd.n_regions, rd.n_samples, rd.ploidy) != (R_d, S_d, ploidy):
+            raise ValueError(
+                f"input #{d}'s svar2_meta.json describes an "
+                f"({rd.n_regions}, {rd.n_samples}, {rd.ploidy}) grid but its "
+                f"metadata.json describes ({R_d}, {S_d}, {ploidy}); the two files "
+                "disagree about the dataset's shape."
+            )
+
+    # `order` is merged -> source. The remap needs source -> merged, i.e. the
+    # scatter-inverse; `order[:, 1]` is the inverse permutation and would produce
+    # a silently scrambled dataset.
+    if axis == "regions":
+        # _concat_validate requires identical samples in identical order here.
+        s_maps = [np.arange(n_samples, dtype=np.int64) for _ in paths]
+        r_maps = [np.empty(r, np.int64) for r, _ in shapes]
+        for i, (d, w) in enumerate(order):
+            r_maps[d][w] = i
+    else:
+        # _concat_validate requires inp.bed.equals(ref.bed) here.
+        r_maps = [np.arange(n_regions, dtype=np.int64) for _ in paths]
+        s_maps = [np.empty(s, np.int64) for _, s in shapes]
+        for i, (d, w) in enumerate(order):
+            s_maps[d][w] = i
+        # merge_region_blocks relies on each s_map being strictly INCREASING, so
+        # that a merged region's entries come out ascending after one sort of the
+        # concatenated blocks. That holds iff each input's own sample list is
+        # sorted, because the merged order is sorted(union). gvl.write sorts
+        # unconditionally (_write.py:284), so this only fires on a hand-built or
+        # externally-produced store -- where it would otherwise scramble samples.
+        for d, p in enumerate(paths):
+            inp_samples = json.loads((p / "metadata.json").read_text())["samples"]
+            if list(inp_samples) != sorted(inp_samples):
+                raise ValueError(
+                    f"input #{d}'s samples are not sorted. concat merges the "
+                    "sparse range caches by remapping each input's keys into the "
+                    "merged keyspace and relying on that remap to stay ascending, "
+                    "which requires each input's own sample list to be sorted "
+                    "(gvl.write sorts unconditionally)."
+                )
+
+    # Hoisted above the branch below: both the sparse-input fast path and the
+    # dense_snp_range/dense_indel_range gather need "which input contributed
+    # each merged region, in merged order", and it is the same value either
+    # way -- computing it twice would let a future edit that changes one
+    # `_region_plan` call and not the other silently order the dense_* gather
+    # differently from the cell_* copy. `_region_plan` is the same helper the
+    # annot-track region-axis site below calls, one scope up -- a single
+    # obvious way to build a region-only plan, instead of the two independent
+    # `RunPlan("regions", ...)` constructions this used to be. Only meaningful
+    # on `axis == "regions"`: on `axis == "samples"`, `order` maps merged
+    # *sample* slots, not regions, so this must stay unevaluated there
+    # (dense_snp_range/dense_indel_range are instead linked from input #0
+    # below, unchanged across inputs).
+    region_runs = _region_plan(shapes, order) if axis == "regions" else None
+
+    out_span = n_samples * ploidy
+    if axis == "regions" and all(isinstance(rd, _SparseRanges) for rd in readers):
+        assert region_runs is not None  # guaranteed by axis == "regions" above
+        # Every merged region draws its whole CSR block from exactly one input,
+        # with cell ids unchanged (s_map is the identity and S is equal across
+        # inputs), so this is a pure reorder of ragged blocks -- the same shape of
+        # problem copy_runs already solves for tracks, with region_ptr as the
+        # offsets array. No decode, no remap, no sort: byte ranges only.
+        src_ptr = [np.asarray(rd.region_ptr, np.int64) for rd in readers]
+        merged_ptr = None
+        for fname, itemsize in (
+            ("cell_id.npy", 4),
+            ("cell_vk.npy", ENTRY_DTYPE.itemsize),
+        ):
+            # Both calls return the same offsets -- the two files are parallel --
+            # so keeping the last is keeping any of them.
+            merged_ptr = copy_runs(
+                [p / "genotypes" / "svar2_ranges" / fname for p in paths],
+                out_dir / fname,
+                region_runs,
+                src_ptr,
+                itemsize=itemsize,
+            )
+        assert merged_ptr is not None
+        merged_ptr.astype(np.int64).tofile(out_dir / "region_ptr.npy")
+        n_entries = int(merged_ptr[-1])
+    else:
+        with _SparseWriter(out_dir, n_samples=n_samples, ploidy=ploidy) as writer:
+            merge_region_blocks(
+                readers,
+                r_maps,
+                s_maps,
+                writer,
+                n_regions=n_regions,
+                span=out_span,
+                ploidy=ploidy,
+            )
+        n_entries = writer.n_entries
 
     if axis == "samples":
         for name in ("dense_snp_range", "dense_indel_range"):
@@ -280,8 +416,7 @@ def _concat_svar2_ranges(
                 out_dir / f"{name}.npy",
             )
     else:
-        region_shapes = [(r, 1) for r, _ in shapes]
-        region_runs = coalesce(provenance("regions", region_shapes, 1, order=order))
+        assert region_runs is not None  # guaranteed by the axis != "samples" here
         for name in ("dense_snp_range", "dense_indel_range"):
             gather_fixed(
                 [p / "genotypes" / "svar2_ranges" / f"{name}.npy" for p in paths],
@@ -299,16 +434,28 @@ def _concat_svar2_ranges(
         merged_cols = cols[0]
     np.save(out_dir / "sample_cols.npy", merged_cols)
 
-    src_meta = json.loads(
-        (paths[0] / "genotypes" / "svar2_ranges" / "svar2_meta.json").read_text()
-    )
+    # Built FRESH, not patched from input #0: a dense input has no region_ptr key
+    # and a patched meta would keep stale vk_* keys, leaving a file that claims
+    # both layouts -- and from which the reader would take a stale `n_samples`.
     R, S, P = n_regions, n_samples, ploidy
-    src_meta["vk_snp_range"]["shape"] = [R, S, P, 2]
-    src_meta["vk_indel_range"]["shape"] = [R, S, P, 2]
-    src_meta["dense_snp_range"]["shape"] = [R, 2]
-    src_meta["dense_indel_range"]["shape"] = [R, 2]
-    src_meta["sample_cols"]["shape"] = [S]
-    (out_dir / "svar2_meta.json").write_text(json.dumps(src_meta))
+    (out_dir / "svar2_meta.json").write_text(
+        json.dumps(
+            {
+                "layout": "sparse",
+                "n_regions": R,
+                "n_samples": S,
+                "n_entries": n_entries,
+                "fill": (n_entries / (R * S * P)) if R * S * P else 0.0,
+                "region_ptr": {"shape": [R + 1], "dtype": "<i8"},
+                "cell_id": {"shape": [n_entries], "dtype": "<i4"},
+                "cell_vk": {"shape": [n_entries], "dtype": ENTRY_DTYPE.descr},
+                "dense_snp_range": {"shape": [R, 2], "dtype": "<i8"},
+                "dense_indel_range": {"shape": [R, 2], "dtype": "<i8"},
+                "sample_cols": {"shape": [S], "dtype": "<i8"},
+                "ploidy": P,
+            }
+        )
+    )
 
 
 def concat(
@@ -322,7 +469,8 @@ def concat(
     """Merge GVL datasets along the region or sample axis.
 
     All inputs must share one variant source: the same PGEN/VCF variant table, or
-    the same ``.svar``/``.svar2`` store. Merging datasets built from *different*
+    the same ``.svar``/``.svar2`` store (``.svar3``-backed datasets are not
+    supported yet). Merging datasets built from *different*
     variant sources is not supported and raises.
 
     On ``axis="regions"`` the inputs must have identical samples in identical order
@@ -342,6 +490,7 @@ def concat(
 
     Raises:
         ValueError: If any precondition fails; the message names the offending input.
+        NotImplementedError: If any input is a ``.svar3``-backed dataset.
         FileExistsError: If ``path`` exists and ``overwrite`` is False.
     """
     from ._impl import Dataset as _Dataset
@@ -406,8 +555,7 @@ def concat(
             )
             meta["variants_fingerprint"] = variants_fingerprint(paths[0])
 
-            prov = provenance(axis, shapes, ploidy, order=order)
-            runs = coalesce(prov)
+            runs = RunPlan(axis, shapes, ploidy, order=order)
             src_offsets = [
                 np.fromfile(p / "genotypes" / "offsets.npy", dtype=np.int64)
                 for p in paths
@@ -434,8 +582,7 @@ def concat(
             # global array. Gather the R/S axes in the same merged `order` as
             # every other store; values copy verbatim (they're absolute indices
             # into the shared external store, not slot-relative).
-            prov = provenance(axis, shapes, ploidy, order=order)
-            runs = coalesce(prov)
+            runs = RunPlan(axis, shapes, ploidy, order=order)
             _gather_svar_offsets(paths, geno, runs, shapes, ploidy)
             shape = [2, n_regions, len(samples), ploidy]
             (geno / "svar_meta.json").write_text(
@@ -462,10 +609,17 @@ def concat(
         # `order` as everything else -- a track store is indexed by the same
         # (region, sample) grid as the genotypes/offsets stores above.
         if ref.tracks:
-            t_prov = provenance(axis, shapes, 1, order=order)
-            t_runs = coalesce(t_prov)
+            # Hoisted once per `concat` call, not per track: a `RunPlan` re-derives
+            # its runs on every `for r in plan` rather than caching a list, so this
+            # only saves the object construction, not run computation -- the
+            # re-derivation across tracks is the design's deliberate memory-for-CPU
+            # trade, not something this hoist avoids.
+            t_runs = RunPlan(axis, shapes, 1, order=order)
             for name in ref.tracks:
-                src_dirs = [p / "intervals" / name for p in paths]
+                src_dirs = _legacy_track_dirs(
+                    [p / "intervals" / name for p in paths],
+                    tmp / ".scratch" / "intervals" / name,
+                )
                 out_t = tmp / "intervals" / name
                 out_t.mkdir(parents=True, exist_ok=True)
                 t_offsets = [
@@ -487,6 +641,7 @@ def concat(
                 assert merged_t is not None
                 with open(out_t / "offsets.npy", "wb") as f:
                     merged_t.tofile(f)
+                encode_track_dir(out_t)
 
         # annot tracks: sample-independent, offsets over R only. On the sample
         # axis every input SHOULD have identical track data (same regions, no
@@ -500,7 +655,10 @@ def concat(
             for name in ref.annot_tracks:
                 out_a = tmp / "annot_intervals" / name
                 out_a.mkdir(parents=True, exist_ok=True)
-                src_dirs = [p / "annot_intervals" / name for p in paths]
+                src_dirs = _legacy_track_dirs(
+                    [p / "annot_intervals" / name for p in paths],
+                    tmp / ".scratch" / "annot_intervals" / name,
+                )
                 if axis == "samples":
                     _assert_annot_track_matches(name, src_dirs)
                     for fname in ("starts", "ends", "values", "offsets"):
@@ -508,10 +666,7 @@ def concat(
                             src_dirs[0] / f"{fname}.npy", out_a / f"{fname}.npy"
                         )
                 else:
-                    a_prov = provenance(
-                        "regions", [(r, 1) for r, _ in shapes], 1, order=order
-                    )
-                    a_runs = coalesce(a_prov)
+                    a_runs = _region_plan(shapes, order)
                     a_offsets = [
                         np.fromfile(d / "offsets.npy", dtype=np.int64) for d in src_dirs
                     ]
@@ -531,6 +686,9 @@ def concat(
                     assert merged_a is not None
                     with open(out_a / "offsets.npy", "wb") as f:
                         merged_a.tofile(f)
+                encode_track_dir(out_a)
+
+        shutil.rmtree(tmp / ".scratch", ignore_errors=True)
 
         with open(tmp / "metadata.json", "w") as f:
             f.write(Metadata(**meta).model_dump_json())

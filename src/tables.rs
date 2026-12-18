@@ -237,11 +237,24 @@ impl RustTable {
                     let mut idxs: Vec<u32> = Vec::new();
                     tree.query(q_starts[ri], q_ends[ri] - 1, |iv| idxs.push(iv.metadata));
                     idxs.sort_unstable();
-                    start_count = idxs.len() as i64;
+                    let cell_lo = region_rows.len();
                     for &k in &idxs {
                         let k = k as usize;
                         region_rows.push((cell.starts[k], cell.ends[k], cell.values[k]));
                     }
+                    // Merge touching equal-valued runs within this cell only
+                    // (see `crate::bigwig::coalesce_values`).
+                    let mut cell_rows = region_rows.split_off(cell_lo);
+                    cell_rows.dedup_by(|cur, prev| {
+                        if cur.0 == prev.1 && cur.2.to_bits() == prev.2.to_bits() {
+                            prev.1 = cur.1;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    start_count = cell_rows.len() as i64;
+                    region_rows.extend(cell_rows);
                 }
                 per_cell_counts.push(start_count);
             }
@@ -399,7 +412,13 @@ mod tests {
         assert_eq!(t.n_in_cell(1, 1), 0);
     }
 
-    fn brute_count(t: &RustTable, chrom: usize, qs: &[i32], qe: &[i32], sel: &[i32]) -> Array2<i32> {
+    fn brute_count(
+        t: &RustTable,
+        chrom: usize,
+        qs: &[i32],
+        qe: &[i32],
+        sel: &[i32],
+    ) -> Array2<i32> {
         let mut out = Array2::<i32>::zeros((qs.len(), sel.len()));
         for (sj, &s) in sel.iter().enumerate() {
             let cell = &t.store[chrom].samples[s as usize];
@@ -512,9 +531,21 @@ mod tests {
             }
             ri = rj;
         }
-        assert_eq!(std::fs::read(tmp.join("starts.npy")).unwrap(), exp_starts, "starts mismatch");
-        assert_eq!(std::fs::read(tmp.join("ends.npy")).unwrap(), exp_ends, "ends mismatch");
-        assert_eq!(std::fs::read(tmp.join("values.npy")).unwrap(), exp_values, "values mismatch");
+        assert_eq!(
+            std::fs::read(tmp.join("starts.npy")).unwrap(),
+            exp_starts,
+            "starts mismatch"
+        );
+        assert_eq!(
+            std::fs::read(tmp.join("ends.npy")).unwrap(),
+            exp_ends,
+            "ends mismatch"
+        );
+        assert_eq!(
+            std::fs::read(tmp.join("values.npy")).unwrap(),
+            exp_values,
+            "values mismatch"
+        );
         let got_off = std::fs::read(tmp.join("offsets.npy")).unwrap();
         assert_eq!(got_off, exp_off, "offsets bytes mismatch");
     }

@@ -300,7 +300,9 @@ fn contig_var_ranges(pvar_path: &str) -> anyhow::Result<ContigIndex> {
             .parse::<u32>()
             .with_context(|| format!("{pvar_path}: variant {vidx} has a non-numeric POS {pos:?}"))?
             .checked_sub(1)
-            .with_context(|| format!("{pvar_path}: variant {vidx} has POS 0 (.pvar POS is 1-based)"))?;
+            .with_context(|| {
+                format!("{pvar_path}: variant {vidx} has POS 0 (.pvar POS is 1-based)")
+            })?;
         let chrom = chrom.to_string();
 
         match ranges.get_mut(&chrom) {
@@ -624,8 +626,7 @@ impl WindowFiller for PgenWindowFiller {
         // leading padded-in candidates, so kept global ids are not necessarily
         // contiguous from `var_start` — a scalar offset would have silently
         // undercounted `annot_v_idxs` for narrowed/multi-contig windows. Per-variant
-        // ids are correct across that gap; PGEN no longer shares VCF's Phase-3
-        // limitation (see `src/ffi/mod.rs`'s `remap_annot_local_to_global` doc).
+        // ids are correct across that gap.
 
         let reader = Python::attach(|py| self.reader.clone_ref(py));
         let source = PgenRecordSource::new(
@@ -649,6 +650,7 @@ impl WindowFiller for PgenWindowFiller {
             /* skip_out_of_scope */ true,
             CheckRef::Exclude,
             &[],
+            /* track_missing */ false,
         )?;
 
         match asm.read_next_chunk(self.chunk_size, 0, None)? {
@@ -674,6 +676,7 @@ impl WindowFiller for PgenWindowFiller {
                     alt: Vec::new(),
                     alt_offsets: vec![0],
                     genos: BitGrid3::zeros(0, n_local_samples, PGEN_PLOIDY),
+                    missing: BitGrid3::zeros(0, 0, 0),
                     info_staged: Vec::new(),
                     format_staged: Vec::new(),
                     carriers: None,
@@ -837,7 +840,8 @@ mod tests {
         // Sorted order is S1, S10, S2 (physical .psam order is S10, S2, S1).
         let public = ["S1", "S10", "S2"];
         let vcf_filler =
-            VcfWindowFiller::new(&unsorted_vcf_fixture_path(), &public, 2, None, false, &[]).unwrap();
+            VcfWindowFiller::new(&unsorted_vcf_fixture_path(), &public, 2, None, false, &[])
+                .unwrap();
         let pgen_filler = PgenWindowFiller::new(&unsorted_pgen_fixture_path(), &public).unwrap();
 
         let job = RecordJob {
@@ -881,7 +885,8 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let public = ["S1", "S10", "S2"];
         let vcf_filler =
-            VcfWindowFiller::new(&unsorted_vcf_fixture_path(), &public, 2, None, false, &[]).unwrap();
+            VcfWindowFiller::new(&unsorted_vcf_fixture_path(), &public, 2, None, false, &[])
+                .unwrap();
         let pgen_filler = PgenWindowFiller::new(&unsorted_pgen_fixture_path(), &public).unwrap();
 
         let job = RecordJob {

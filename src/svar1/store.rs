@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use genoray_core::svar1_query::{Svar1Reader, find_ranges, var_ranges};
+use genoray_core::svar1_query::{find_ranges, var_ranges, Svar1Reader};
 use pyo3::exceptions::PyIOError;
 use pyo3::prelude::*;
 
@@ -249,7 +249,9 @@ mod tests {
         write_raw::<i32>(tmp.path(), "variant_idxs.npy", &[0]);
         write_raw::<i64>(tmp.path(), "offsets.npy", &[0, 1, 1, 1, 1]);
         let store = super::Svar1Store::open_meta(tmp.path().to_str().unwrap(), 2, 2).unwrap();
-        assert!(store.read_window("nope", &[], &[], &[(0, 10)], &[0]).is_err());
+        assert!(store
+            .read_window("nope", &[], &[], &[(0, 10)], &[0])
+            .is_err());
     }
 
     #[test]
@@ -259,7 +261,9 @@ mod tests {
         write_raw::<i64>(tmp.path(), "offsets.npy", &[0, 0, 0, 0, 0]);
         let mut store = super::Svar1Store::open_meta(tmp.path().to_str().unwrap(), 2, 2).unwrap();
         store.set_contig_meta_rs("chr1", 0, 0, 0);
-        let w = store.read_window("chr1", &[], &[], &[(0, 30)], &[0, 1]).unwrap();
+        let w = store
+            .read_window("chr1", &[], &[], &[(0, 30)], &[0, 1])
+            .unwrap();
         for (s, e) in w.o_starts.iter().zip(&w.o_stops) {
             assert_eq!(s, e, "empty contig must give in-bounds zero-length rows");
         }

@@ -45,6 +45,14 @@ use crossbeam_channel::bounded;
 use ndarray::Array1;
 use pyo3::Python;
 
+/// One haplotype batch: `(seq, annot_var_idx, annot_pos, offsets)`.
+pub(crate) type HapBatch = (
+    Array1<u8>,
+    Option<Array1<i32>>,
+    Option<Array1<i32>>,
+    Array1<i64>,
+);
+
 use crate::variants::{VariantWindowsBatch, VariantsBatch};
 
 /// The two per-backend divergence points of the producer/consumer engine, plus the
@@ -75,7 +83,7 @@ pub(crate) trait EngineBackend: Send + Sync + 'static {
         slot: &Self::Slot,
         row_lo: usize,
         row_hi: usize,
-    ) -> anyhow::Result<(Array1<u8>, Option<Array1<i32>>, Option<Array1<i32>>, Array1<i64>)>;
+    ) -> anyhow::Result<HapBatch>;
 
     /// Variants-output counterpart of `generate` (Wave B PR-B1). Default: unsupported.
     /// RecordBackend overrides it; Svar1Backend overrides it in Task 4. The returned
@@ -367,9 +375,7 @@ impl<B: EngineBackend> StreamEngineCore<B> {
                     state.done = true;
                     if let Some(h) = state.producer.take() {
                         return match h.join() {
-                            Err(_) => Err(anyhow::anyhow!(
-                                "streaming producer thread panicked"
-                            )),
+                            Err(_) => Err(anyhow::anyhow!("streaming producer thread panicked")),
                             Ok(Err(e)) => Err(e),
                             Ok(Ok(())) => Ok(false),
                         };
@@ -444,10 +450,7 @@ impl<B: EngineBackend> StreamEngineCore<B> {
     /// Drains the current window batch-by-batch; when a window is spent it is recycled to
     /// the producer and the next prefetched window is `recv`'d. On channel close the
     /// producer is joined and classified before returning.
-    pub(crate) fn next_batch_core(
-        &self,
-    ) -> Option<anyhow::Result<(Array1<u8>, Option<Array1<i32>>, Option<Array1<i32>>, Array1<i64>)>>
-    {
+    pub(crate) fn next_batch_core(&self) -> Option<anyhow::Result<HapBatch>> {
         // Recover from a poisoned lock rather than propagating panic-on-panic.
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match self.advance(&mut state) {

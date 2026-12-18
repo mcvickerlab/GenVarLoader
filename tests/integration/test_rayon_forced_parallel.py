@@ -1,6 +1,6 @@
 """Forced-parallel dispatch must be byte-identical to the serial size-gated path.
 
-GVL_FORCE_PARALLEL=1 makes should_parallelize() return True, so dataset[...]
+``with_settings(parallel=True)`` makes should_parallelize() return True, so dataset[...]
 runs the real rayon path end-to-end on the small test corpus — coverage the
 tiny-golden parity suite cannot reach.
 
@@ -70,19 +70,12 @@ def _materialize(ds):
 
 
 @pytest.mark.parametrize("seq_kind", ["haplotypes"])
-def test_forced_parallel_matches_serial(
-    variant_track_dataset, reference, monkeypatch, seq_kind
-):
-    def open_ds():
-        return gvl.Dataset.open(variant_track_dataset, reference=reference).with_seqs(
-            seq_kind
-        )
-
-    monkeypatch.delenv("GVL_FORCE_PARALLEL", raising=False)
-    serial = _materialize(open_ds())
-
-    monkeypatch.setenv("GVL_FORCE_PARALLEL", "1")
-    parallel = _materialize(open_ds())
+def test_forced_parallel_matches_serial(variant_track_dataset, reference, seq_kind):
+    ds = gvl.Dataset.open(variant_track_dataset, reference=reference).with_seqs(
+        seq_kind
+    )
+    serial = _materialize(ds.with_settings(parallel=False))
+    parallel = _materialize(ds.with_settings(parallel=True))
 
     assert len(serial) == len(parallel)
     for s, p in zip(serial, parallel):

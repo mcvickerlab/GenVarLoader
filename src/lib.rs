@@ -2,6 +2,7 @@ pub mod bigwig;
 pub mod ffi;
 pub mod genotypes;
 pub mod intervals;
+pub mod pool;
 pub mod ragged;
 pub mod reconstruct;
 pub mod record_stream;
@@ -10,7 +11,9 @@ pub mod reverse;
 pub mod stream;
 pub mod svar1;
 pub mod svar2;
+pub mod svar3;
 pub mod tables;
+pub mod track_codec;
 pub mod tracks;
 pub mod variants;
 use numpy::{prelude::*, PyArray1, PyArray2, PyReadonlyArray1};
@@ -29,8 +32,23 @@ fn genvarloader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ffi::stream_engine::Svar1StreamEngine>()?;
     m.add_class::<ffi::svar2_stream_engine::Svar2StreamEngine>()?;
     m.add_class::<record_stream::engine::RecordStreamEngine>()?;
+    m.add_class::<svar3::store::Svar3Store>()?;
+    m.add_function(wrap_pyfunction!(svar3::extend::svar3_fetch_ends, m)?)?;
+    m.add_function(wrap_pyfunction!(svar3::extend::svar3_fetch_ends_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar3_hap_diffs, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::reconstruct_haplotypes_from_svar3, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::realign_tracks_from_svar3, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar3_variants, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::svar3_variant_sizes, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        ffi::reconstruct_haplotypes_spliced_from_svar3,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(ffi::plan_svar3_haplotype_segments, m)?)?;
     m.add_function(wrap_pyfunction!(ragged::ragged_to_padded, m)?)?;
+    m.add_function(wrap_pyfunction!(ragged::ragged_reverse_complement, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::intervals_to_tracks, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::decode_track_rows, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::get_diffs_sparse, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::choose_exonic_variants, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::gather_rows_i32, m)?)?;

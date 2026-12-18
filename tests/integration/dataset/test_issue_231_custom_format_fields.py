@@ -130,7 +130,8 @@ def test_custom_field_af_compaction_matches_dosage(custom_field_ds, ref_fasta):
     """Under AF filtering the custom field is compacted with the SAME keep mask
     as dosage, so they stay elementwise equal."""
     gvl_path, field_name, _ = custom_field_ds
-    ds = _open_variants(gvl_path, ref_fasta, field_name, max_af=0.5)
+    with pytest.warns(DeprecationWarning, match="min_af/max_af"):
+        ds = _open_variants(gvl_path, ref_fasta, field_name, max_af=0.5)
     batch = ds[0, ds.samples[0]]
     custom = np.asarray(batch[field_name].data).astype(np.float64)
     dosage = np.asarray(batch["dosage"].data).astype(np.float64)

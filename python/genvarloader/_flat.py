@@ -15,7 +15,6 @@ import numpy as np
 from numpy.typing import NDArray
 from seqpro.rag import RDTYPE_co as RDTYPE
 from seqpro.rag import Ragged
-from seqpro.rag import to_padded as _sp_to_padded
 
 
 def _reverse_rows_masked(data, offsets, mask):
@@ -58,8 +57,15 @@ class _Flat(Generic[RDTYPE]):
         return self.data.reshape(*outer, length)
 
     def to_padded(self, pad_value: Any) -> NDArray:
-        """Variable-length densify via the flat seqpro kernel."""
-        return _sp_to_padded(self.to_ragged(), pad_value)
+        """Variable-length densify via the flat seqpro-core kernel.
+
+        Goes through GVL's bridge rather than ``seqpro.rag.to_padded`` so the
+        copy honours ``should_parallelize``: seqpro's entry point always uses
+        rayon's global pool, which hangs in a forked DataLoader worker.
+        """
+        from ._ragged import to_padded
+
+        return to_padded(self.to_ragged(), pad_value)
 
     def reshape(self, shape: int | tuple[int, ...]) -> "_Flat":
         if isinstance(shape, int):

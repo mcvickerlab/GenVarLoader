@@ -83,7 +83,9 @@ where
     let (tx_filled, rx_filled) = bounded::<B::Buffer>(n_slots);
     let (tx_free, rx_free) = bounded::<B::Buffer>(n_slots);
     for _ in 0..n_slots {
-        tx_free.send(B::Buffer::default()).expect("prefill free slots");
+        tx_free
+            .send(B::Buffer::default())
+            .expect("prefill free slots");
     }
 
     std::thread::scope(|scope| -> anyhow::Result<()> {
@@ -118,7 +120,9 @@ where
                 for w in windows {
                     // Recycle a drained slot. Err => consumer is gone; stop quietly and
                     // let the consumer's own error be the one reported.
-                    let Ok(mut slot) = rx_free.recv() else { return Ok(()) };
+                    let Ok(mut slot) = rx_free.recv() else {
+                        return Ok(());
+                    };
                     backend.fill(w, &mut slot)?;
                     if tx_filled.send(slot).is_err() {
                         return Ok(()); // consumer gone
@@ -204,20 +208,32 @@ mod tests {
 
     #[test]
     fn window_spec_carries_sample_span() {
-        let w = WindowSpec { contig_idx: 0, r_lo: 0, r_hi: 10, s_lo: 5, s_hi: 12 };
+        let w = WindowSpec {
+            contig_idx: 0,
+            r_lo: 0,
+            r_hi: 10,
+            s_lo: 5,
+            s_hi: 12,
+        };
         assert_eq!(w.s_hi - w.s_lo, 7);
     }
 
     #[test]
     fn engine_yields_every_window_in_plan_order() {
-        let be = CountingBackend { fills: AtomicUsize::new(0) };
+        let be = CountingBackend {
+            fills: AtomicUsize::new(0),
+        };
         let mut seen = Vec::new();
         run_windows(&be, &windows(5), 2, |slot| {
             seen.push(slot[0]);
             Ok(())
         })
         .unwrap();
-        assert_eq!(seen, vec![0, 10, 20, 30, 40], "windows must arrive in plan order");
+        assert_eq!(
+            seen,
+            vec![0, 10, 20, 30, 40],
+            "windows must arrive in plan order"
+        );
         assert_eq!(be.fills.load(Ordering::Relaxed), 5);
     }
 
@@ -306,7 +322,9 @@ mod tests {
 
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let be = CountingBackend { fills: AtomicUsize::new(0) };
+            let be = CountingBackend {
+                fills: AtomicUsize::new(0),
+            };
             // 200 windows, matching the size of plan the defect was reproduced against.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_windows(&be, &windows(200), 2, |_slot| {
@@ -316,7 +334,9 @@ mod tests {
             let _ = done_tx.send(result.is_err());
         });
 
-        let finished = done_rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false);
+        let finished = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or(false);
         std::panic::set_hook(prev_hook);
         assert!(
             finished,
@@ -374,7 +394,9 @@ mod tests {
 
     #[test]
     fn consumer_error_propagates_and_does_not_hang() {
-        let be = CountingBackend { fills: AtomicUsize::new(0) };
+        let be = CountingBackend {
+            fills: AtomicUsize::new(0),
+        };
         let r = run_windows(&be, &windows(10), 2, |_slot| anyhow::bail!("consumer boom"));
         assert!(r.is_err());
         assert!(format!("{:?}", r.unwrap_err()).contains("consumer boom"));
@@ -382,7 +404,9 @@ mod tests {
 
     #[test]
     fn empty_plan_is_ok() {
-        let be = CountingBackend { fills: AtomicUsize::new(0) };
+        let be = CountingBackend {
+            fills: AtomicUsize::new(0),
+        };
         run_windows(&be, &[], 2, |_slot| Ok(())).unwrap();
         assert_eq!(be.fills.load(Ordering::Relaxed), 0);
     }

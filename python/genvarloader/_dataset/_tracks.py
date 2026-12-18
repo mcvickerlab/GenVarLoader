@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import enum
 import itertools
+import json
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -14,13 +15,20 @@ from seqpro.rag import Ragged
 
 from .._flat import _Flat
 from .._ragged import FlatIntervals, RaggedIntervals, RaggedTracks
-from .._utils import lengths_to_offsets
+from .._utils import lengths_to_offsets, track_major_to_query_major
 from ._genotypes import _as_starts_stops
 from ._indexing import DatasetIndexer
 from ._insertion_fill import InsertionFill, Repeat5p
 from ._intervals import intervals_to_tracks
 from ._protocol import Reconstructor
 from ._splice import SplicePlan
+from ._track_codec import (
+    EncodedIntervals,
+    TrackIntervals,
+    gather_rows,
+    is_encoded,
+    open_encoded,
+)
 
 if TYPE_CHECKING:
     from ._haps import Haps
@@ -200,16 +208,27 @@ def _ragged_stack_tracks(tracks: "list[Ragged]") -> "Ragged":
 
 class TrackType(enum.Enum):
     SAMPLE = enum.auto()
+    """Per-sample track, ``intervals/<name>/``: row ``r * S + s``."""
     ANNOT = enum.auto()
+    """Sample-independent track, ``annot_intervals/<name>/``: row ``r``."""
+    HAP = enum.auto()
+    """Per-haplotype track, ``hap_intervals/<name>/``: row ``(r * S + s) * P + p``."""
 
 
 _T = TypeVar("_T", RaggedTracks, RaggedIntervals)
 _NewT = TypeVar("_NewT", RaggedTracks, RaggedIntervals)
 
 
+def _read_array(path: Path, dtype: type[np.generic]) -> NDArray:
+    """Memory-map a raw array file; zero-length files (empty tracks) can't be mmapped, so return an empty array."""
+    if path.stat().st_size == 0:
+        return np.empty(0, dtype=dtype)
+    return np.memmap(path, dtype=dtype, mode="r")
+
+
 @dataclass(slots=True)
 class Tracks(Reconstructor[_T]):
-    intervals: dict[str, RaggedIntervals]
+    intervals: dict[str, TrackIntervals]
     """The intervals in the dataset. This is memory mapped."""
     active_tracks: dict[str, TrackType]
     available_tracks: dict[str, TrackType]
@@ -218,6 +237,8 @@ class Tracks(Reconstructor[_T]):
     n_samples: int
     insertion_fill: dict[str, InsertionFill] = field(default_factory=dict)
     """Per-track insertion fill strategy. Defaults to Repeat5p for every active track."""
+    hap_ploidy: dict[str, int] = field(default_factory=dict)
+    """Ploidy of each per-haplotype (:attr:`TrackType.HAP`) track."""
 
     def with_tracks(self, tracks: str | Iterable[str] | None) -> Tracks:
         if tracks is None:
@@ -262,6 +283,7 @@ class Tracks(Reconstructor[_T]):
     ) -> Tracks[_T]:
         strack_dir = path / "intervals"
         atrack_dir = path / "annot_intervals"
+        htrack_dir = path / "hap_intervals"
 
         def _is_track_dir(p: Path) -> bool:
             return (
@@ -271,34 +293,40 @@ class Tracks(Reconstructor[_T]):
                 and not p.name.endswith(".lock")
             )
 
-        available_tracks: list[str] = []
-        if strack_dir.exists():
-            for p in strack_dir.iterdir():
-                if not _is_track_dir(p):
-                    continue
-                if len(list(p.iterdir())) == 0:
-                    p.rmdir()
-                else:
-                    available_tracks.append(p.name)
-            available_tracks.sort()
+        def _scan(d: Path) -> list[str]:
+            names: list[str] = []
+            if d.exists():
+                for p in d.iterdir():
+                    if not _is_track_dir(p):
+                        continue
+                    if len(list(p.iterdir())) == 0:
+                        p.rmdir()
+                    else:
+                        names.append(p.name)
+            return sorted(names)
 
-        available_annots: list[str] = []
-        if atrack_dir.exists():
-            for p in atrack_dir.iterdir():
-                if not _is_track_dir(p):
-                    continue
-                if len(list(p.iterdir())) == 0:
-                    p.rmdir()
-                else:
-                    available_annots.append(p.name)
-            available_annots.sort()
+        available_tracks = _scan(strack_dir)
+        available_annots = _scan(atrack_dir)
+        available_haps = _scan(htrack_dir)
 
-        if name_clash := set(available_tracks) & set(available_annots):
+        kinds = (
+            ("sample", available_tracks),
+            ("annotation", available_annots),
+            ("per-haplotype", available_haps),
+        )
+        name_clash = {
+            n: [k for k, names in kinds if n in names]
+            for n in {*available_tracks, *available_annots, *available_haps}
+        }
+        if name_clash := {n: ks for n, ks in name_clash.items() if len(ks) > 1}:
             raise ValueError(
-                f"Found sample and annotation tracks with the same name: {name_clash}"
+                "Found tracks of different kinds with the same name: "
+                + ", ".join(
+                    f"{n!r} ({' and '.join(ks)})" for n, ks in name_clash.items()
+                )
             )
 
-        intervals: dict[str, RaggedIntervals] | None = {}
+        intervals: dict[str, TrackIntervals] = {}
 
         for track in available_tracks:
             intervals[track] = cls._open_intervals(
@@ -308,9 +336,25 @@ class Tracks(Reconstructor[_T]):
         for track in available_annots:
             intervals[track] = cls._open_intervals(atrack_dir / track, n_regions, 0)
 
-        all_tracks = dict(
-            zip(available_tracks, itertools.repeat(TrackType.SAMPLE))
-        ) | dict(zip(available_annots, itertools.repeat(TrackType.ANNOT)))
+        hap_ploidy: dict[str, int] = {}
+        for track in available_haps:
+            meta_path = htrack_dir / track / "meta.json"
+            try:
+                hap_ploidy[track] = int(json.loads(meta_path.read_text())["ploidy"])
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                raise ValueError(
+                    f"Per-haplotype track {track!r} has a missing or corrupt"
+                    f" meta.json at {meta_path}: {e!r}. Re-write the track."
+                ) from e
+            intervals[track] = cls._open_intervals(
+                htrack_dir / track, n_regions, n_samples * hap_ploidy[track]
+            )
+
+        all_tracks = (
+            dict(zip(available_tracks, itertools.repeat(TrackType.SAMPLE)))
+            | dict(zip(available_annots, itertools.repeat(TrackType.ANNOT)))
+            | dict(zip(available_haps, itertools.repeat(TrackType.HAP)))
+        )
 
         insertion_fill = {name: Repeat5p() for name in all_tracks}
         return cls(
@@ -321,18 +365,23 @@ class Tracks(Reconstructor[_T]):
             n_regions,
             n_samples,
             insertion_fill,
+            hap_ploidy,
         )
 
     @staticmethod
-    def _open_intervals(path: Path, n_regions: int, n_samples: int) -> RaggedIntervals:
+    def _open_intervals(
+        path: Path, n_regions: int, n_samples: int
+    ) -> RaggedIntervals | EncodedIntervals:
         if n_samples == 0:
             shape = (n_regions, None)
         else:
             shape = (n_regions, n_samples, None)
-        starts_data = np.memmap(path / "starts.npy", dtype=np.int32, mode="r")
-        ends_data = np.memmap(path / "ends.npy", dtype=np.int32, mode="r")
-        values_data = np.memmap(path / "values.npy", dtype=np.float32, mode="r")
-        offsets = np.memmap(path / "offsets.npy", dtype=np.int64, mode="r")
+        if is_encoded(path):
+            return open_encoded(path, shape)
+        starts_data = _read_array(path / "starts.npy", np.int32)
+        ends_data = _read_array(path / "ends.npy", np.int32)
+        values_data = _read_array(path / "values.npy", np.float32)
+        offsets = _read_array(path / "offsets.npy", np.int64)
         starts = Ragged.from_offsets(starts_data, shape, offsets)
         ends = Ragged.from_offsets(ends_data, shape, offsets)
         values = Ragged.from_offsets(values_data, shape, offsets)
@@ -396,14 +445,13 @@ class Tracks(Reconstructor[_T]):
             out_offsets = lengths_to_offsets(out_lens)
 
             for track_ofst, (name, tracktype) in enumerate(self.active_tracks.items()):
-                intervals = self.intervals[name]
                 # (b t l) ragged
                 _out = out[track_ofst * n_per_track : (track_ofst + 1) * n_per_track]
 
-                if tracktype is TrackType.SAMPLE:
-                    o_idx = idx
-                else:
-                    o_idx = r_idx
+                intervals, o_idx = gather_rows(
+                    self.intervals[name],
+                    idx if tracktype is TrackType.SAMPLE else r_idx,
+                )
 
                 intervals_to_tracks(
                     offset_idxs=o_idx,
@@ -416,6 +464,10 @@ class Tracks(Reconstructor[_T]):
                     out_offsets=track_ofsts_per_t,
                 )
 
+            # Filled track-major above; offsets/shape are (b t l).
+            out = track_major_to_query_major(
+                out, out_ofsts_per_t, len(self.active_tracks)
+            )
             out_shape = (len(idx), len(self.active_tracks), None)
             result = _Flat.from_offsets(out, out_shape, out_offsets)
 
@@ -454,13 +506,13 @@ class Tracks(Reconstructor[_T]):
             # k_new indices that target this track, in permuted order.
             k_new_idx = np.flatnonzero(mask)
             queries = query_of_k[k_new_idx]  # length M
-            intervals = self.intervals[name]
             o_idx_full = idx if tracktype is TrackType.SAMPLE else r_idx
+            intervals, sub_rows = gather_rows(self.intervals[name], o_idx_full[queries])
             sub_lengths = regions[queries, 2] - regions[queries, 1]
             sub_offsets = lengths_to_offsets(sub_lengths)
             scratch = np.empty(int(sub_offsets[-1]), np.float32)
             intervals_to_tracks(
-                offset_idxs=o_idx_full[queries],
+                offset_idxs=sub_rows,
                 starts=regions[queries, 1],
                 itv_starts=intervals.starts.data,
                 itv_ends=intervals.ends.data,
@@ -513,7 +565,15 @@ class Tracks(Reconstructor[_T]):
         for name, tracktype in self.active_tracks.items():
             # (regions [samples] ~itvs)
             intervals = self.intervals[name]
-            if tracktype is TrackType.SAMPLE:
+            if isinstance(intervals, EncodedIntervals):
+                rows = (
+                    r_idx * self.n_samples + s_idx
+                    if tracktype is TrackType.SAMPLE
+                    else r_idx
+                )
+                # decoded rows are already packed (batch ~itvs)
+                itvs, _ = gather_rows(intervals, rows)
+            elif tracktype is TrackType.SAMPLE:
                 # (batch ~itvs)
                 itvs = intervals[r_idx, s_idx].to_packed()
             else:
@@ -560,7 +620,7 @@ class Tracks(Reconstructor[_T]):
 
 def build_flat_intervals(
     active_tracks: dict[str, TrackType],
-    intervals: dict[str, RaggedIntervals],
+    intervals: "dict[str, TrackIntervals]",
     r_idx: NDArray[np.integer],
     s_idx: NDArray[np.integer],
     n_samples: int,
@@ -579,11 +639,11 @@ def build_flat_intervals(
     tb_values: list[NDArray] = []
     lengths_tb = np.empty((T, B), np.int64)
     for t, (name, tracktype) in enumerate(active_tracks.items()):
-        itv = intervals[name]
         if tracktype is TrackType.SAMPLE:
             g = r_idx * n_samples + s_idx
         else:
             g = r_idx
+        itv, g = gather_rows(intervals[name], g)
         off = np.asarray(itv.starts.offsets)
         lo = off[g]
         lens = (off[g + 1] - lo).astype(np.int64)

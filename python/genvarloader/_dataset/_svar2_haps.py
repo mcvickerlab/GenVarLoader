@@ -1,9 +1,10 @@
 """SVAR2-backed haplotype/variant reconstructor (dataset read dispatch).
 
-``Svar2Haps`` is a *separate* reconstructor from the SVAR1 :class:`Haps` — the
-SVAR1 path is left byte-unchanged. It subclasses :class:`Haps` only so the many
-``isinstance(_, Haps)`` / ``case Haps()`` checks throughout the dataset
-machinery keep working; every read method is overridden.
+``Svar2Haps`` is the read-bound sibling of :class:`Svar1Haps`; the two share
+only the :class:`Haps` role (see ``_haps.py``), which declares what a
+haplotype reconstructor must answer and says nothing about how genotypes are
+stored. There is no per-region sparse genotype array and no in-memory variant
+table here -- everything is decoded from the ``.svar2`` store at read time.
 
 For a query block of ``n_q`` rows, each row ``q = (region r_q, sample slot si_q)``
 with post-jitter bounds ``[start_q, end_q)``, the cache (written by
@@ -18,29 +19,31 @@ of the per-query ranges (this module slices the on-disk cache for the specific
 ``(r_q, si_q)`` block, whereas the helpers call ``SparseVar2._find_ranges`` over
 the full cohort).
 
-Out of scope (guarded with ``NotImplementedError``): ``min_af``/``max_af``,
-annotated haps, and exonic filtering for non-haplotype outputs.
-(``unphased_union`` and ``variant-windows`` ARE supported.)
+Out of scope (guarded with ``NotImplementedError``): annotated haps and exonic
+filtering for non-haplotype outputs; the deprecated ``min_af``/``max_af`` raise
+``ValueError``. ``variants`` output needs a reference: SVAR2 does not store a
+deletion's anchor base, so it is read from the reference.
+(``unphased_union``, ``variant-windows``, ``dummy_variant`` and flat ``variants``
+output with ride-along ``flank_tokens`` ARE supported.)
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import numpy as np
 from genoray._contigs import ContigNormalizer
-from genoray._types import POS_TYPE, V_IDX_TYPE
+from genoray._types import POS_TYPE
 from numpy.typing import NDArray
 from seqpro.rag import Ragged
 
 from .._flat import _Flat
-from .._ragged import RaggedAnnotatedHaps, _COMP
+from .._ragged import RaggedAnnotatedHaps, RaggedIntervals, _COMP
 from .._threads import should_parallelize
 from .._utils import lengths_to_offsets
-from .._variants._records import RaggedAlleles
 from ..genvarloader import (
     Svar2Store,
     decode_variants_from_svar2_readbound,
@@ -52,21 +55,38 @@ from ..genvarloader import (
     shift_and_realign_tracks_from_svar2_readbound,
 )
 from ._flat_variants import (
-    _FlatVariantWindows,
-    _FlatWindow,
+    _FlatAlleles,
+    _FlatVariants,
+    FlatVariantWindows,
+    FlatWindow,
     _assemble_variant_buffers_rust,
 )
 from ._intervals import intervals_to_tracks
-from ._haps import _H, Haps, _Variants
+from ._haps import _H, Haps
+from ._protocol import TrackRealigner
 from ._rag_variants import RaggedVariants
 from ._reference import Reference
 from ._svar2_link import Svar2Link, _resolve_svar2, _verify_svar2_fingerprint
+from ._svar2_ranges import _RangeLookup, _ranges_reader
+from ._svar3_variants import _ref_alleles, anchor_empty_deletions
 
 if TYPE_CHECKING:
     from genoray._svar2_fields import StoredField
 
     from ._splice import SplicePlan
 
+
+NO_REFERENCE_MSG = (
+    "SVAR2 (.svar2) variants output needs reference= at Dataset.open: a deletion's"
+    " anchor base is not stored and is read from the reference. (Tracks-only use"
+    " works without one.)"
+)
+"""Error for variants output of an SVAR2 dataset opened without a reference."""
+
+AF_UNSUPPORTED_MSG = (
+    "min_af/max_af are deprecated and not supported for SVAR2 (.svar2) datasets:"
+    " filter the VCF/BCF before conversion instead (e.g. bcftools view -i 'AF>=0.1')."
+)
 
 _GatherInputs: TypeAlias = tuple[
     NDArray[np.uint32],  # region_starts
@@ -81,6 +101,28 @@ _GatherInputs: TypeAlias = tuple[
 
 _GatheredGroup: TypeAlias = tuple[int, NDArray[np.intp], _GatherInputs]
 """``(dataset contig index, its query positions, that group's gathered inputs)``."""
+
+
+@dataclass(slots=True)
+class _DecodedVariants:
+    """One query block's decoded variant records in global ``(b, p_eff)`` row order.
+
+    ``var_off`` (length ``b * p_eff + 1``) groups variants into rows; ``alt`` is the
+    flat ALT byte buffer with per-variant boundaries ``alt_str_off``; ``fields``
+    maps each requested store INFO/FORMAT key to its typed per-variant values.
+    ``ref``/``ref_str_off`` hold the REF alleles (read from the reference) when
+    ``"ref"`` is requested, else ``None``.
+    """
+
+    shape: tuple[int | None, ...]
+    var_off: NDArray[np.int64]
+    pos: NDArray[np.int32]
+    ilen: NDArray[np.int32]
+    alt: NDArray[np.uint8]
+    alt_str_off: NDArray[np.int64]
+    fields: dict[str, NDArray]
+    ref: NDArray[np.uint8] | None = None
+    ref_str_off: NDArray[np.int64] | None = None
 
 
 def _range_work_bytes(n_queries: int, P: int, gi: _GatherInputs) -> int:
@@ -109,17 +151,18 @@ def _field_spec(sf: "StoredField") -> tuple[str, str, str]:
 
 @dataclass(slots=True)
 class _Svar2Cache:
-    """The six memmapped ``svar2_ranges/`` arrays (all int64), sliced per query.
+    """The ``svar2_ranges/`` cache, sliced per query.
 
-    ``vk_*_range`` are ``(R, S, P, 2)`` (per region/sample/ploid byte windows into
-    the store's var_key tables); ``dense_*_range`` are ``(R, 2)`` (per-region,
-    sample-independent); ``sample_cols`` is ``(S,)`` (selected slot -> original
-    store sample index). Per-query starts are recomputed post-jitter at read time,
-    so they are not cached here.
+    ``ranges`` answers the per-``(region, sample, ploid)`` var-key question and
+    owns its own on-disk layout (dense or sparse -- see ``_svar2_ranges``).
+    ``dense_*_range`` are ``(R, 2)`` memmaps (per-region, sample-independent, and
+    NOT sparsifiable: ``genoray``'s ``dense_abs_row`` uses ``.start`` as an index
+    base). ``sample_cols`` is ``(S,)``: selected slot -> original store sample
+    index. Per-query starts are recomputed post-jitter at read time, so they are
+    not cached here.
     """
 
-    vk_snp_range: NDArray[np.int64]
-    vk_indel_range: NDArray[np.int64]
+    ranges: "_RangeLookup"
     dense_snp_range: NDArray[np.int64]
     dense_indel_range: NDArray[np.int64]
     sample_cols: NDArray[np.int64]
@@ -207,28 +250,46 @@ def _ragged_arange_gather_2level(
     return data[src], new_var_off, new_str_off
 
 
-@dataclass(slots=True)
+@dataclass(kw_only=True, slots=True)
 class Svar2Haps(Haps[_H]):
     """Read-bound SVAR2 reconstructor. See module docstring."""
 
-    # New fields must default (they follow base Haps' defaulted fields).
-    store: "Svar2Store | None" = None
-    cache: "_Svar2Cache | None" = None
-    store_contigs: list[str] = field(default_factory=list)
+    store: "Svar2Store"
+    """The query-only handle on the ``.svar2`` store."""
+    cache: "_Svar2Cache"
+    """The per-query variant ranges written at ``genotypes/svar2_ranges/``."""
+    store_contigs: list[str]
     """The .svar2 store's contig names (used to open the store's ContigReaders)."""
-    ds_contigs: list[str] = field(default_factory=list)
+    ds_contigs: list[str]
     """The dataset's contig names (``regions[:, 0]`` indexes into this)."""
-    max_jitter: int = 0
-    """The dataset's write-time max_jitter. When > 0 the cache's per-query ranges
-    were computed over a max_jitter-padded window, which over-includes variants past
-    the (unpadded) read window in variants mode (the decode kernel has no right-clip);
-    guarded below."""
-    store_fields: dict[str, "StoredField"] = field(default_factory=dict)
+    n_regions: int
+    """The dataset's region count, from the range cache's ``dense_snp_range`` shape."""
+    n_samples: int
+    """The dataset's sample count, from ``svar2_meta.json``.
+
+    Together with :attr:`n_regions` this is the ``(R, S)`` grid a flat dataset
+    index unravels into. SVAR1 reads the same two numbers off its ``genotypes``
+    array's leading shape; there is no such array here, so the meta is the only
+    source -- and a wrong value makes every sparse probe miss, which reads as a
+    silently variant-free dataset. ``_ranges_reader`` cross-checks it against
+    ``sample_cols.npy``.
+    """
+    ploidy: int
+    """The store's ploidy, from the svar2 range cache's ``svar2_meta.json``.
+
+    Backs :attr:`stored_ploidy`.
+    """
+    store_fields: dict[str, "StoredField"]
     """The .svar2 store's INFO/FORMAT field manifest, keyed by field key.
 
     Populated from ``SparseVar2.available_fields``. These keys are additionally
     advertised in ``available_var_fields`` so users can request them via ``var_fields``.
     """
+    max_jitter: int = 0
+    """The dataset's write-time max_jitter. When > 0 the cache's per-query ranges
+    were computed over a max_jitter-padded window, which over-includes variants past
+    the (unpadded) read window in variants mode (the decode kernel has no right-clip);
+    guarded below."""
     _gather_memo: (
         tuple[int, NDArray[np.intp], NDArray[np.int32], list[_GatheredGroup]] | None
     ) = field(init=False, repr=False)
@@ -250,11 +311,25 @@ class Svar2Haps(Haps[_H]):
     """
 
     def __post_init__(self):
-        # Deliberately does NOT call Haps.__post_init__ (that reads an SVAR1
-        # variants table / AF cache which svar2 has no analogue for). Set only
-        # the init=False fields the base machinery reads.
-        self.n_variants = self.genotypes.lengths
-        self.available_var_fields = ["alt", "ilen", "start"] + [
+        # Deliberately does NOT call any SVAR1 setup (there is no variants table
+        # or AF cache to read). Set only the role's init=False fields.
+        #
+        # n_variants is all zeros, and wrong: the read-bound decode never counts
+        # a query's variants without also decoding them, so there is nothing to
+        # fill this with at open time. Tracked as #363 -- Dataset.n_variants()
+        # reports zeros on SVAR2. Kept zero-valued rather than absent because the
+        # shape (R, S, P) is what callers read it for.
+        #
+        # A real np.zeros here is 50.7 GB at All of Us chr19 (#355), allocated at
+        # open, for an array nothing writes to. A zero-stride broadcast has the
+        # same shape and dtype for 0.8 KiB. Two caveats: `.nbytes` still reports
+        # the full 50 GB, and np.broadcast_to pickles by materializing, so spawn
+        # workers (to_dataloader(num_workers>0)) serialize it in full -- exactly
+        # as they did with np.zeros, so no regression, but not free either.
+        self.n_variants = np.broadcast_to(
+            np.zeros((), np.int32), (self.n_regions, self.n_samples, self.ploidy)
+        )
+        self.available_var_fields = ["alt", "ilen", "start", "ref"] + [
             k for k in self.store_fields if k not in _BUILTIN_VAR_FIELDS
         ]
         self._gather_memo = None
@@ -275,6 +350,97 @@ class Svar2Haps(Haps[_H]):
                 f" .svar2 store, whose contigs are {self.store_contigs}."
             )
         return contig
+
+    # ---- backend-agnostic query surface (see Haps) ----
+
+    @property
+    def stored_ploidy(self) -> int:
+        """Ploidy as laid out in the .svar2 store."""
+        return self.ploidy
+
+    @property
+    def has_ref_alleles(self) -> bool:
+        """SVAR2 never carries REF allele bytes (the decode is ALT-only)."""
+        return False
+
+    @property
+    def has_dosages(self) -> bool:
+        """SVAR2 never emits dosages.
+
+        ``dosage`` is a builtin name the read-bound decode kernel does not
+        produce, so it is filtered out of both :attr:`available_var_fields` and
+        :meth:`_requested_store_fields` and can never be requested.
+        """
+        return False
+
+    def check_track_realign_support(
+        self,
+        output_length: Literal["ragged", "variable"] | int,
+        splice_plan: "SplicePlan | None",
+        to_rc: NDArray[np.bool_] | None,
+        ragged_tracks: bool,
+    ) -> None:
+        """Reject the request shapes the read-bound track path cannot serve.
+
+        Args:
+            output_length: The requested output length.
+            splice_plan: The requested splice plan, if any.
+            to_rc: Per-query reverse-complement mask, if any.
+            ragged_tracks: Whether the tracks are being realigned at all.
+
+        Raises:
+            NotImplementedError: For splicing, annotated haps, a fixed output
+                length, or in-kernel reverse-complement.
+        """
+        if splice_plan is not None:
+            raise NotImplementedError(
+                "Splicing of haplotypes + tracks is not supported for svar2 "
+                "datasets yet."
+            )
+        # Annotated haps are out of scope for svar2 (matches Svar2Haps.__call__).
+        # HapsTracks checks support BEFORE reaching Svar2Haps's own annotated
+        # guard, and get_haps_and_shifts returns plain Ragged[S1] regardless of
+        # kind, so without this an annotated view would silently yield
+        # non-annotated haps.
+        if issubclass(self.kind, RaggedAnnotatedHaps):
+            raise NotImplementedError(
+                "svar2 datasets do not support with_seqs('annotated') with tracks yet."
+            )
+        # The realign kernel has no in-kernel reverse-complement.
+        if to_rc is not None and bool(np.asarray(to_rc).any()):
+            raise NotImplementedError(
+                "In-kernel reverse-complement is not supported for svar2 "
+                "haplotype-realigned tracks."
+            )
+        # The readbound track kernel always sizes each hap to ref_len + diff
+        # (no output_length override), so a fixed-length request cannot be
+        # honored byte-identically. Guard rather than silently mis-size.
+        if ragged_tracks and isinstance(output_length, int):
+            raise NotImplementedError(
+                "Fixed-length (int output_length) haplotype-realigned tracks "
+                "are not supported for svar2 datasets yet; use ragged/variable "
+                "output."
+            )
+
+    def var_field_dtype(self, field: str) -> np.dtype:
+        """The dtype of a scalar variant field, from the store manifest.
+
+        There is no in-memory variant table here: the .svar2 store's INFO/FORMAT
+        dtypes live in ``store_fields``, and ``start``/``ilen`` are fixed by the
+        read-bound decode kernel's output.
+        """
+        if field in ("alt", "ref"):
+            raise KeyError(
+                f"{field!r} is a variable-length allele field with no scalar dtype;"
+                " size it from its byte payload instead."
+            )
+        if field == "start":
+            return np.dtype(POS_TYPE)
+        if field == "ilen":
+            return np.dtype(np.int32)
+        if field in self.store_fields:
+            return self.store_fields[field].dtype
+        raise KeyError(f"unknown variant field {field!r}")
 
     # ---- construction ----
 
@@ -303,20 +469,18 @@ class Svar2Haps(Haps[_H]):
         with open(ranges_dir / "svar2_meta.json") as f:
             meta = json.load(f)
 
+        ranges = _ranges_reader(ranges_dir)
+        R, S, P = ranges.n_regions, ranges.n_samples, ranges.ploidy
+        if P != ploidy:
+            raise ValueError(f"svar2 cache ploidy ({P}) != dataset ploidy ({ploidy}).")
+
         def _mm(name: str, shape: list[int]) -> NDArray[np.int64]:
             return np.memmap(
                 ranges_dir / name, dtype=np.int64, mode="r", shape=tuple(shape)
             )
 
-        R = int(meta["dense_snp_range"]["shape"][0])
-        S = int(meta["vk_snp_range"]["shape"][1])
-        P = int(meta["ploidy"])
-        if P != ploidy:
-            raise ValueError(f"svar2 cache ploidy ({P}) != dataset ploidy ({ploidy}).")
-
         cache = _Svar2Cache(
-            vk_snp_range=_mm("vk_snp_range.npy", meta["vk_snp_range"]["shape"]),
-            vk_indel_range=_mm("vk_indel_range.npy", meta["vk_indel_range"]["shape"]),
+            ranges=ranges,
             dense_snp_range=_mm(
                 "dense_snp_range.npy", meta["dense_snp_range"]["shape"]
             ),
@@ -337,36 +501,15 @@ class Svar2Haps(Haps[_H]):
         store = Svar2Store(str(svar2_path), sv.contigs, sv.n_samples, sv.ploidy)
         store_fields = dict(sv.available_fields)
 
-        allowed = {"alt", "ilen", "start"} | set(store_fields)
+        allowed = {"alt", "ilen", "start", "ref"} | set(store_fields)
         if missing := [f for f in var_fields if f not in allowed]:
             raise ValueError(f"Missing variant fields: {missing}")
-
-        # Minimal base-Haps fields. genotypes carries only the (R, S, P, None)
-        # shape (so ploidy = shape[-2] and n_variants.shape are available); its
-        # data is empty (svar2 has no per-region sparse genotype store).
-        empty_geno = Ragged.from_offsets(
-            np.empty(0, V_IDX_TYPE),
-            (R, S, P, None),
-            np.zeros(R * S * P + 1, np.int64),
-        )
-        empty_alt = RaggedAlleles.from_offsets(
-            np.empty(0, np.uint8).view("S1"), (0, None), np.zeros(1, np.int64)
-        )
-        dummy_variants = _Variants(
-            path=svar2_path,
-            start=np.empty(0, POS_TYPE),
-            ilen=np.empty(0, np.int32),
-            ref=None,
-            alt=empty_alt,
-            info={},
-        )
+        if "ref" in var_fields and reference is None:
+            raise ValueError(NO_REFERENCE_MSG)
 
         return cls(
             path=path,
             reference=reference,
-            variants=dummy_variants,
-            genotypes=empty_geno,
-            dosages=None,
             kind=cast("type[_H]", kind),
             filter=None,
             min_af=min_af,
@@ -375,6 +518,9 @@ class Svar2Haps(Haps[_H]):
             cache=cache,
             store_contigs=list(sv.contigs),
             ds_contigs=list(contigs),
+            n_regions=R,
+            n_samples=S,
+            ploidy=P,
             max_jitter=max_jitter,
             store_fields=store_fields,
             var_fields=var_fields,
@@ -397,14 +543,23 @@ class Svar2Haps(Haps[_H]):
     ) -> _H:
         self._guard_unsupported(splice_plan)
 
-        if issubclass(self.kind, (RaggedVariants, _FlatVariantWindows)):
+        if issubclass(self.kind, (RaggedVariants, FlatVariantWindows)):
             if splice_plan is not None:
-                raise NotImplementedError(
+                raise ValueError(
                     "Spliced output is not supported for the 'variants' or "
                     "'variant-windows' sequence types."
                 )
-            if self.filter == "exonic" and issubclass(self.kind, _FlatVariantWindows):
-                raise NotImplementedError(
+            if self.reference is None:
+                raise ValueError(NO_REFERENCE_MSG)
+            if self.deferred_requested:
+                raise ValueError(
+                    "Deferred/device window and flank-token builds"
+                    " (VarWindowOpt(deferred=True / device=...),"
+                    " VariantsOpt(deferred=True / device=...)) are not supported for"
+                    " SVAR2 (.svar2) datasets."
+                )
+            if self.filter == "exonic" and issubclass(self.kind, FlatVariantWindows):
+                raise ValueError(
                     "var_filter='exonic' is not supported for SVAR2 "
                     "variant-window output."
                 )
@@ -412,16 +567,19 @@ class Svar2Haps(Haps[_H]):
             # has NO right-clip, so max_jitter>0 / jitter>0 would over-include
             # variants past the (unpadded) read window. Guard both modes.
             if self.max_jitter > 0 or jitter > 0:
-                raise NotImplementedError(
+                raise ValueError(
                     "variants/variant-windows output for svar2 datasets written with"
                     f" max_jitter>0 (here max_jitter={self.max_jitter}) or read with"
                     f" jitter>0 (here jitter={jitter}) is not yet supported: the"
                     " read-bound decode does not right-clip to the post-jitter window."
                 )
-            if issubclass(self.kind, _FlatVariantWindows):
+            if issubclass(self.kind, FlatVariantWindows):
                 return cast(_H, self._reconstruct_variant_windows(idx, regions))
-            # RaggedVariants: RC is applied by the caller (_getitem_unspliced),
-            # so to_rc is intentionally ignored here (mirrors SVAR1 Haps).
+            # RC is applied by the caller (_getitem_unspliced) for both variant
+            # outputs, so to_rc is intentionally ignored here (mirrors SVAR1 Haps).
+            if flat:
+                # Flat output (FlatVariants + ride-along flank_tokens), issue #427.
+                return cast(_H, self._reconstruct_flat_variants(idx, regions))
             return cast(_H, self._reconstruct_variants(idx, regions))
 
         if issubclass(self.kind, RaggedAnnotatedHaps):
@@ -482,9 +640,8 @@ class Svar2Haps(Haps[_H]):
         Callers reach this only via ``_getitem_spliced``, which asserts ``jitter == 0``
         and ``deterministic`` — hence zero shifts.
         """
-        assert self.store is not None
         regions = np.asarray(regions, np.int32)
-        P = int(self.genotypes.shape[-2])
+        P = self.stored_ploidy
         b = len(idx)
 
         perm = np.asarray(splice_plan.permutation, np.intp)
@@ -564,7 +721,7 @@ class Svar2Haps(Haps[_H]):
     ) -> NDArray[np.int32]:
         """Return ``(query, ploidy)`` SVAR2 length deltas."""
         regions = np.asarray(regions, np.int32)
-        ploidy = int(self.genotypes.shape[-2])
+        ploidy = self.stored_ploidy
         diffs = np.empty((len(idx), ploidy), np.int32)
         for ci, qsel, gi in self._gathered_groups(idx, regions, ploidy):
             d = hap_diffs_from_svar2_readbound(
@@ -584,6 +741,36 @@ class Svar2Haps(Haps[_H]):
             )
             diffs[qsel] = np.asarray(d, np.int32).reshape(len(qsel), ploidy)
         return diffs
+
+    def _haplotype_ilens(
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        deterministic: bool,
+        keep: NDArray[np.bool_] | None = None,
+        keep_offsets: NDArray[np.integer] | None = None,
+    ) -> NDArray[np.int32]:
+        """SVAR2 per-haplotype length deltas. Backs ``Dataset.haplotype_lengths``.
+
+        The deltas come from the read-bound kernel, not from a stored genotype
+        array. Before the role split, ``Svar2Haps`` inherited the SVAR1 body and
+        it read empty placeholders, silently yielding all-zero deltas -- i.e.
+        ``haplotype_lengths()`` reporting the unadjusted reference span, and
+        ``_output_bytes_per_instance`` under-sizing the
+        ``"haplotypes"``/``"annotated"`` slots (the sibling of the
+        ``"variants"``/``"variant-windows"`` defect in #315). Fixed in #364.
+
+        ``keep``/``keep_offsets`` carry the SVAR1 exonic *pre*-filter's output.
+        The read-bound kernel applies the exonic filter itself (it is handed
+        ``self.filter == "exonic"``), so a caller-supplied mask has no meaning
+        here; reject it rather than ignore it.
+        """
+        if keep is not None or keep_offsets is not None:
+            raise NotImplementedError(
+                "Svar2Haps._haplotype_ilens does not accept a caller-supplied keep"
+                " mask: the read-bound kernel applies the exonic filter itself."
+            )
+        return self._haplotype_diffs(idx, np.asarray(regions, np.int32))
 
     def get_haps_and_shifts(
         self,
@@ -617,7 +804,7 @@ class Svar2Haps(Haps[_H]):
                 "get_haps_and_shifts expects splice_plan=None."
             )
         regions = np.asarray(regions, np.int32)
-        P = int(self.genotypes.shape[-2])
+        P = self.stored_ploidy
         b = len(idx)
         lengths = (regions[:, 2] - regions[:, 1]).astype(np.int64)
 
@@ -699,6 +886,52 @@ class Svar2Haps(Haps[_H]):
 
     # ---- tracks ----
 
+    def track_realigner(
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.int32],
+        shifts: NDArray[np.int32],
+        geno_idx: NDArray[np.integer],
+        track_lengths: NDArray[np.integer],
+        out_offsets: NDArray[np.integer],
+        keep: NDArray[np.bool_] | None,
+        keep_offsets: NDArray[np.integer] | None,
+        to_rc: NDArray[np.bool_] | None,
+        base_seed: int,
+    ) -> TrackRealigner:
+        """Prepare the per-batch state for the read-bound track path.
+
+        ``geno_idx``/``keep``/``keep_offsets``/``to_rc`` describe the SVAR1
+        sparse-genotype layout and the exonic filter, neither of which the
+        read-bound decode uses: the kernel re-derives its own per-contig ranges
+        from the store, and :meth:`check_track_realign_support` has already
+        rejected the reverse-complement and exonic cases.
+
+        Args:
+            idx: Flat ``(region, sample)`` dataset indices for the batch.
+            regions: ``(b, 3)`` contig/start/end of each query.
+            shifts: ``(b, p)`` per-haplotype jitter shifts.
+            geno_idx: Unused; see above.
+            track_lengths: ``(b,)`` reference span each track block is read over.
+            out_offsets: Unused; the kernel sizes each hap natively.
+            keep: Unused; see above.
+            keep_offsets: Unused; see above.
+            to_rc: Unused; see above.
+            base_seed: Seed for seed-dependent insertion fills.
+
+        Returns:
+            A realigner whose ``fill`` writes one track at a time.
+        """
+        del geno_idx, out_offsets, keep, keep_offsets, to_rc
+        return _Svar2TrackRealigner(
+            haps=self,
+            idx=idx,
+            regions=regions,
+            shifts=shifts,
+            track_lengths=track_lengths,
+            base_seed=base_seed,
+        )
+
     def realign_track_block(
         self,
         idx: NDArray[np.integer],
@@ -710,6 +943,7 @@ class Svar2Haps(Haps[_H]):
         params: NDArray[np.float64],
         strategy_id: int,
         base_seed: int,
+        per_hap: bool = False,
     ) -> tuple[NDArray[np.float32], NDArray[np.int64]]:
         """Haplotype-realign ONE track for a query block, returning a flat f32 buffer + offsets in global ``(b, P)`` C-order (row = ``q * P + p``).
 
@@ -726,35 +960,40 @@ class Svar2Haps(Haps[_H]):
            contig group EXACTLY like :meth:`get_haps_and_shifts` slices for haps.
 
         ``o_idx`` selects the interval row per query (``idx`` for SAMPLE tracks,
-        ``r_idx`` otherwise). Per-hap output length is ``ref_len + diff`` (the
-        kernel's native sizing), so the stitched offsets equal the haps'
-        ``hap_lengths`` in the same order.
+        ``r_idx`` otherwise). With ``per_hap`` (a per-haplotype track) it holds
+        ``b * P`` rows in ``(q, p)`` C-order instead, and step 1 paints one window
+        per ``(query, hap)`` row (each at its query's start and track length), so
+        each haplotype is realigned from its own window. Per-hap output length is
+        ``ref_len + diff`` (the kernel's native sizing), so the stitched offsets
+        equal the haps' ``hap_lengths`` in the same order.
         """
         if self.filter == "exonic":
             raise NotImplementedError(
                 "SVAR2 exonic filtering with haplotype-realigned tracks is not "
                 "supported yet."
             )
-        assert self.store is not None
         regions = np.asarray(regions, np.int32)
-        P = int(self.genotypes.shape[-2])
+        P = self.stored_ploidy
         b = len(idx)
 
         params_c = np.ascontiguousarray(params, np.float64)
         o_idx = np.asarray(o_idx)
         track_lengths = np.asarray(track_lengths, np.int64)
+        # windows per query: one, or one per hap for a per-haplotype track
+        w = P if per_hap else 1
+        o_idx_q = o_idx.reshape(b, w)
 
         cat_data: list[NDArray[np.float32]] = []
         cat_lens: list[NDArray[np.int64]] = []
         cat_query_order: list[NDArray[np.intp]] = []
         for ci, qsel, gi in self._gathered_groups(idx, regions, P):
             # (1) materialize ref-space track windows for this group's queries.
-            tl_g = track_lengths[qsel]
+            tl_g = np.repeat(track_lengths[qsel], w)
             track_ofsts_g = lengths_to_offsets(tl_g, np.int64)
             tracks_buf = np.empty(int(track_ofsts_g[-1]), np.float32)
             intervals_to_tracks(
-                offset_idxs=o_idx[qsel],
-                starts=regions[qsel, 1],
+                offset_idxs=o_idx_q[qsel].ravel(),
+                starts=np.repeat(regions[qsel, 1], w),
                 itv_starts=intervals.starts.data,
                 itv_ends=intervals.ends.data,
                 itv_values=intervals.values.data,
@@ -789,6 +1028,7 @@ class Svar2Haps(Haps[_H]):
                 # call byte-for-byte (issue #267).
                 np.ascontiguousarray(qsel, np.int64),
                 should_parallelize(g_total * 4),
+                per_hap=per_hap,
             )
             cat_data.append(np.asarray(out_data, np.float32))
             cat_lens.append(np.diff(np.asarray(out_off, np.int64)))
@@ -857,9 +1097,7 @@ class Svar2Haps(Haps[_H]):
         that :meth:`_reconstruct_variants`/:meth:`_reconstruct_variant_windows` use, so
         callers that only need cheap per-instance *measures* -- not the full
         reconstructed output -- can share this single counting entry point instead of
-        re-deriving the ``p_eff``/fold logic (or, worse, reading
-        ``self.genotypes``/``self.variants``, which are permanently-empty SVAR1-shaped
-        placeholders for this reconstructor -- see issue #315). Used by
+        re-deriving the ``p_eff``/fold logic. Used by
         ``Dataset._output_bytes_per_instance`` for the ``"variants"``/``"variant-windows"``
         estimate branches.
 
@@ -877,11 +1115,11 @@ class Svar2Haps(Haps[_H]):
               ``Dataset.n_variants()`` documents for the SVAR1 path.
             - ``ref_span_sum``: sum of ``1 + max(-ilen, 0)`` (the ``ref="window"``
               per-variant span) over the instance's variants.
-            - ``alt_bytes_sum``: sum of bare ALT-allele byte lengths over the
-              instance's variants.
+            - ``alt_bytes_sum``: sum of ALT-allele byte lengths over the instance's
+              variants, counting a pure deletion's anchor base (1 byte).
         """
         regions = np.asarray(regions, np.int32)
-        P = int(self.genotypes.shape[-2])
+        P = self.stored_ploidy
         b = len(idx)
 
         n_vars_total = np.zeros(b, np.int64)
@@ -924,7 +1162,8 @@ class Svar2Haps(Haps[_H]):
             span_csum = np.concatenate([[np.int64(0)], np.cumsum(span, dtype=np.int64)])
             row_span = span_csum[row_off[1:]] - span_csum[row_off[:-1]]
 
-            bytelen = np.diff(str_off)
+            # A pure deletion's empty ALT is emitted as its 1-byte anchor base.
+            bytelen = np.diff(str_off) + ((np.diff(str_off) == 0) & (ilen < 0))
             byte_csum = np.concatenate(
                 [[np.int64(0)], np.cumsum(bytelen, dtype=np.int64)]
             )
@@ -941,21 +1180,71 @@ class Svar2Haps(Haps[_H]):
 
         return n_vars_total, ref_span_sum, alt_bytes_sum
 
-    def _reconstruct_variants(
+    def ref_allele_bytes(
+        self,
+        idx: NDArray[np.integer],
+        regions: NDArray[np.integer],
+        payload: "tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]] | None" = None,
+    ) -> NDArray[np.int64]:
+        """Per-instance bytes of the ``ref`` field: ``reference[pos : pos + 1 + max(-ilen, 0)]`` summed.
+
+        The ``.svar2`` store carries no REF bytes; they are read from the
+        reference, so this equals :meth:`measure_variant_payload`'s ref span.
+
+        Args:
+            idx: Flat ``(region, sample)`` query indices for the block.
+            regions: ``(n_regions, 3)`` array of ``(contig_id, start, end)``.
+            payload: A precomputed :meth:`measure_variant_payload` result for the
+                same query; its REF span is returned without re-reading the store.
+
+        Returns:
+            ``(len(idx),)`` int64 REF byte total per instance.
+        """
+        if payload is None:
+            payload = self.measure_variant_payload(idx, regions)
+        return payload[1]
+
+    def prepare_var_fields(self, var_fields: list[str]) -> "Svar2Haps":
+        """Record ``var_fields``; SVAR2 has no storage to pre-load.
+
+        Field values are read on demand by the decode kernel
+        (``decode_variants_from_svar2_readbound``) straight from the ``.svar2``
+        store, so unlike SVAR1 there are no INFO/dosage/custom-FORMAT columns
+        to memmap ahead of time.
+
+        Args:
+            var_fields: The variant fields the dataset should emit.
+
+        Returns:
+            A new reconstructor with ``var_fields`` set.
+
+        Raises:
+            ValueError: ``"ref"`` is requested but there is no reference.
+        """
+        if "ref" in var_fields and self.reference is None:
+            raise ValueError(NO_REFERENCE_MSG)
+        return replace(self, var_fields=var_fields)
+
+    def _decode_variants(
         self, idx: NDArray[np.integer], regions: NDArray[np.integer]
-    ) -> RaggedVariants:
-        """Decode the per-query variant records (SoA) for a query block.
+    ) -> _DecodedVariants:
+        """Decode the per-query variant records (SoA) for a query block, in global ``(b, p_eff)`` row order.
+
+        Decodes each contig group with ``decode_variants_from_svar2_readbound``
+        and, when the block spans more than one contig, permutes the grouped
+        hap-rows back to the caller's ``(b, p_eff)`` order. Both the ragged
+        (:meth:`_reconstruct_variants`) and flat (:meth:`_reconstruct_flat_variants`)
+        outputs wrap the arrays this returns.
 
         Args:
             idx: Flat ``(region, sample)`` query indices for the block.
             regions: ``(n_regions, 3)`` array of ``(contig_id, start, end)``.
 
         Returns:
-            RaggedVariants: Per-query ragged variant records (position, indel length, ALT
-                bytes, and any requested INFO/FORMAT fields).
+            _DecodedVariants: Global-order variant buffers and their offsets.
         """
         regions = np.asarray(regions, np.int32)
-        P = int(self.genotypes.shape[-2])
+        P = self.stored_ploidy
         b = len(idx)
         p_eff = 1 if self.unphased_union else P
 
@@ -966,6 +1255,9 @@ class Svar2Haps(Haps[_H]):
         cat_ilen: list[NDArray[np.int32]] = []
         cat_alt: list[NDArray[np.uint8]] = []
         cat_var_bytelen: list[NDArray[np.int64]] = []
+        cat_ref: list[NDArray[np.uint8]] = []
+        cat_ref_bytelen: list[NDArray[np.int64]] = []
+        want_ref = "ref" in self.var_fields
         cat_query_order: list[NDArray[np.intp]] = []
         cat_fields: list[list[NDArray]] = []
         for ci, qsel, gi in self._gathered_groups(idx, regions, P):
@@ -990,11 +1282,29 @@ class Svar2Haps(Haps[_H]):
             var_off = np.asarray(var_off, np.int64)
             if self.unphased_union:
                 var_off = np.ascontiguousarray(var_off[::P])
-            str_off = np.asarray(str_off, np.int64)
+            pos = np.asarray(pos, np.int32)
+            ilen = np.asarray(ilen, np.int32)
+            # A deletion's anchor base is not stored: read it from this group's
+            # contig so no deletion has an empty ALT.
+            ref_ = self._ref_for_contig(ci)[0]
+            alt_bytes, str_off = anchor_empty_deletions(
+                np.asarray(alt_bytes, np.uint8),
+                np.asarray(str_off, np.int64),
+                pos,
+                ilen,
+                ref_,
+            )
+            if want_ref:
+                assert self.reference is not None
+                r_lens, r_data = _ref_alleles(
+                    ref_, pos, ilen, np.uint8(self.reference.pad_char)
+                )
+                cat_ref.append(r_data)
+                cat_ref_bytelen.append(r_lens)
             cat_var_lens.append(np.diff(var_off))
-            cat_pos.append(np.asarray(pos, np.int32))
-            cat_ilen.append(np.asarray(ilen, np.int32))
-            cat_alt.append(np.asarray(alt_bytes, np.uint8))
+            cat_pos.append(pos)
+            cat_ilen.append(ilen)
+            cat_alt.append(alt_bytes)
             cat_var_bytelen.append(np.diff(str_off))
             cat_query_order.append(qsel)
 
@@ -1002,24 +1312,26 @@ class Svar2Haps(Haps[_H]):
                 self._type_field_bufs(field_bufs, field_isizes, req_keys, field_dtypes)
             )
 
+        shape = (b, p_eff, None)
+
         # Single contig group: grouped order already equals global (b, P) order,
         # so the reorder is the identity and every concatenate is a 1-element no-op.
         # Skip both (the numpy reorder otherwise dominates single-contig reads).
         if len(cat_pos) == 1:
-            shape = (b, p_eff, None)
-            var_off_g = lengths_to_offsets(cat_var_lens[0], np.int64)
-            str_off_g = lengths_to_offsets(cat_var_bytelen[0], np.int64)
-            extra = {
-                k: Ragged.from_offsets(cat_fields[0][j], shape, var_off_g)
-                for j, k in enumerate(req_keys)
-            }
-            return RaggedVariants(
-                alt=Ragged.from_offsets(
-                    cat_alt[0].view("S1"), shape, var_off_g, str_offsets=str_off_g
+            return _DecodedVariants(
+                shape=shape,
+                var_off=lengths_to_offsets(cat_var_lens[0], np.int64),
+                pos=cat_pos[0],
+                ilen=cat_ilen[0],
+                alt=cat_alt[0],
+                alt_str_off=lengths_to_offsets(cat_var_bytelen[0], np.int64),
+                fields=dict(zip(req_keys, cat_fields[0])),
+                ref=cat_ref[0] if want_ref else None,
+                ref_str_off=(
+                    lengths_to_offsets(cat_ref_bytelen[0], np.int64)
+                    if want_ref
+                    else None
                 ),
-                start=Ragged.from_offsets(cat_pos[0], shape, var_off_g),
-                ilen=Ragged.from_offsets(cat_ilen[0], shape, var_off_g),
-                **extra,
             )
 
         # Concatenate grouped outputs, then permute hap-rows back to global order.
@@ -1046,30 +1358,203 @@ class Svar2Haps(Haps[_H]):
         else:
             pos_g = pos_c[src]
             ilen_g = ilen_c[src]
-        alt_g, alt_var_off_g, alt_str_off_g = _ragged_arange_gather_2level(
+        alt_g, _alt_var_off_g, alt_str_off_g = _ragged_arange_gather_2level(
             alt_c, grouped_var_off, grouped_str_off, perm
         )
 
-        shape = (b, p_eff, None)
-        pos_r = Ragged.from_offsets(pos_g, shape, var_off_g)
-        ilen_r = Ragged.from_offsets(ilen_g, shape, var_off_g)
-        alt_r = Ragged.from_offsets(
-            alt_g.view("S1"), shape, alt_var_off_g, str_offsets=alt_str_off_g
-        )
-        extra = {}
+        ref_g: NDArray[np.uint8] | None = None
+        ref_str_off_g: NDArray[np.int64] | None = None
+        if want_ref:
+            ref_c = np.concatenate(cat_ref) if cat_ref else np.zeros(0, np.uint8)
+            grouped_ref_off = lengths_to_offsets(
+                np.concatenate(cat_ref_bytelen)
+                if cat_ref_bytelen
+                else np.zeros(0, np.int64),
+                np.int64,
+            )
+            ref_g, _ref_var_off_g, ref_str_off_g = _ragged_arange_gather_2level(
+                ref_c, grouped_var_off, grouped_ref_off, perm
+            )
+
+        fields: dict[str, NDArray] = {}
         for j, k in enumerate(req_keys):
             fc = (
                 np.concatenate([g[j] for g in cat_fields])
                 if cat_fields
                 else np.zeros(0, field_dtypes[j])
             )
-            fg = fc[:0].copy() if src.size == 0 else fc[src]
-            extra[k] = Ragged.from_offsets(fg, shape, var_off_g)
-        return RaggedVariants(alt=alt_r, start=pos_r, ilen=ilen_r, **extra)
+            fields[k] = fc[:0].copy() if src.size == 0 else fc[src]
+        return _DecodedVariants(
+            shape=shape,
+            var_off=var_off_g,
+            pos=pos_g,
+            ilen=ilen_g,
+            alt=alt_g,
+            alt_str_off=alt_str_off_g,
+            fields=fields,
+            ref=ref_g,
+            ref_str_off=ref_str_off_g,
+        )
+
+    def _reconstruct_variants(
+        self, idx: NDArray[np.integer], regions: NDArray[np.integer]
+    ) -> RaggedVariants:
+        """Decode the per-query variant records (SoA) for a query block.
+
+        Args:
+            idx: Flat ``(region, sample)`` query indices for the block.
+            regions: ``(n_regions, 3)`` array of ``(contig_id, start, end)``.
+
+        Returns:
+            RaggedVariants: Per-query ragged variant records (position, indel length, ALT
+                bytes, and any requested INFO/FORMAT fields).
+        """
+        d = self._decode_variants(idx, regions)
+        if self.dummy_variant is not None or d.ref is not None:
+            # Empty-group fill and REF alleles live on the flat type; route through it so ragged
+            # output honors dummy_variant exactly as SVAR1 does (its ragged output
+            # is also the flat result converted at the query boundary).
+            flat = self._flat_from_decoded(
+                d, regions, include_ilen=True, want_flank=False
+            )
+            if self.dummy_variant is not None:
+                flat = flat.fill_empty_groups(
+                    self.dummy_variant, unk=self.unknown_token
+                )
+            return flat.to_ragged()
+        extra = {
+            k: Ragged.from_offsets(v, d.shape, d.var_off) for k, v in d.fields.items()
+        }
+        return RaggedVariants(
+            alt=Ragged.from_offsets(
+                d.alt.view("S1"), d.shape, d.var_off, str_offsets=d.alt_str_off
+            ),
+            start=Ragged.from_offsets(d.pos, d.shape, d.var_off),
+            ilen=Ragged.from_offsets(d.ilen, d.shape, d.var_off),
+            **extra,
+        )
+
+    def _reconstruct_flat_variants(
+        self, idx: NDArray[np.integer], regions: NDArray[np.integer]
+    ) -> _FlatVariants:
+        """Flat ``variants`` output for svar2: :class:`_FlatVariants` plus ride-along ``flank_tokens``.
+
+        Runs the shared variants-mode ``assemble_variant_buffers`` kernel (the one
+        SVAR1's ``get_variants_flat`` uses) over the already-decoded, global-order
+        arrays via an identity gather, so alt bytes and ``flank_tokens`` come out of
+        the same code as ``.svar``. Fields mirror ``.svar``'s flat output: ``alt``,
+        ``start``, ``ilen`` (only when requested), then requested store
+        INFO/FORMAT fields in ``var_fields`` order.
+
+        ``alt`` gives a pure deletion its anchor base ``reference[start]`` (svar2
+        does not store it), so it matches ``.svar``. ``start``/``ilen`` are
+        identical to ``.svar`` (the deletion's ``start`` is the anchor position),
+        so the flank span ``[start, start - min(ilen, 0) + 1)`` and therefore
+        ``flank_tokens`` are byte-identical to ``.svar`` without re-anchoring.
+        """
+        d = self._decode_variants(idx, regions)
+        want_flank = bool(self.flank_length and self.token_lut is not None)
+        flat = self._flat_from_decoded(
+            d, regions, include_ilen="ilen" in self.var_fields, want_flank=want_flank
+        )
+        if self.dummy_variant is not None:
+            flat = flat.fill_empty_groups(self.dummy_variant, unk=self.unknown_token)
+        return flat
+
+    def _flat_from_decoded(
+        self,
+        d: _DecodedVariants,
+        regions: NDArray[np.integer],
+        include_ilen: bool,
+        want_flank: bool,
+    ) -> _FlatVariants:
+        """Wrap decoded variants as :class:`_FlatVariants`, optionally with ``flank_tokens``.
+
+        Args:
+            d: The block's decoded variants (global row order).
+            regions: ``(n_regions, 3)`` array of ``(contig_id, start, end)``.
+            include_ilen: Emit the ``ilen`` field.
+            want_flank: Compute ride-along ``flank_tokens`` (needs ``flank_length``,
+                ``token_lut`` and a reference).
+
+        Returns:
+            _FlatVariants: The flat variants, without any dummy fill.
+        """
+        b, p_eff = cast(int, d.shape[0]), cast(int, d.shape[1])
+        n_var = len(d.pos)
+        regions = np.asarray(regions, np.int32)
+
+        L = int(self.flank_length or 0) if want_flank else 0
+        if want_flank:
+            ref = self.reference
+            assert ref is not None, "flank tokens need a reference genome"
+            # reference.offsets is in dataset-contig order, so regions[:, 0]
+            # indexes it directly (as for SVAR1's get_variants_flat).
+            v_contigs = np.repeat(
+                np.repeat(regions[:, 0], p_eff), np.diff(d.var_off)
+            ).astype(np.int32)
+            ref_arr, ref_off, pad_char = ref.reference, ref.offsets, ref.pad_char
+        else:
+            v_contigs = np.zeros(n_var, np.int32)
+            ref_arr, ref_off, pad_char = np.zeros(0, np.uint8), np.zeros(1, np.int64), 0
+
+        bufs = _assemble_variant_buffers_rust(
+            0,  # variants mode
+            np.arange(n_var, dtype=np.int32),  # identity v_idxs (data pre-gathered)
+            d.var_off,
+            d.alt,
+            d.alt_str_off,
+            d.ref,  # REF alleles, read from the reference (None unless requested)
+            d.ref_str_off,
+            d.ref is not None,  # want_ref_bytes
+            want_flank,
+            0,  # ref_mode (unused in variants mode)
+            0,  # alt_mode (unused)
+            L,
+            self.token_lut,
+            v_contigs,
+            d.pos,
+            d.ilen,
+            ref_arr,
+            ref_off,
+            pad_char,
+            self.flank_source == "haplotype",  # hap_flanks
+        )
+
+        alt_data, alt_seq_off = bufs["alt"]
+        fields: dict[str, Any] = {
+            "alt": _FlatAlleles(
+                np.asarray(alt_data, np.uint8),
+                np.asarray(alt_seq_off, np.int64),
+                d.var_off,
+                d.shape,
+            ),
+            "start": _Flat.from_offsets(d.pos, d.shape, d.var_off),
+        }
+        if d.ref is not None:
+            ref_data, ref_seq_off = bufs["ref"]
+            fields["ref"] = _FlatAlleles(
+                np.asarray(ref_data, np.uint8),
+                np.asarray(ref_seq_off, np.int64),
+                d.var_off,
+                d.shape,
+            )
+        if include_ilen:
+            fields["ilen"] = _Flat.from_offsets(d.ilen, d.shape, d.var_off)
+        for k, v in d.fields.items():
+            fields[k] = _Flat.from_offsets(v, d.shape, d.var_off)
+
+        flat = _FlatVariants(fields)
+        if "flank_tokens" in bufs:
+            tok, off = bufs["flank_tokens"]
+            flat.flank_tokens = _Flat.from_offsets(
+                tok, (b, p_eff, None, 2 * L), np.asarray(off, np.int64)
+            )
+        return flat
 
     def _reconstruct_variant_windows(
         self, idx: NDArray[np.integer], regions: NDArray[np.integer]
-    ) -> _FlatVariantWindows:
+    ) -> FlatVariantWindows:
         """Variant-windows for svar2: decode variants per contig group, then run the shared ``assemble_variant_buffers`` window kernel over the decoded arrays via an identity gather.
 
         ``ref="allele"`` is blocked upstream, so ref is always a
@@ -1085,7 +1570,7 @@ class Svar2Haps(Haps[_H]):
         include_ilen = "ilen" in self.var_fields
 
         regions = np.asarray(regions, np.int32)
-        P = int(self.genotypes.shape[-2])
+        P = self.stored_ploidy
         b = len(idx)
 
         p_eff = 1 if self.unphased_union else P
@@ -1131,6 +1616,11 @@ class Svar2Haps(Haps[_H]):
             )
             n_var = int(len(pos))
             ref_, ref_offsets = self._ref_for_contig(ci)
+            # Every deletion carries its anchor base (a no-op for SVAR1 parity,
+            # which stores it; SVAR2 decodes an empty ALT).
+            alt_bytes, str_off = anchor_empty_deletions(
+                alt_bytes, str_off, pos, ilen, ref_
+            )
             bufs = _assemble_variant_buffers_rust(
                 1,  # windows mode
                 np.arange(n_var, dtype=np.int32),  # identity v_idxs (data pre-gathered)
@@ -1151,6 +1641,7 @@ class Svar2Haps(Haps[_H]):
                 ref_,
                 ref_offsets,
                 self.reference.pad_char,
+                opt.flank_source == "haplotype",  # hap_flanks
             )
 
             cat_row_off.append(row_off)
@@ -1178,12 +1669,12 @@ class Svar2Haps(Haps[_H]):
                 fields["ilen"] = _Flat.from_offsets(cat_ilen[0], shape, row_off)
             for j, k in enumerate(req_keys):
                 fields[k] = _Flat.from_offsets(cat_fields[0][j], shape, row_off)
-            win = _FlatVariantWindows(fields)
+            win = FlatVariantWindows(fields)
             for name in win_data:
                 setattr(
                     win,
                     name,
-                    _FlatWindow(
+                    FlatWindow(
                         win_data[name][0], win_seq_off[name][0], row_off, wshape
                     ),
                 )
@@ -1212,7 +1703,7 @@ class Svar2Haps(Haps[_H]):
                 )
                 fg = fc[:0].copy() if src.size == 0 else fc[src]
                 fields[k] = _Flat.from_offsets(fg, shape, row_off_g)
-            win = _FlatVariantWindows(fields)
+            win = FlatVariantWindows(fields)
             for name in win_data:
                 data_c = np.concatenate(win_data[name])
                 grouped_seq_off = lengths_to_offsets(
@@ -1221,7 +1712,7 @@ class Svar2Haps(Haps[_H]):
                 nd, nvar, nseq = _ragged_arange_gather_2level(
                     data_c, grouped_row_off, grouped_seq_off, perm
                 )
-                setattr(win, name, _FlatWindow(nd, nseq, nvar, wshape))
+                setattr(win, name, FlatWindow(nd, nseq, nvar, wshape))
 
         if self.dummy_variant is not None:
             win = win.fill_empty_groups(
@@ -1233,9 +1724,7 @@ class Svar2Haps(Haps[_H]):
 
     def _guard_unsupported(self, splice_plan: "SplicePlan | None") -> None:
         if self.min_af is not None or self.max_af is not None:
-            raise NotImplementedError(
-                "min_af/max_af filtering is not supported for svar2 datasets yet."
-            )
+            raise ValueError(AF_UNSUPPORTED_MSG)
         # No unphased_union guard: variants/variant-windows honor it via the
         # ploidy-1 fold in their reconstructors; haplotypes/annotated + union is
         # blocked upstream in _impl.py, and the haps/track spine ignores union
@@ -1289,7 +1778,7 @@ class Svar2Haps(Haps[_H]):
         ):
             return memo[3]
 
-        R_all, S_all = int(self.genotypes.shape[0]), int(self.genotypes.shape[1])
+        R_all, S_all = self.n_regions, self.n_samples
         r_q, si_q = np.unravel_index(idx, (R_all, S_all))
         groups: list[_GatheredGroup] = [
             (ci, qsel, self._gather_inputs(r_q[qsel], si_q[qsel], regions[qsel], P))
@@ -1350,20 +1839,14 @@ class Svar2Haps(Haps[_H]):
     ) -> _GatherInputs:
         """Cache-slice a per-contig query block into the read-bound FFI inputs.
 
-        Fancy-indexes the memmapped cache (sub-linear; no per-read search). The
-        vk_* rows come out ``(n, P, 2)`` -> reshaped ``(n*P, 2)`` in row = q*P+p
-        order, which is exactly what the kernel expects.
+        The ``vk_*`` rows come back ``(n * P, 2)`` in ``row = q * P + p`` order,
+        which is exactly what the kernel expects; how they are found is the range
+        layout's business (see ``_svar2_ranges``).
         """
-        assert self.cache is not None
         c = self.cache
         region_starts = np.ascontiguousarray(regions_grp[:, 1], np.uint32)
         orig_samples = np.ascontiguousarray(c.sample_cols[si_q], np.int64)
-        vk_snp = np.ascontiguousarray(
-            np.asarray(c.vk_snp_range[r_q, si_q]).reshape(-1, 2), np.int64
-        )
-        vk_indel = np.ascontiguousarray(
-            np.asarray(c.vk_indel_range[r_q, si_q]).reshape(-1, 2), np.int64
-        )
+        vk_snp, vk_indel = c.ranges.lookup(r_q, si_q, P)
         dense_snp = np.ascontiguousarray(np.asarray(c.dense_snp_range[r_q]), np.int64)
         dense_indel = np.ascontiguousarray(
             np.asarray(c.dense_indel_range[r_q]), np.int64
@@ -1444,3 +1927,46 @@ class Svar2Haps(Haps[_H]):
             "Ragged[np.bytes_]",
             _Flat.from_offsets(out_data, (b, P, None), out_off).view("S1"),
         )
+
+
+@dataclass(slots=True)
+class _Svar2TrackRealigner:
+    """SVAR2 :class:`TrackRealigner`: two standalone kernels per track.
+
+    Thin per-batch holder around :meth:`Svar2Haps.realign_track_block`, which
+    does its own per-contig cache slicing and therefore has no batch-scoped
+    arrays worth precomputing here.
+    """
+
+    haps: "Svar2Haps"
+    idx: NDArray[np.integer]
+    regions: NDArray[np.int32]
+    shifts: NDArray[np.int32]
+    track_lengths: NDArray[np.integer]
+    base_seed: int
+
+    def fill(
+        self,
+        out: NDArray[np.float32],
+        o_idx: NDArray[np.integer],
+        intervals: RaggedIntervals,
+        params: NDArray[np.float64],
+        strategy_id: int,
+        per_hap: bool = False,
+    ) -> None:
+        """Fill one track's block from the read-bound realign kernels (``per_hap``: see :class:`TrackRealigner`)."""
+        block_data, _block_off = self.haps.realign_track_block(
+            idx=self.idx,
+            o_idx=o_idx,
+            regions=self.regions,
+            shifts=self.shifts,
+            track_lengths=self.track_lengths,
+            intervals=intervals,
+            params=np.ascontiguousarray(params, np.float64),
+            strategy_id=int(strategy_id),
+            base_seed=int(self.base_seed),
+            per_hap=per_hap,
+        )
+        # block_data is (b, P) C-ordered with per-hap lengths == hap_lengths, so
+        # its offsets equal the caller's per-track offsets; copy into the slice.
+        out[:] = block_data

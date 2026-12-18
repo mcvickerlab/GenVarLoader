@@ -53,11 +53,7 @@ pub(crate) fn rc_row(row: &mut [u8]) {
 }
 
 /// Reverse AND complement bytes within each masked row via `rc_row`.
-pub fn rc_flat_rows_inplace(
-    data: &mut [u8],
-    offsets: ArrayView1<i64>,
-    to_rc: ArrayView1<bool>,
-) {
+pub fn rc_flat_rows_inplace(data: &mut [u8], offsets: ArrayView1<i64>, to_rc: ArrayView1<bool>) {
     for i in 0..to_rc.len() {
         if !to_rc[i] {
             continue;

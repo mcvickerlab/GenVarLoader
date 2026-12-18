@@ -14,15 +14,10 @@ pub mod store;
 /// absolute indices into `variant_idxs`. The batch-row -> CSR-row map is the identity
 /// `bi * ploidy + p`, so callers (e.g. `svar1_generate_batch`) rebuild it locally over
 /// just their batch slice rather than carrying a window-scale copy here.
+#[derive(Default)]
 pub struct Svar1Window {
     pub o_starts: Vec<i64>,
     pub o_stops: Vec<i64>,
-}
-
-impl Default for Svar1Window {
-    fn default() -> Self {
-        Svar1Window { o_starts: Vec::new(), o_stops: Vec::new() }
-    }
 }
 
 #[cfg(test)]
@@ -39,7 +34,7 @@ mod link_tests {
     /// Smoke: the ungated genoray SVAR1 query API is visible from gvl's crate.
     #[test]
     fn svar1_query_symbols_are_linkable() {
-        use genoray_core::svar1_query::{Svar1Reader, find_ranges, var_ranges};
+        use genoray_core::svar1_query::{find_ranges, var_ranges, Svar1Reader};
         let _ = Svar1Reader::open;
         let _ = var_ranges;
         let _ = find_ranges;

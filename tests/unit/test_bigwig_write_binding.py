@@ -18,11 +18,15 @@ def test_bigwig_write_binding_roundtrip(tmp_path):
     starts_arr = np.memmap(out / "starts.npy", dtype=np.int32, mode="r")
     ends_arr = np.memmap(out / "ends.npy", dtype=np.int32, mode="r")
     values_arr = np.memmap(out / "values.npy", dtype=np.float32, mode="r")
-    offsets = np.memmap(out / "offsets.npy", dtype=np.int64, mode="r")
-    # 2 regions x 2 samples -> offsets length 5
-    assert len(offsets) == 2 * 2 + 1
-    assert offsets[0] == 0
-    assert offsets[-1] == len(starts_arr)
+    rows = np.fromfile(out / "rows.npy", dtype=np.int64).reshape(-1, 2)
+    bounds = np.fromfile(out / "bounds.npy", dtype=np.int32).reshape(-1, 2)
+    # 2 regions x 2 samples -> 4 [lo, hi) slices of the shared streams
+    assert rows.shape == (2 * 2, 2)
+    assert (rows[:, 0] <= rows[:, 1]).all()
+    assert rows.min() >= 0 and rows.max() <= len(starts_arr)
+    np.testing.assert_array_equal(bounds, [[0, 200], [50, 110]])
+    # the regions overlap, so each sample's intervals are stored once
+    assert len(starts_arr) < (rows[:, 1] - rows[:, 0]).sum()
     assert len(starts_arr) == len(ends_arr) == len(values_arr)
     assert starts_arr.dtype == np.int32
     assert ends_arr.dtype == np.int32

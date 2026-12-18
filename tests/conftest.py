@@ -177,6 +177,36 @@ def _svar2_slot_src(tmp_path_factory) -> tuple[Path, Path]:
 
 
 @pytest.fixture(scope="session")
+def svar2_slot_store(_svar2_slot_src, tmp_path_factory) -> Path:
+    """The ``.svar2`` store built from `_svar2_slot_src`.
+
+    Shared and session-scoped, so consumers must treat it as READ-ONLY: copy it
+    into ``tmp_path`` before mutating anything inside it, or the corruption
+    leaks into every later consumer of this fixture.
+    """
+    from genoray import _core
+    from genoray._pipeline_args import FieldSpec, PlanSettings, RegionSpec
+
+    bcf, ref = _svar2_slot_src
+    store = tmp_path_factory.mktemp("svar2_slot_store") / "store.svar2"
+    _core.run_conversion_pipeline(
+        vcf_path=str(bcf),
+        reference_path=str(ref),
+        output_dir=str(store),
+        regions=RegionSpec(chroms=["chr1"], samples=["S0", "S1"]),
+        fields=FieldSpec(),
+        plan=PlanSettings(
+            chunk_size=25_000,
+            max_threads=1,
+            long_allele_capacity=8 * 1024 * 1024,
+        ),
+        ploidy=2,
+    )
+    assert (store / "meta.json").exists(), "svar2 conversion did not finish"
+    return store
+
+
+@pytest.fixture(scope="session")
 def svar2_slot_reference(_svar2_slot_src):
     """Opened ``gvl.Reference`` matching `phased_svar2_gvl`'s tiny chr1.
 
@@ -192,7 +222,7 @@ def svar2_slot_reference(_svar2_slot_src):
 
 
 @pytest.fixture(scope="session")
-def phased_svar2_gvl(_svar2_slot_src, tmp_path_factory) -> Path:
+def phased_svar2_gvl(svar2_slot_store, tmp_path_factory) -> Path:
     """A gvl dataset written from a ``.svar2`` source -> opens as ``Svar2Haps``.
 
     Reproduces the Phase-0-pinned record class for #315 (see
@@ -215,24 +245,11 @@ def phased_svar2_gvl(_svar2_slot_src, tmp_path_factory) -> Path:
     empirically before picking 80 (green up to ~40 regions, red by 60+).
     """
     import polars as pl
-    from genoray import SparseVar2, _core
+    from genoray import SparseVar2
 
     import genvarloader as gvl
 
-    bcf, ref = _svar2_slot_src
-    store = tmp_path_factory.mktemp("svar2_slot_store") / "store.svar2"
-    _core.run_conversion_pipeline(
-        str(bcf),
-        str(ref),
-        ["chr1"],
-        str(store),
-        ["S0", "S1"],
-        25_000,
-        2,
-        1,
-        8 * 1024 * 1024,
-    )
-    assert (store / "meta.json").exists(), "svar2 conversion did not finish"
+    store = svar2_slot_store
 
     n_regions = 80
     bed = pl.DataFrame(
@@ -252,6 +269,101 @@ def phased_svar2_gvl(_svar2_slot_src, tmp_path_factory) -> Path:
         overwrite=True,
     )
     return out
+
+
+# --- shared 2-sample .svar2 fixture -----------------------------------------
+#
+# Consolidates six byte-identical private `svar2_store` fixtures that used to
+# live in tests/test_svar2_reconstruct.py, tests/unit/dataset/test_svar2_store.py,
+# tests/unit/dataset/test_svar2_link.py, and tests/dataset/test_svar2_readbound_
+# {variants,haps,diffs}.py. Named `svar2_store_2s` (not `svar2_store`) because
+# tests/dataset/conftest.py separately defines a 3-sample `svar2_store` -- three
+# of the folded-in modules live under tests/dataset/ and would otherwise
+# silently shadow that fixture. tests/dataset/test_svar2_readbound_tracks.py
+# keeps its own private fixture: its VCF carries a fourth variant and is not a
+# duplicate of `_SVAR2_VCF_2S` above. It IS byte-identical to the
+# `_SVAR2_SLOT_REF` / `_SVAR2_SLOT_VCF` / `_svar2_slot_src` fixture defined
+# elsewhere in this file; folding it into that fixture is tracked separately
+# and deliberately out of scope here.
+
+# 40 bp reference (chr1). VCF POS (1-based) -> 0-based: SNP@2 (A>G), INS@6
+# (C>CAT), DEL@11 (GTA>G, ilen -2). Genotypes exercise both samples and both
+# ploids.
+_SVAR2_REF = "ACAGTACATGGGTACTAGCTAGGCTAACCGGTTAACCGGT"
+
+_SVAR2_VCF_2S = """\
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=40>
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\tS1
+chr1\t3\t.\tA\tG\t.\t.\t.\tGT\t1|0\t0|0
+chr1\t7\t.\tC\tCAT\t.\t.\t.\tGT\t0|1\t1|1
+chr1\t12\t.\tGTA\tG\t.\t.\t.\tGT\t1|1\t0|1
+"""
+
+
+def _build_svar2(vcf_text: str, samples: list[str], d: Path, name: str) -> Path:
+    """Write a VCF + FASTA under ``d`` and convert them to a .svar2 store.
+
+    Args:
+        vcf_text: Full VCF text, including header.
+        samples: Sample names to convert, in the order genoray should store them.
+        d: Directory to build in.
+        name: Basename of the resulting store directory.
+
+    Returns:
+        Path to the finished ``.svar2`` store.
+    """
+    from genoray import _core
+    from genoray._pipeline_args import FieldSpec, PlanSettings, RegionSpec
+
+    ref = d / "ref.fa"
+    ref.write_text(f">chr1\n{_SVAR2_REF}\n")
+    subprocess.run(["samtools", "faidx", str(ref)], check=True)
+
+    vcf = d / "in.vcf"
+    vcf.write_text(vcf_text)
+    bcf = d / "in.bcf"
+    subprocess.run(["bcftools", "view", "-Ob", "-o", str(bcf), str(vcf)], check=True)
+    subprocess.run(["bcftools", "index", str(bcf)], check=True)
+
+    out = d / name
+    _core.run_conversion_pipeline(
+        vcf_path=str(bcf),
+        reference_path=str(ref),
+        output_dir=str(out),
+        regions=RegionSpec(chroms=["chr1"], samples=samples),
+        fields=FieldSpec(),
+        plan=PlanSettings(
+            chunk_size=25_000,
+            max_threads=1,
+            long_allele_capacity=8 * 1024 * 1024,
+        ),
+        ploidy=2,
+    )
+    assert (out / "meta.json").exists(), "conversion did not finish"
+    return out
+
+
+@pytest.fixture(scope="session")
+def svar2_store_2s(tmp_path_factory) -> Path:
+    """A two-sample (S0, S1) .svar2 store.
+
+    Named apart from the dataset suite's three-sample ``svar2_store`` on purpose:
+    six of this fixture's former copies were private duplicates, three of which
+    lived in ``tests/dataset/`` and silently shadowed ``tests/dataset/conftest.py``'s
+    same-named three-sample fixture.
+
+    Session-scoped, and therefore SHARED: treat it as READ-ONLY. A test that
+    needs to mutate the store must ``shutil.copytree`` it into ``tmp_path`` and
+    mutate the copy. Mutating it in place corrupts every later consumer, and the
+    resulting failures surface in other modules -- when
+    ``test_fingerprint_detects_mutated_store`` appended one byte to a ``.bin``
+    here, it produced 17 failures plus a Rust ``cast_slice`` panic. That is why
+    this fixture was module-scoped until the mutating test was fixed to copy.
+    """
+    d = tmp_path_factory.mktemp("svar2_2s")
+    return _build_svar2(_SVAR2_VCF_2S, ["S0", "S1"], d, "store")
 
 
 # --- 1kg datasets (slow tier) ------------------------------------------------

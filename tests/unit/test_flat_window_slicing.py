@@ -5,7 +5,7 @@ import genvarloader as gvl
 
 
 def _win_eq(a, b):
-    """Compare two _FlatVariantWindows via to_ragged() awkward lists."""
+    """Compare two FlatVariantWindows via to_ragged() awkward lists."""
     da, db = a.to_ragged(), b.to_ragged()
     assert set(da) == set(db), f"keys differ: {set(da)} vs {set(db)}"
     for k in da:
@@ -30,7 +30,7 @@ def test_flat_variant_windows_slice_matches_per_item():
     )
     r = np.array([0, 0, 1], np.intp)
     s = np.array([0, 1, 0], np.intp)
-    batch = ds[r, s]  # one _FlatVariantWindows over 3 instances
+    batch = ds[r, s]  # one FlatVariantWindows over 3 instances
     sliced = batch[1:3]  # instances 1,2
     expected = ds[r[1:3], s[1:3]]
     _win_eq(sliced, expected)

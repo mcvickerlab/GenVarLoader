@@ -47,6 +47,29 @@ def bigwig_intervals(
         values (NDArray[float32]): Shape = (intervals) Values.
     """
 
+def decode_track_rows(
+    rows: NDArray[np.int64],
+    row_ranges: NDArray[np.int64],
+    anchors: NDArray[np.int32],
+    gaps: NDArray[np.uint8],
+    gaps_width: int,
+    gaps_exc_idx: NDArray[np.int64],
+    gaps_exc_val: NDArray[np.int64],
+    lengths: NDArray[np.uint8],
+    lengths_width: int,
+    lengths_exc_idx: NDArray[np.int64],
+    lengths_exc_val: NDArray[np.int64],
+    values: NDArray[np.uint8],
+    values_width: int,
+    value_lut: NDArray[np.float32],
+    clip: NDArray[np.int32],
+    parallel: bool,
+) -> tuple[
+    NDArray[np.int32], NDArray[np.int32], NDArray[np.float32], NDArray[np.int64]
+]:
+    """Decode rows of an encoded (format 3) track into packed ``(starts, ends, values, offsets)``."""
+    ...
+
 def intervals_to_tracks(
     offset_idxs: NDArray[np.int64],
     starts: NDArray[np.int32],

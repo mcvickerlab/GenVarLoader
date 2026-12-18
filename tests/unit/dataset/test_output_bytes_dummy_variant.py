@@ -2,7 +2,7 @@
 
 Pins the fix in ``Dataset._output_bytes_per_instance`` for the case where a
 (region, sample, ploid) group gets dummy-filled by
-``_FlatVariants.fill_empty_groups`` / ``_FlatVariantWindows.fill_empty_groups``
+``_FlatVariants.fill_empty_groups`` / ``FlatVariantWindows.fill_empty_groups``
 -- either because it has 0 real on-disk variants, or (the regression this
 file targets) because ``min_af``/``max_af`` filtering removes all of that
 group's real variants even though it had some on-disk. In the latter case,
@@ -29,6 +29,7 @@ from __future__ import annotations
 from multiprocessing.shared_memory import SharedMemory
 
 import numpy as np
+import pytest
 
 import genvarloader as gvl
 from genvarloader._shm_layout import HEADER_RESERVED, write_chunk
@@ -107,6 +108,7 @@ def test_variants_flank_tokens_dummy_variant_bound(phased_svar_gvl, reference):
     _assert_estimate_covers_actual(ds)
 
 
+@pytest.mark.filterwarnings("ignore:min_af/max_af are deprecated:DeprecationWarning")
 def test_variant_windows_af_filter_dummy_variant_bound(phased_svar_gvl, reference):
     """Regression: AF filtering can dummy-fill a group that had real on-disk variants.
 
@@ -147,6 +149,7 @@ def test_variant_windows_af_filter_dummy_variant_bound(phased_svar_gvl, referenc
     _assert_estimate_covers_actual(ds)
 
 
+@pytest.mark.filterwarnings("ignore:min_af/max_af are deprecated:DeprecationWarning")
 def test_variants_af_filter_dummy_variant_bound(phased_svar_gvl, reference):
     """Same AF-filter + dummy_variant regression, for flat variants.
 
@@ -169,6 +172,7 @@ def test_variants_af_filter_dummy_variant_bound(phased_svar_gvl, reference):
     _assert_estimate_covers_actual(ds)
 
 
+@pytest.mark.filterwarnings("ignore:min_af/max_af are deprecated:DeprecationWarning")
 def test_variants_af_filter_flank_tokens_dummy_variant_bound(
     phased_svar_gvl, reference
 ):

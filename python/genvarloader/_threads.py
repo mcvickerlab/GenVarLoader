@@ -9,10 +9,12 @@ time). Idempotent.
 Environment variables:
 - GVL_NUM_THREADS: Set worker count explicitly (default: cgroup cpuset or
   os.cpu_count). Overrides cgroup detection.
-- GVL_FORCE_PARALLEL: Force parallelization even for small inputs
-  (default: use size threshold). Set to a truthy value (1, true, yes, on).
-  The threshold is an absolute byte floor and does not scale with the worker
-  count (issue #349).
+- GVL_FORCE_PARALLEL: **Deprecated** (issue #469); use
+  ``with_settings(parallel=True)`` instead. Still honoured for one release,
+  with a :class:`DeprecationWarning`. Forces parallelization even for small
+  inputs (default: use size threshold). Set to a truthy value (1, true, yes,
+  on). The threshold is an absolute byte floor and does not scale with the
+  worker count (issue #349).
 - RAYON_NUM_THREADS: Overwritten by cap_threads with GVL's resolved count.
   An inherited value (e.g. from a base image) does not win.
 """
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import math
 import os
+import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -47,6 +50,24 @@ is pickled to the worker and re-establishes the scope there, whereas a
 """
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+_FORKED = False
+"""True in a process forked from one that imported GVL (a fork-start DataLoader worker).
+
+Rayon's global pool cannot survive a fork: the child inherits the pool's state
+but none of its threads, so if the parent had started the pool, the first
+parallel call in the child blocks forever. :func:`should_parallelize` therefore
+answers False in a forked child, whatever the policy.
+"""
+
+
+def _mark_forked() -> None:
+    global _FORKED
+    _FORKED = True
+
+
+if hasattr(os, "register_at_fork"):  # POSIX only
+    os.register_at_fork(after_in_child=_mark_forked)
 
 # cgroup CPU-quota files (module-level so tests can repoint them).
 _CGROUP_V2_CPU_MAX = Path("/sys/fs/cgroup/cpu.max")
@@ -93,9 +114,26 @@ def _cgroup_cpu_quota() -> int | None:
     return None
 
 
+_WARNED_FORCE_PARALLEL = False
+
+
 def _force_parallel() -> bool:
-    """True iff GVL_FORCE_PARALLEL is set to a truthy value (read live)."""
-    return os.environ.get("GVL_FORCE_PARALLEL", "").strip().lower() in _TRUTHY
+    """True iff GVL_FORCE_PARALLEL is set to a truthy value (read live).
+
+    Deprecated (issue #469): warns once per process when the variable is truthy.
+    """
+    global _WARNED_FORCE_PARALLEL
+    forced = os.environ.get("GVL_FORCE_PARALLEL", "").strip().lower() in _TRUTHY
+    if forced and not _WARNED_FORCE_PARALLEL:
+        _WARNED_FORCE_PARALLEL = True
+        warnings.warn(
+            "The GVL_FORCE_PARALLEL environment variable is deprecated and will "
+            "be removed in a future release. Use "
+            "`dataset.with_settings(parallel=True)` instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    return forced
 
 
 def _detect_cpus() -> int:
@@ -192,10 +230,19 @@ def should_parallelize(total_bytes: int) -> bool:
     then to the size floor, so a process that never sets a policy behaves
     exactly as it did before #352.
 
-    GVL_FORCE_PARALLEL bypasses the size gate so the multithreaded paths run on
-    small inputs (tests, repro harnesses). It is read live, so it can be
-    toggled mid-process. See issue #263.
+    GVL_FORCE_PARALLEL (deprecated, issue #469: use ``parallel=True`` or
+    :func:`parallel_policy`) bypasses the size gate so the multithreaded paths
+    run on small inputs. It is read live, so it can be toggled mid-process.
+    See issue #263.
+
+    In a forked child (see :data:`_FORKED`) the answer is always False, even
+    under an explicit ``parallel=True``: rayon's pool may be unusable there, and
+    a fork-start DataLoader already parallelizes across its worker processes.
+    Only kernels that take this answer as their ``parallel`` flag are covered:
+    genoray's SVAR2 gather and some seqpro ragged ops decide on their own.
     """
+    if _FORKED:
+        return False
     policy = _PARALLEL.get()
     if policy is True or policy is False:
         return policy  # explicit: never consult the environment

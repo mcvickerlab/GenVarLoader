@@ -25,6 +25,43 @@ All of the sequences in this dataset have shape `(regions: 4, samples: 4, ploidy
 Even though **all regions have a length of 3**, the personalized lengths can **differ because of indels**. Datasets can also represent variable length regions, in which case non-personalized data will also have different lengths.
 :::
 
+## Opening an SVAR3 store without writing
+
+A dataset usually comes from [`gvl.write()`](api.md#genvarloader.write) followed by [`Dataset.open()`](api.md#genvarloader.Dataset.open). For a genoray `.svar3` variant store you can skip the write: [`Dataset.from_svar3()`](api.md#genvarloader.Dataset.from_svar3) opens the store directly over a set of BED regions.
+
+```python
+ds = gvl.Dataset.from_svar3(
+    "cohort.svar3",
+    "rois.bed",  # or a polars DataFrame
+    reference="ref.fa",
+    max_jitter=128,
+).with_seqs("haplotypes")
+```
+
+Nothing is written to disk and opening does not scan the cohort, so it stays fast for very large cohorts. Reads are byte-identical to writing the same store and regions with `gvl.write` and opening the result. The regions are parsed exactly as `gvl.write` parses `bed`; extra columns are kept, so `region_names=` and `splice_info=` work as in `Dataset.open`. `samples=` selects and orders samples (by default every store sample, in store order; note that `gvl.write` sorts samples instead). As with `Dataset.open`, a `jitter` above `max_jitter` (or a negative `jitter` or `max_jitter`) raises `ValueError`. BED contig names match the store's with or without a `chr` prefix, and regions on a contig the store lacks return the reference sequence.
+
+`reference=` is required: haplotypes are built from it, and `variants` output reads each deletion's anchor base and the `ref` allele from it. Omitting it raises `TypeError`, and `reference=None` raises `ValueError`. The dataset has no tracks, and its `path` is the store path. It supports the same outputs as a written `.svar3` dataset: haplotypes, `variants` and variant windows (see below). It works with every `to_dataloader()` mode: `mode=None` with any `num_workers` and either the fork or the spawn start method, `mode="buffered"`, and `mode="double_buffered"`. A loader process (the `double_buffered` producer, a spawned worker) reopens the store itself rather than sharing the parent's handle. Deferred and device builds (`HapOpt(deferred=True / device=...)`, `VarWindowOpt(deferred=True / device=...)`, `to_dataloader(device=...)`) need `mode=None`; with `mode="buffered"` or `"double_buffered"` they raise `ValueError`.
+
+## Variants from an SVAR3 store
+
+`with_seqs("variants")` works on a `.svar3` dataset, written or opened with `from_svar3`, in ragged and flat (`with_output_format("flat")`) output, with every `to_dataloader()` mode:
+
+```python
+ds = gvl.Dataset.from_svar3("cohort.svar3", "rois.bed", reference="ref.fa")
+rv = ds.with_seqs("variants").with_settings(var_fields=["alt", "ilen", "start", "ref"])[0, 0]
+```
+
+`available_var_fields` is `["alt", "ilen", "start", "ref"]` plus the store's INFO/FORMAT fields (see "Variant fields" below). Each `(region, sample, ploid)` returns exactly the calls its haplotype is built from, so the records and the haplotype always agree. Output matches a `.svar`-backed dataset of the same data, with these documented differences:
+
+- **Calls that do not overlap the jitter-padded region are not returned.** A `.svar` dataset stores calls from the first site that overlaps the padded region in *any* haplotype. When a deletion on one haplotype reaches into the region, a `.svar` dataset can also return another haplotype's calls that lie wholly before the region. A `.svar3` dataset does not. Haplotypes are byte-identical either way.
+- **REF alleles are not stored in SVAR3.** `var_fields=["ref"]` reads them from the reference FASTA (`reference[start : start + 1 + max(-ilen, 0)]`), which is why `reference=` is required. A pure deletion's `alt` is its anchor base, also read from the reference, as on `.svar`.
+- **INFO/FORMAT fields exist only if the store was converted with them** (`info_fields=` / `format_fields=` on `genoray.SparseVar3.from_vcf`). There is no `dosage` builtin: a `.svar` dataset's `dosage` (FORMAT DS) is the `.svar3` field `DS`, when the store was converted with `format_fields=["DS"]`.
+
+- **`var_filter="exonic"` filters `variants` output and variant windows.** A call is kept when it starts inside the region (or, when spliced, the exon) and its reference span ends inside it: `start >= region_start` and `start + max(-ilen, 0) + 1 <= region_end`. A `.svar` dataset ignores `var_filter` for `variants` output and for variant windows, and returns every call.
+- **Haplotype flanks see only the row's own calls (after `var_filter`).** With `flank_source="haplotype"`, the flank bases of a variant are taken from the haplotype built from the calls of that `(region, sample, ploid)` row. A `.svar` dataset builds them from the variants it stored for the region.
+
+`dummy_variant`, `unphased_union=True` (identical to `.svar`: ploid rows concatenated in ploid order, no dedup) and flank tokens (`gvl.VariantsOpt(flank_length=...)`: reference source on the CPU or deferred to the GPU, haplotype source on the CPU only) work with `.svar3` `variants` output. Variant windows (`with_seqs(gvl.VarWindowOpt(...))`, flat output) work too, with the same extras and the same differences, on the CPU or with `deferred=True` / `device=` (a `WindowPayload` identical to the `.svar` one). Spliced variant windows, haplotype flanks with `unphased_union=True` or with `deferred=True` / `device=`, `var_filter="exonic"` with haplotype output, and `min_af`/`max_af` raise `ValueError` on `.svar3`. `min_af`/`max_af` are deprecated on every backend and will be removed with SVAR1/SVAR2 support.
+
 ## Obtaining ragged, variable, or fixed length data
 
 The [`Dataset.output_length`](api.md#genvarloader.Dataset.output_length) setting changes whether it returns ragged, variable, or fixed length data. For the ragged case, the data is returned exactly as it exists in the dataset. For example, suppose we define the personalized dataset from above:
@@ -142,6 +179,33 @@ ds_itvs = (
 
 In `"flat"` output mode (`with_output_format("flat")`), float tracks return `FlatRagged` and interval tracks (`kind="intervals"`) return [`FlatIntervals`](api.md#genvarloader.FlatIntervals), which carries `.starts`, `.ends`, `.values` as `FlatRagged` fields and converts back via `.to_ragged()` → [`RaggedIntervals`](api.md#genvarloader.RaggedIntervals).
 
+## Per-haplotype tracks
+
+A track written with `FigWigs(..., haps=...)` has one signal per haplotype (`hap_intervals/`, see [Dataset format](format.md)). It is **inactive by default**: `Dataset.open` activates only per-sample and annotation tracks, so name it in `with_tracks`.
+
+```python
+ds = gvl.Dataset.open("atac.gvl", reference="ref.fa").with_seqs("haplotypes").with_tracks("atac")
+haps, tracks = ds[0, 0]  # tracks: (tracks, ploidy, ~length), row p realigned onto haplotype p
+```
+
+Each haplotype's track is realigned along that haplotype's own indels, so the two rows differ. A per-haplotype track is served only when all of these hold; otherwise building the view or reading it raises `ValueError: Per-haplotype track(s) ... need haplotype-realigned output` (except as noted for splicing below):
+
+- `with_seqs('haplotypes')` or `'annotated'` (not `None`, `'reference'`, `'variants'` or `'variant-windows'`);
+- `realign_tracks=True` (the default);
+- `kind='tracks'` (not `'intervals'`);
+- `unphased_union=False` (the default);
+- no splicing active (a `NotImplementedError`, raised upstream).
+
+These are refused separately, each with a `NotImplementedError` naming per-haplotype tracks: `n_intervals()`, `write_transformed_track` and `gvl.concat`. A track whose stored ploidy differs from the dataset's raises a `ValueError` at `Dataset.open`, and so does a missing or corrupt `hap_intervals/<name>/meta.json`.
+
+The producer contract: `haps[i]` in `FigWigs` is genotype ploid `i`. gvl pairs signal `i` with ploid `i` and cannot verify it.
+
+**Limitations.**
+
+- At fixed length (`with_len(n)`), a haplotype with a deletion reads 0 for its trailing bases, because the track is only stored through variants past the region end. This is pre-existing and affects per-sample tracks as well as per-haplotype tracks.
+- SVAR2 refuses fixed-length output with tracks (use ragged or variable length).
+- SVAR2 and SVAR3 stores left-align indels, so an insertion's anchor can sit one base earlier than in the source VCF, which changes which base a `Repeat5p` fill repeats.
+
 ## Variant fields (`var_fields`)
 
 `Dataset.open(..., var_fields=[...])` (and `Dataset.with_settings(var_fields=[...])`) selects which
@@ -152,11 +216,26 @@ For a BCF/PGEN/`.svar`-backed dataset the available fields are the built-ins (`a
 `ref`, `ilen`, `dosage`) plus any per-variant INFO columns or per-call FORMAT fields the source
 carries.
 
-For a **`.svar2`-backed** dataset, `available_var_fields` is narrower:
-`["alt", "ilen", "start"]` plus whichever scalar-numeric INFO/FORMAT fields the `.svar2` store was
-written with (via `genoray.SparseVar2.from_vcf(info_fields=[...], format_fields=[...])`) —
-**`"ref"` and `"dosage"` are not valid `var_fields` for `.svar2` and requesting either raises**.
-A requested store field shows up on both output kinds:
+For a **`.svar2`-backed** dataset, `available_var_fields` is
+`["alt", "ilen", "start", "ref"]` plus whichever scalar-numeric INFO/FORMAT fields the `.svar2` store was
+written with (via `genoray.SparseVar2.from_vcf(info_fields=[...], format_fields=[...])`). `"ref"` is read
+from the reference (`reference[start : start + 1 + max(-ilen, 0)]`), so it needs `reference=` like all
+`.svar2` variants output (`ValueError` naming `reference=` otherwise). `"dosage"` is not a valid
+`var_fields` entry for `.svar2` and requesting it raises.
+
+For a **`.svar3`-backed** dataset, `available_var_fields` is `["alt", "ilen", "start", "ref"]`
+followed by the store's INFO/FORMAT fields, in store order; `ref` is read from the reference FASTA
+(see [Variants from an SVAR3 store](#variants-from-an-svar3-store)). The store fields are only those
+the store was converted with (`genoray.SparseVar3.from_vcf(..., info_fields=[...], format_fields=[...])`),
+so check `ds.available_var_fields`. Each is keyed by its bare name, or `"INFO/<name>"` /
+`"FORMAT/<name>"` when the name is stored as both (or is a builtin name), as in genoray's
+`SparseVar3.available_fields`. Values keep the stored dtype (genoray narrows an `Integer` field
+to the smallest dtype that holds its values, e.g. `uint16`). An INFO value is the site's; a FORMAT
+value is the sample's, and a missing one is the dtype's sentinel (`NaN` for floats) or the field's
+default, as in `SparseVar3.decode`. `Dataset.from_svar3(..., var_fields=[...])` takes them at open
+time, like `Dataset.open`. A repeated name is emitted once.
+
+A requested `.svar2` store field shows up on both output kinds (on `.svar3`, `"variants"` only):
 
 ```python
 ds = gvl.Dataset.open("ds.gvl", reference="ref.fa", var_fields=["AF"])
@@ -164,7 +243,7 @@ ds = gvl.Dataset.open("ds.gvl", reference="ref.fa", var_fields=["AF"])
 rv = ds.with_seqs("variants")[0, 0]
 rv["AF"]  # per-variant AF values, aligned with rv.alt/.start/.ilen
 
-win = ds.with_seqs("variant-windows", gvl.VarWindowOpt(...)).with_output_format("flat")[0, 0]
+win = ds.with_seqs(gvl.VarWindowOpt(...)).with_output_format("flat")[0, 0]
 win.fields["AF"]  # same field, alongside win.fields["start"]/["ilen"]
 ```
 
@@ -250,6 +329,8 @@ since every window re-reads the live store instead of hitting a pre-indexed data
 written `Dataset` for repeated-epoch training, and `StreamingDataset` for one-shot/inference work
 or when you'd rather not pay for the write.
 
+A `.svar3` store is streamed too (`variants="cohort.svar3"`, reference required): each batch queries the store through the same reconstructor as `gvl.Dataset.from_svar3`, so haplotypes (ragged and `with_len(int)`), `with_seqs("variants")` (incl. `var_fields`), `with_seqs("variant-windows", opt)`, read-time `jitter` and haplotype-realigned `tracks=` (ragged, `with_len` and read-time `jitter`; `with_seqs("haplotypes")` only; the same `with_len` tail caveat as the other backends applies) are byte-identical to `from_svar3` / `gvl.write` + `Dataset.open` (run oracles with `rc_neg=False`: streaming never reverse-complements). Nothing is resident per window, so peak memory is set by `batch_size`, independent of cohort size. `with_seqs("annotated")` and `min_af`/`max_af` raise `ValueError` exactly as on a written `.svar3` dataset. Cold (compressed) `.svar3` stores need a genvarloader built against a genoray release that includes the cold tier (genoray#239); until then opening one raises an `OSError` that says so and suggests `SparseVar3.decompress()`.
+
 **Parallelism lives inside Rust, not in worker processes.** For a `.svar2` source, each
 read window's haplotypes are reconstructed in coarse *super-batches* dispatched across
 cores by a GIL-free Rust kernel — so a single `StreamingDataset` iterator saturates the
@@ -287,13 +368,12 @@ the `.svar2` backend does not yet support them (see the `.svar2` note below):
   currently has no observable effect.
 - **`with_seqs("haplotypes" | "annotated")`** — `"annotated"` returns `RaggedAnnotatedHaps`
   (haplotypes plus per-position `var_idxs`/`ref_coords`), byte-identical to
-  `Dataset.with_seqs("annotated")` at `jitter=0`. **Limitation (issue
-  [#305](https://github.com/mcvickerlab/GenVarLoader/issues/305)):** SVAR1 and PGEN `var_idxs`
-  are always dataset-global (including narrowed/partial-prefix windows and windows after the
-  first contig in a multi-contig sweep); for the VCF record backend, `var_idxs` are
-  dataset-global only for whole-contig or from-contig-start windows — a narrowed/partial-prefix
-  VCF window currently reports window-local `var_idxs` instead of the dataset-global index. Fix
-  deferred to Phase 3.
+  `Dataset.with_seqs("annotated")` at `jitter=0`. `var_idxs` are
+  dataset-global on every backend (SVAR1, PGEN, VCF), including narrowed/partial-prefix windows
+  and windows after the first contig in a multi-contig sweep (issue
+  [#305](https://github.com/mcvickerlab/GenVarLoader/issues/305)). For a VCF source the global
+  ids come from the `.gvi` index (built on first use, as `gvl.write` does) plus a one-time scan
+  of each contig the first time a window touches it.
 - **`with_seqs("variants")`** (Wave B PR-B1, issue
   [#304](https://github.com/mcvickerlab/GenVarLoader/issues/304)) — returns `RaggedVariants`
   with the default field set (`alt`, `start`, `ilen`), the same defaults as the written
@@ -453,9 +533,20 @@ for tracks, region_idxs, sample_idxs in sds.to_iter(batch_size=32):
 ```
 
 The track axis is ordered by track **name** (lexicographic sort), never by `tracks=` argument
-order — this matches the written path's sorted `available_tracks`. The axis is **never
+order — this matches the written path's sorted `available_tracks`. Annotation tracks
+(`annot_tracks=`, below) come after all per-sample tracks, name-sorted among themselves. The axis is **never
 squeezed**: even a single track yields a length-1 axis, so shapes are always rank-4 (with a
 ploidy axis) or rank-3 (without one), never rank-3/rank-2 for the one-track case.
+
+**Annotation tracks (`annot_tracks=`).** `StreamingDataset(..., annot_tracks={name: source})`
+streams the sample-independent tracks `gvl.write(annot_tracks=...)` stores in `annot_intervals/`.
+`source` is a bigWig path, a BED-like path, or a BED-like frame
+(`chrom, chromStart, chromEnd, score`; `score` defaults to 1 if absent, e.g. a 4-column BED). Each region's annotation intervals are read once and
+shared by every sample, then re-aligned to haplotypes like any per-sample track; the output is
+byte-identical to a written dataset built with the same `annot_tracks`. It composes with
+`variants=` and/or `tracks=`; names must be unique across `tracks=` and `annot_tracks=`.
+`annot_tracks=` alone raises `NotImplementedError` — with no per-sample source there is no
+sample axis to stream over.
 
 Output shape depends on whether the tracks are re-aligned to haplotype coordinates
 (`realign_tracks`, default `True`, same meaning as `Dataset.with_settings(realign_tracks=)`):
@@ -485,16 +576,6 @@ for (haps, tracks), region_idxs, sample_idxs in sds.to_iter(batch_size=32):
 (SVAR2), VCF/BCF and PGEN. Tracks alone (no `variants=`) work on every backend combination too,
 since there is nothing to re-align against.
 
-```{warning}
-**Known parity gap: re-aligned tracks under a long `with_len(L)`.** When `L` exceeds a
-deletion-shrunk haplotype's natural length, streaming fills the track's trailing region with real
-signal read from beyond the region's end, while a written `Dataset` zero-pads that tail — so the
-two disagree there. This affects every backend that re-aligns tracks rather than any one of them
-(confirmed on SVAR1, VCF/BCF and PGEN). The default ragged output is unaffected, as is any `L` at
-or below the natural length. Tracked as
-[#398](https://github.com/mcvickerlab/GenVarLoader/issues/398).
-```
-
 `with_seqs` combined with tracks only wires the default `"haplotypes"` kind; the written path
 supports more, and streaming's gaps raise rather than silently degrade:
 
@@ -515,6 +596,11 @@ Two new methods configure track output, both mirroring their `Dataset` namesakes
   track name). Raises `ValueError` if the dataset has no tracks, or if `realign_tracks=False` (the
   setting would have no effect) — same guard as `Dataset.with_insertion_fill`.
 
+  `FlankSample` caveat: its RNG mixes `base_seed` with the batch-local query index, so output is
+  reproducible for a fixed batching configuration but **not** across different `batch_size`
+  values (nor equal to single-cell `ds[r, s]`, which is always query index 0). This applies to
+  every batched path, written or streaming.
+
 **`iteration_order`** (`"auto" | "regions" | "samples"`, constructor arg) picks region-major vs
 sample-major sweeps. `"auto"` resolves at construction from the source mix:
 
@@ -530,24 +616,21 @@ explicitly — that is the intended escape hatch, not a workaround.
 
 Either way it is a **no-op unless `max_mem` forces the sample axis to chunk** —
 below that threshold both orders visit the identical plan. The threshold depends on how many
-tracks are attached (each track adds 768 B/cell to the `max_mem` budget), so don't compute it by
+tracks are attached and on their interval density (each track adds 12 B per interval per cell to the `max_mem` budget, with the density sampled from a small deterministic set of regions and samples at construction; if sampling is impossible a 768 B/cell/track fallback is used and logged), so don't compute it by
 hand — check the `iteration_order_is_active` property instead:
 
 ```python
 sds.iteration_order_is_active  # True iff iteration_order actually changes anything here
 ```
 
-**Read-time jitter is not yet supported with tracks.** `with_settings(jitter=...)` raises
-`NotImplementedError` when combined with tracks, in both shapes it can take:
-
-- **tracks only** — there is no variant engine to derive jitter-translated region bounds from, so
-  a jittered read would silently use unjittered bounds.
-- **variants + tracks with `realign_tracks=True`** (the default) — the deletion-extension query
-  that sizes the track buffer would need the translated bounds too, and would otherwise
-  under-extend at a region boundary.
-
-Both fail fast rather than return wrong bytes. Use `jitter=0`, or
-`with_settings(realign_tracks=False)`, which skips the deletion-extension query entirely.
+**Read-time jitter with tracks.** `with_settings(jitter=..., rng=...)` works with tracks-only
+datasets and with variants + tracks (including the default `realign_tracks=True`) on the SVAR1,
+VCF/BCF and PGEN backends. Each region's window is translated by one offset, and the track read
+(including the deletion-extension query) follows the translated window, so the output is
+byte-identical to an un-jittered stream over the same regions translated by those offsets. As with
+variants-only streaming, jitter is a per-region translation, not a per-row draw, so it does not
+reproduce a written `Dataset`'s random jitter bytes for a given `rng`. `.svar2` sources still do
+not support `jitter>0`.
 
 ```{note}
 Two different knobs are called "jitter" and both bear on parity. `with_settings(jitter=...)` is
@@ -557,14 +640,20 @@ parameter of the written dataset you compare against. Satisfying one says nothin
 with `max_jitter>0`.
 ```
 
-**v1 parity is gated on `gvl.write(..., extend_to_length=False, max_jitter=None)`.** Streaming
-tracks do not yet reproduce `extend_to_length=True` (the `gvl.write` default) or `max_jitter>0` —
-both require a whole-cohort, write-time scan (`max_ends`) that a write-free design can't do
-per-window. Build the parity oracle with `extend_to_length=False, max_jitter=None` until that
-follow-up lands. **Exception — `.svar2` sources:** `gvl.write` rejects `extend_to_length=False`
-for a `.svar2` variant source (the read-bound kernel sizes haplotype output at read time), so
-build a `.svar2` mixed oracle with the default `extend_to_length=True`; SVAR2 mixed parity is
-gated on `max_jitter=None` alone.
+**Parity with `extend_to_length=True` / `max_jitter>0` writes.** Ragged output, and any fixed
+`with_len(L)` that does not exceed a haplotype's natural (deletion-shrunk) length, is
+byte-identical to the written dataset whichever way it was written. There is one deliberate
+difference. When `L` exceeds a re-aligned haplotype's natural length its track tail reads
+reference past the region end. A written dataset holds real signal there only out to its *stored
+extent*, which `extend_to_length=True` (the `gvl.write` default) and `max_jitter` widen and which
+depends on every sample in the cohort; a streaming window holds a sample chunk and does no
+whole-cohort scan, so it zero-fills past the region end. With `extend_to_length=False,
+max_jitter=None` the two agree for every `L`. To compare against a written dataset at such an `L`,
+write the oracle that way. Measurements and the reasoning are in
+`docs/superpowers/specs/2026-12-18-streaming-track-extension-parity.md`. **Exception — `.svar2`
+sources:** `gvl.write` rejects `extend_to_length=False` for a `.svar2` variant source, so build a
+`.svar2` mixed oracle with the default `extend_to_length=True`; SVAR2 mixed tracks are ragged-only
+and exact against it.
 
 `StreamingDataset` is otherwise more limited than `Dataset`: it accepts `.svar`, `.svar2`, VCF/BCF,
 and PGEN (biallelic only) variant sources, and is **iterable-only** — `sds[r, s]` raises
@@ -572,3 +661,157 @@ and PGEN (biallelic only) variant sources, and is **iterable-only** — `sds[r, 
 `sds.samples` (lexicographically-sorted sample names, matching `gvl.write()`), not the variant
 source's native column order. See the `genvarloader` skill for the
 full list of what's not yet wired.
+
+## GPU variant windows
+
+`"variant-windows"` output and the ride-along `flank_tokens` of flat `"variants"` output can be assembled on a GPU instead of the CPU. The CPU workers only gather the per-variant inputs (positions, indel lengths, ALT bytes, precomputed offsets) into a small, picklable `WindowPayload`; a Triton kernel then reads a 2-bit packed copy of the reference on the device and writes the tokens. Results are byte-identical to the CPU path.
+
+Install the extra (`torch>=2`, `triton>=3`):
+
+```bash
+pip install genvarloader[gpu]
+```
+
+Importing `genvarloader` never imports torch or triton, and `deferred=True` (the CPU payload) needs neither. Asking for a device build without the extra (a `device` on `VarWindowOpt` or `VariantsOpt`, `to_dataloader(device=)`, `GpuReference.from_reference`, or `payload.to_device`) raises an `ImportError` naming `genvarloader[gpu]` right away.
+
+The GPU path pays off once batches reach a few thousand variants (about 1.1x end-to-end at ~4k variants with `flank_length=16`, 2.4x with `flank_length=128`), and the gain grows with batch size and flank length (1.6x and 4.3x at ~15k variants). At a few hundred variants per batch it is still somewhat slower end-to-end than the CPU path (about 0.7x at `flank_length=16`, 0.9x at 128), because each batch carries a fixed host-side cost of about 0.14–0.27 ms. See `experiments/bench_gpu_windows/README.md` for measurements.
+
+The flow has two steps: (1) the dataset returns a CPU `WindowPayload` instead of the window output, and (2) `payload.to_device(gpu_ref)` (equivalently `gvl.build_windows(payload, gpu_ref)`) builds the tokens on the device using a `GpuReference`.
+
+### With `to_dataloader(device=)`
+
+The simplest route. Workers build payloads; the main-process iterator converts each batch to device tensors.
+
+```python
+import genvarloader as gvl
+
+opt = gvl.VarWindowOpt(flank_length=128, token_alphabet=b"ACGT", unknown_token=4)
+ds = ds.with_output_format("flat").with_seqs(opt)
+
+dl = ds.to_dataloader(batch_size=32, num_workers=4, device="cuda:0")
+for batch in dl:
+    batch.alt_window  # device-backed token buffer
+```
+
+`to_dataloader(device=)` returns a DataLoader-like iterable that forwards `len()` and attributes to the wrapped `DataLoader`. A user `transform` runs in the workers and receives the CPU `WindowPayload`, not device tensors. The device conversion happens afterwards in the main process. For flank tokens use `with_seqs(gvl.VariantsOpt(flank_length=..., token_alphabet=..., unknown_token=..., device="cuda:0"))` instead, or pass `device=` to `to_dataloader`.
+
+### With your own DataLoader
+
+Set `deferred=True` so `ds[...]` returns a `WindowPayload`, then finish the build yourself. Indexing with a whole batch of instances (`ds[region_idxs, sample_idxs]`) already returns one `WindowPayload` for the batch, so a plain torch `DataLoader` must not collate per-instance items: pass `batch_size=None` and a `BatchSampler` as the `sampler` (or supply your own `collate_fn`). Then call `payload.to_device(gpu_ref)` in the main process, e.g. in the training loop.
+
+```python
+import torch.utils.data as td
+
+opt = gvl.VarWindowOpt(
+    flank_length=128, token_alphabet=b"ACGT", unknown_token=4, deferred=True
+)
+ds = ds.with_output_format("flat").with_seqs(opt)
+
+gpu_ref = gvl.GpuReference.from_reference(ds.reference, "cuda:0")
+tds = ds.to_torch_dataset(return_indices=False, transform=None)
+sampler = td.BatchSampler(td.RandomSampler(tds), batch_size=32, drop_last=False)
+dl = td.DataLoader(tds, batch_size=None, sampler=sampler, num_workers=4)
+for payload in dl:  # one WindowPayload per batch, built in the workers
+    win = payload.to_device(gpu_ref)  # same as gvl.build_windows(payload, gpu_ref)
+```
+
+`ds.to_dataloader(batch_size=32, num_workers=4)` (without `device=`) sets up the same batch sampling and also yields one `WindowPayload` per batch.
+
+For ride-along flank tokens the equivalent is `with_seqs(gvl.VariantsOpt(..., deferred=True))`. Deferral applies only when `flank_length` is non-zero; otherwise the output is eager. Any later `with_seqs` call without a `VariantsOpt` turns the deferred/device flank-token build off again (the flank settings stay).
+
+`GpuReference` holds the genome 2-bit packed on the device (about 0.8 GB for hg38; packing it the first time takes about 1.2 GB of host memory beyond the reference itself). The packed form is cached as `twobit-v1.npz` next to the `.gvlfa` reference cache. `gvl.GpuReference.from_reference(ref, device)` builds one; the `device=` paths reuse a process-wide cache so the genome is packed and uploaded once per device.
+
+### Restrictions (v1)
+
+- `device=` (on `VarWindowOpt` or `VariantsOpt`) cannot be used while indexing inside a DataLoader worker, because CUDA must not be initialized in workers; this raises `RuntimeError`. Use `deferred=True` plus `payload.to_device(...)`, or `to_dataloader(device=)`. See the [FAQ](faq.md).
+- Deferred or device builds require `with_output_format("flat")` (`ValueError` otherwise).
+- `deferred=True` together with a `device` is invalid (`ValueError` when the option is built).
+- `to_dataloader(mode="buffered" | "double_buffered")` with a deferred or device setting raises `ValueError`.
+- `flank_source="haplotype"`, tracks, and `.svar2` datasets combined with deferred or device builds raise `ValueError`.
+- Device-backed outputs hold torch tensors, so the numpy helpers (`to_ragged`, slicing, `fill_empty_groups`, `reverse_masked`) raise `TypeError` on them.
+
+## GPU haplotypes
+
+Haplotypes from an SVAR3 (`.svar3`) dataset can be assembled on a GPU too. The CPU work shrinks to planning: the Rust core that writes haplotype bytes instead emits each haplotype as a short list of copy segments (a run of reference bases, an ALT allele, or padding) into a small, picklable `HapPayload`. A Triton kernel then gathers the bytes from the 2-bit packed `GpuReference` on the device. The result is byte-identical to the CPU `ds[...]` for every output length (`"ragged"`, `"variable"`, fixed), jitter, `deterministic` (random shifts use the same RNG draw for the same seed), `rc_neg`, and spliced datasets. It needs the same `gpu` extra as GPU variant windows.
+
+Device results are `DeviceHaps`. `data` is a uint8 torch tensor holding the haplotype bytes. `shape` is the outer shape the CPU output would have, e.g. `(batch, ploidy)`, or `(ploidy,)` for one cell. Ragged output is a flat `data` plus int64 `offsets`, one entry per sequence in row-major order over `shape` (`prod(shape) + 1` entries; when spliced each sequence is a whole spliced transcript haplotype, one per (transcript, sample, ploid)). Fixed and `"variable"` lengths give `data` of shape `(*shape, L)` and `offsets=None`; `"variable"` pads with `N` on the right, as the CPU path does.
+
+The GPU path helps most with large batches of long windows. At 524,288 bp fixed-length windows (Borzoi scale), end-to-end DataLoader throughput against the CPU path plus an unpinned `.to("cuda")` of each batch was about 1.1x at 2 cells per batch, 2.2x at 8 and 2.5x at 16, each against the best of 4 or 8 CPU workers (up to 3x against a slower CPU worker count). That is short of the 3x design target. Compare your own batch size against the CPU path; see `experiments/bench_gpu_haplotypes/README.md`.
+
+### Indexing on a device
+
+```python
+import genvarloader as gvl
+
+ds = gvl.Dataset.open("cohort.gvl", reference="hg38.fa").with_seqs("haplotypes")
+dev = ds.with_len(2048).with_seqs(gvl.HapOpt(device="cuda:0"))
+haps = dev[region_idxs, sample_idxs]  # DeviceHaps, data: (b, ploidy, 2048) uint8
+```
+
+### With `to_dataloader(device=)`
+
+```python
+dl = ds.with_len(2048).to_dataloader(batch_size=32, num_workers=4, device="cuda:0")
+for haps in dl:  # DeviceHaps; the workers built HapPayloads on the CPU
+    x = haps.data
+```
+
+A user `transform` runs in the workers and receives the CPU `HapPayload`.
+
+### With your own DataLoader
+
+`with_seqs(gvl.HapOpt(deferred=True))` makes `ds[...]` return a `HapPayload`, which needs neither torch nor triton and pickles cheaply. Finish it in the main process with `payload.to_device(gpu_ref)` (equivalently `gvl.build_haplotypes(payload, gpu_ref)`). As with window payloads, one `ds[r_idxs, s_idxs]` call returns one payload for the whole batch, so a plain torch `DataLoader` needs `batch_size=None` and a `BatchSampler` as `sampler`.
+
+```python
+import torch.utils.data as td
+
+ds = ds.with_len(2048).with_seqs(gvl.HapOpt(deferred=True))
+gpu_ref = gvl.GpuReference.from_reference(ds.reference, "cuda:0")
+tds = ds.to_torch_dataset(return_indices=False, transform=None)
+sampler = td.BatchSampler(td.RandomSampler(tds), batch_size=32, drop_last=False)
+for payload in td.DataLoader(tds, batch_size=None, sampler=sampler, num_workers=4):
+    haps = payload.to_device(gpu_ref)  # same as gvl.build_haplotypes(payload, gpu_ref)
+```
+
+### Restrictions
+
+- SVAR3 datasets only. `gvl.HapOpt(...)` selects haplotype output, so it cannot be attached to any other output kind; passing one with `device`, `deferred` or `translate` to `with_seqs` on an SVAR1/SVAR2 dataset raises `ValueError` (convert the variants with `genoray.SparseVar3.from_svar1` / `from_svar2` / `from_vcf`). `with_seqs("haplotypes")` (same as `gvl.HapOpt()`) or any other output kind turns it off again.
+- `gvl.HapOpt(device=..., deferred=True)` is invalid (`ValueError`): `deferred` builds a CPU payload to finish later, `device` builds now.
+- Tracks combined with a deferred or device haplotype build raise `ValueError`, as does `to_dataloader(mode="buffered" | "double_buffered")`.
+- `HapOpt(device=...)` cannot be used while indexing inside a DataLoader worker (`RuntimeError`); use `HapOpt(deferred=True)` or `to_dataloader(device=)`. See the [FAQ](faq.md).
+- A token alphabet set with `VariantsOpt(token_alphabet=...)` applies to flank tokens only; haplotypes stay bytes, matching the CPU output.
+
+### Translating DNA to protein on the device
+
+`gvl.translate_on_device(seqs, offsets, truncate_stop=False)` translates ragged DNA rows that are already on a CUDA device into protein without a round trip through the host. `seqs` is a 1-D `uint8` tensor of ASCII nucleotides and `offsets` a 1-D `int64` tensor of `n_rows + 1` row boundaries (non-decreasing and within `seqs`; this is not checked); it returns `(aa, aa_offsets)` on the same device, with `aa` as ASCII amino-acid bytes and `aa_offsets` starting at 0.
+
+The output is byte-identical to `seqpro.AA.translate(..., unknown="X")` on the same rows trimmed to a multiple of 3:
+
+- Each row is read in frame from its first base. A trailing partial codon (1 or 2 bases) is dropped, so a row of length `n` yields `n // 3` amino acids.
+- Only the standard genetic code is supported (`seqpro.alphabets.canonical_codons_to_aas`); stops (`TAA`, `TAG`, `TGA`) become `*`.
+- Translation is case-insensitive. A codon containing any byte outside `ACGTacgt` (`N`, IUPAC codes, `-`) becomes `X`.
+- `truncate_stop=True` cuts each row right after its first `*` (the stop is kept).
+
+It needs the `gpu` extra; without it the call raises `ImportError`. CPU tensors raise `ValueError` unless the Triton interpreter is enabled (`TRITON_INTERPRET=1`, for testing).
+
+```python
+aa, aa_offsets = gvl.translate_on_device(seqs, offsets, truncate_stop=True)
+```
+
+### Spliced haplotypes as protein: `HapOpt(translate=True)`
+
+`with_seqs(gvl.HapOpt(device=..., translate=True))` (or `HapOpt(deferred=True, translate=True)`) runs that translation as the last step of the device build, so a spliced SVAR3 dataset yields each transcript haplotype as protein without the DNA ever leaving the GPU. The result is still a `DeviceHaps`: `data` holds the uint8 ASCII amino acids, `offsets` the int64 amino-acid offsets, one per (transcript, sample, ploid) haplotype (`prod(shape) + 1` entries, row-major over `shape`), and `shape` is unchanged, e.g. `(transcripts, samples, ploidy)`. Translation uses the rules above with `truncate_stop=False`: each spliced haplotype is read in frame from its first base, its trailing partial codon is dropped, and stops show as `*` without ending the protein. The protein equals `seqpro.AA.translate(..., unknown="X")` on the CPU spliced haplotype trimmed to a multiple of 3.
+
+Because translation starts at the first base of each spliced haplotype, the output is the real protein only when the splice regions are CDS segments (as `gvl.get_splice_bed` writes; exon BEDs that include UTRs shift the frame) and `rc_neg=True` (the default), so minus-strand transcripts are reverse-complemented before translation. Otherwise the bytes still match seqpro but are not a meaningful protein.
+
+```python
+ds = gvl.Dataset.open(
+    "cohort.gvl", reference="hg38.fa", splice_info=("transcript_id", "exon_number")
+).with_seqs("haplotypes")
+prot = ds.with_seqs(gvl.HapOpt(device="cuda:0", translate=True))[:, :]  # DeviceHaps of protein
+tr = ds.with_seqs(gvl.HapOpt(deferred=True, translate=True))
+for prot in tr.to_dataloader(batch_size=32, device="cuda:0"):
+    aa, aa_offsets = prot.data, prot.offsets
+```
+
+It works on all three device paths: `HapOpt(device=...)`, `HapOpt(deferred=True)` (the `HapPayload` carries the flag, so `payload.to_device(gpu_ref)` and `gvl.build_haplotypes` return protein), and `to_dataloader(device=)` over a deferred dataset. Because the CPU path does not translate, `gvl.HapOpt(translate=True)` without `device` or `deferred` raises `ValueError` on construction. It also needs an SVAR3 dataset with a splice map and output length `"ragged"`; otherwise `with_seqs`, `with_settings(splice_info=False)` or `with_len` raises `ValueError` naming what is missing. `with_seqs("haplotypes")` turns it off.

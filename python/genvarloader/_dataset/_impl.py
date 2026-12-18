@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Generic, Literal, NoReturn, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, NoReturn, TypeVar, overload
 
 import numpy as np
 import polars as pl
@@ -21,11 +21,12 @@ from .._ragged import (
 )
 from .._torch import TORCH_AVAILABLE, TorchDataset, get_dataloader
 from .._types import AnnotatedHaps, Idx, StrIdx
-from ._flat_variants import DummyVariant
+from .._utils import warn_deprecated
+from ._track_codec import row_lengths
+from ._flat_variants import DummyVariant, FlatVariantWindows
 from ._indexing import DatasetIndexer, SpliceIndexer, is_str_arr
 from ._insertion_fill import InsertionFill
 from ._rag_variants import RaggedVariants
-from ._haps import _svar_format_fields
 from ._reconstruct import (
     Haps,
     HapsTracks,
@@ -36,11 +37,16 @@ from ._reconstruct import (
     _build_reconstructor,
 )
 from ._flat_variants import VarWindowOpt
+from ._options import HapOpt, VariantsOpt
 from ._reference import Reference
 from ._splice import SpliceMap
 
 if TYPE_CHECKING:
+    import genoray
     import seqpro as sp
+
+    from .._gpu._loader import DeviceDataLoader
+    from ._recipe import Svar3Recipe, WrittenRecipe
 
 if TORCH_AVAILABLE:
     import torch
@@ -49,31 +55,47 @@ if TORCH_AVAILABLE:
 
 _py_open = open
 
+AF_DEPRECATED_MSG = (
+    "min_af/max_af are deprecated and will be removed with SVAR1/SVAR2 support"
+)
 
-def _info_field_dtype(haps_obj: Haps, f: str) -> np.dtype:
-    """Dtype of variant INFO/store field ``f``, used by ``_output_bytes_per_instance``.
 
-    ``Svar2Haps.variants`` is a dummy placeholder with an empty ``info`` dict;
-    its INFO/store field dtypes live on ``store_fields`` instead. Falls back
-    to ``variants.info[f].dtype`` for other ``Haps`` implementations (e.g.
-    ``Svar1``/VCF/PGEN-backed datasets), where ``variants.info`` is the real
-    on-disk INFO table.
+def _check_hap_flanks(seqs: object, kind: str | None) -> None:
+    """Reject haplotype flanks under ``unphased_union`` (rows mix haplotypes, so there is no single haplotype context)."""
+    if not isinstance(seqs, Haps) or not seqs.unphased_union:
+        return
+    if kind == "variant-windows":
+        hap = (
+            seqs.window_opt is not None and seqs.window_opt.flank_source == "haplotype"
+        )
+    elif kind == "variants":
+        hap = bool(seqs.flank_length) and seqs.flank_source == "haplotype"
+    else:
+        hap = False
+    if hap:
+        raise ValueError(
+            "flank_source='haplotype' is incompatible with unphased_union: the union"
+            " row mixes haplotypes, so there is no single haplotype context. Use"
+            " flank_source='reference' or with_settings(unphased_union=False)."
+        )
 
-    Args:
-        haps_obj: The ``Haps`` reconstructor whose variant field dtype is
-            being looked up.
-        f: The variant field name (must not be one of the special-cased
-            scalar fields ``start``/``ilen``/``dosage``/``alt``/``ref``,
-            which are handled separately by callers).
 
-    Returns:
-        The numpy dtype of field ``f``.
-    """
+def _hap_opt(seqs: object) -> HapOpt:
+    """The active haplotype build option: ``Svar3Haps.hap_opt``, else the default ``HapOpt()``."""
+    from ._svar3_haps import Svar3Haps
+
+    return seqs.hap_opt if isinstance(seqs, Svar3Haps) else HapOpt()
+
+
+def _backend_name(seqs: object) -> str:
+    """A user-facing name for the dataset's genotype backend (for error messages)."""
     from ._svar2_haps import Svar2Haps
 
-    if isinstance(haps_obj, Svar2Haps) and f in haps_obj.store_fields:
-        return haps_obj.store_fields[f].dtype
-    return haps_obj.variants.info[f].dtype
+    if isinstance(seqs, Svar2Haps):
+        return "SVAR2 (.svar2)"
+    if isinstance(seqs, Haps):
+        return "SVAR1 (.svar) genotypes"
+    return "no genotypes"
 
 
 @dataclass(slots=True, frozen=True)
@@ -133,6 +155,7 @@ class Dataset:
         *,
         svar: str | Path | None = None,
         svar2: str | Path | None = None,
+        svar3: str | Path | None = None,
     ) -> RaggedDataset[MaybeRSEQ, MaybeRTRK]: ...
     @staticmethod
     @overload
@@ -152,6 +175,7 @@ class Dataset:
         *,
         svar: str | Path | None = None,
         svar2: str | Path | None = None,
+        svar3: str | Path | None = None,
     ) -> RaggedDataset[RaggedSeqs, MaybeRTRK]: ...
     @staticmethod
     def open(
@@ -170,6 +194,7 @@ class Dataset:
         *,
         svar: str | Path | None = None,
         svar2: str | Path | None = None,
+        svar3: str | Path | None = None,
     ) -> RaggedDataset[MaybeRSEQ, MaybeRTRK]:
         """Open a dataset from a path.
 
@@ -185,8 +210,13 @@ class Dataset:
             deterministic: Whether to use randomized or deterministic algorithms. If set to True, this will disable random
                 shifting of longer-than-requested haplotypes.
             rc_neg: Whether to reverse-complement sequences and reverse tracks on negative strands.
-            min_af: The minimum allele frequency to include in the dataset. If dataset is not backed by SVAR genotypes, this will raise an error.
-            max_af: The maximum allele frequency to include in the dataset. If dataset is not backed by SVAR genotypes, this will raise an error.
+            min_af: Deprecated (removed with SVAR1/SVAR2 support). The minimum allele
+                frequency to include in the dataset. If dataset is not backed by SVAR
+                genotypes, this will raise an error. Not supported for SVAR3
+                (``.svar3``) datasets (raises ``ValueError``): filter the VCF/BCF
+                before conversion instead.
+            max_af: Deprecated (removed with SVAR1/SVAR2 support). The maximum allele
+                frequency to include in the dataset. Same caveats as ``min_af``.
             var_fields: The variant fields to include in the dataset. Defaults to the
                 minimum useful set ``["alt", "ilen", "start"]``. Pass additional
                 field names (e.g. ``"ref"``, ``"dosage"``, or any info column
@@ -206,8 +236,22 @@ class Dataset:
             svar2: Override the recorded ``.svar2`` location. Use when the original
                 ``.svar2`` store has moved and the dataset cannot find it via the
                 stored relative/absolute path or by sibling discovery.
+            svar3: Override the recorded ``.svar3`` location. Use when the original
+                ``.svar3`` store has moved or was re-converted and the dataset cannot
+                find it via the stored relative/absolute path or by sibling
+                discovery. The store must hold the same content (samples, ploidy,
+                contigs, site counts) as when the dataset was written.
+
+        Raises:
+            ValueError: ``min_af``/``max_af`` is given for an SVAR3-backed dataset.
+
+        Warns:
+            DeprecationWarning: If ``min_af`` or ``max_af`` is given.
         """
         from ._open import OpenRequest
+
+        if min_af is not None or max_af is not None:
+            warn_deprecated(AF_DEPRECATED_MSG)
 
         return OpenRequest(
             path=Path(path),
@@ -224,6 +268,84 @@ class Dataset:
             var_filter=var_filter,
             svar=svar,
             svar2=svar2,
+            svar3=svar3,
+        ).resolve()
+
+    @staticmethod
+    def from_svar3(
+        svar3: "str | Path | genoray.SparseVar3",
+        regions: str | Path | pl.DataFrame,
+        reference: str | Path | Reference,
+        samples: list[str] | None = None,
+        *,
+        max_jitter: int = 0,
+        region_names: str | None = None,
+        splice_info: str | tuple[str, str] | None = None,
+        jitter: int = 0,
+        rng: int | np.random.Generator | None = False,
+        deterministic: bool = True,
+        rc_neg: bool = True,
+        var_fields: list[str] | None = None,
+    ) -> RaggedDataset[RaggedSeqs, None]:
+        """Open an SVAR3 (``.svar3``) store directly over BED regions, without :func:`gvl.write <genvarloader.write>`.
+
+        Nothing is written: the store is queried at read time, so opening is
+        cheap even for very large cohorts. Reads are byte-identical to a dataset
+        written from the same store with :func:`gvl.write <genvarloader.write>`
+        and opened with :meth:`Dataset.open`. The returned dataset has no
+        tracks; its :attr:`path` is the store path.
+
+        Args:
+            svar3: Path to a ``.svar3`` store, or a :class:`genoray.SparseVar3`.
+            regions: BED-like file or DataFrame of regions, parsed as
+                :func:`gvl.write <genvarloader.write>` parses ``bed``. Extra
+                columns are kept (for ``region_names`` and ``splice_info``).
+                Contig names are matched to the store's with or without a
+                ``chr`` prefix; regions on a contig the store lacks yield the
+                reference sequence.
+            reference: Path to a reference genome or a :class:`Reference`.
+                Required: haplotypes are built from it, and variants read each
+                deletion's anchor base and the REF allele from it.
+            samples: Samples to include, in this order. Defaults to every store
+                sample, in store order.
+            max_jitter: Maximum jitter, as :func:`gvl.write <genvarloader.write>`'s
+                ``max_jitter``.
+            region_names: The ``regions`` column to use as region names.
+            splice_info: As :meth:`Dataset.open`'s ``splice_info``.
+            jitter: Amount of jitter, at most ``max_jitter``.
+            rng: Random seed or generator for stochastic operations.
+            deterministic: As :meth:`Dataset.open`'s ``deterministic``.
+            rc_neg: Whether to reverse-complement sequences on negative strands.
+            var_fields: As :meth:`Dataset.open`'s ``var_fields``: the variant
+                fields ``with_seqs("variants")`` emits. Besides ``alt``, ``ilen``,
+                ``start`` and ``ref``, any INFO/FORMAT field the store was
+                converted with (``info_fields=`` / ``format_fields=``); see
+                :attr:`available_var_fields`.
+
+        Returns:
+            The dataset.
+
+        Raises:
+            ValueError: ``samples`` has a name the store lacks or a duplicate,
+                or the store has duplicate sample names; ``max_jitter`` is
+                negative; ``jitter`` is negative or above ``max_jitter``; or
+                ``var_fields`` names a field the store does not have.
+        """
+        from ._from_svar3 import Svar3OpenRequest
+
+        return Svar3OpenRequest(
+            svar3=svar3,
+            regions=regions,
+            reference=reference,
+            samples=samples,
+            max_jitter=max_jitter,
+            region_names=region_names,
+            splice_info=splice_info,
+            jitter=jitter,
+            rng=rng,
+            deterministic=deterministic,
+            rc_neg=rc_neg,
+            var_fields=var_fields,
         ).resolve()
 
     def with_settings(
@@ -240,6 +362,7 @@ class Dataset:
         flank_length: int | None = None,
         token_alphabet: "str | bytes | sp.NucleotideAlphabet | None" = None,
         unknown_token: int | None = None,
+        flank_source: Literal["reference", "haplotype"] | None = None,
         dummy_variant: "DummyVariant | Literal[False] | None" = None,
         unphased_union: bool | None = None,
         realign_tracks: bool | None = None,
@@ -255,10 +378,13 @@ class Dataset:
                 and always apply the highest CCF group. Note that for unphased variants, this will mean not all possible haplotypes
                 can be returned.
             rc_neg: Whether to reverse-complement sequences and reverse tracks on negative strands.
-            min_af: The minimum allele frequency to include in the dataset. If set to :code:`False`, disables this filter.
-                If dataset is not backed by SVAR genotypes, this will raise an error.
-            max_af: The maximum allele frequency to include in the dataset. If set to :code:`False`, disables this filter.
-                If dataset is not backed by SVAR genotypes, this will raise an error.
+            min_af: Deprecated (removed with SVAR1/SVAR2 support). The minimum allele
+                frequency to include in the dataset. If set to :code:`False`, disables
+                this filter. If dataset is not backed by SVAR genotypes, this will raise
+                an error. Not supported for SVAR3 (``.svar3``) datasets (raises
+                ``ValueError``): filter the VCF/BCF before conversion instead.
+            max_af: Deprecated (removed with SVAR1/SVAR2 support). The maximum allele
+                frequency to include in the dataset. Same caveats as ``min_af``.
             var_fields: The variant fields to include in the dataset.
             splice_info: A string or tuple of strings representing the splice information to use.
                 If a string, it will be used as the transcript ID and the exons are expected to be in order.
@@ -266,14 +392,15 @@ class Dataset:
                 If a dictionary, the keys will be used as the transcript ID and the values should be the row number for each exon, in order.
                 If False, splicing will be disabled.
             var_filter: Whether to filter variants. If set to :code:`"exonic"`, only exonic variants will be applied.
-            flank_length: Number of reference-sequence bases to fetch as flanks around each variant. Stored on
-                the :class:`Haps` reconstructor for use by the flat-window output mode.
-            token_alphabet: Characters that define the token alphabet (e.g. ``b"ACGT"``, ``"ACGT"``, or
-                ``seqpro.alphabets.DNA``). Accepts a :class:`str`, :class:`bytes`, or
-                :class:`seqpro.NucleotideAlphabet` and is normalized to ``bytes``; position ``i``
-                in the alphabet maps to integer token ``i``. Must be supplied together with *unknown_token*.
-            unknown_token: Integer token to assign to any byte not present in *token_alphabet*. Must be supplied
-                together with *token_alphabet*.
+            flank_length: Deprecated: use ``with_seqs(VariantsOpt(flank_length=...))``
+                (:class:`VariantsOpt <genvarloader.VariantsOpt>`). Number of flank bases around each
+                variant for the ride-along ``flank_tokens`` of the flat variants output.
+            token_alphabet: Deprecated: use :class:`VariantsOpt <genvarloader.VariantsOpt>`. Characters
+                that define the token alphabet; must be supplied together with *unknown_token*.
+            unknown_token: Deprecated: use :class:`VariantsOpt <genvarloader.VariantsOpt>`. Token for any
+                byte not in *token_alphabet*; must be supplied together with *token_alphabet*.
+            flank_source: Deprecated: use :class:`VariantsOpt(flank_source=...) <genvarloader.VariantsOpt>`.
+                Where the ride-along ``flank_tokens`` bases come from (``"reference"`` or ``"haplotype"``).
             dummy_variant: A :class:`DummyVariant` to insert into empty (region, sample, ploid) variant
                 groups so every group has at least one variant. Valid for the ``"variants"``
                 and ``"variant-windows"`` outputs (see
@@ -297,15 +424,49 @@ class Dataset:
             parallel: Parallelism policy for this dataset's reads. :code:`True` forces the
                 Rust kernels multithreaded, :code:`False` forces them serial, and
                 :code:`"auto"` (default) decides per batch from the output size. An
-                explicit :code:`True`/:code:`False` overrides the ``GVL_FORCE_PARALLEL``
-                environment variable; :code:`"auto"` defers to it. Note this governs
+                explicit :code:`True`/:code:`False` overrides the deprecated ``GVL_FORCE_PARALLEL``
+                environment variable (use ``parallel=True`` instead); :code:`"auto"`
+                still defers to it for now. Note this governs
                 *whether* to parallelize, not how many threads to use -- the worker
                 count is fixed at import from ``GVL_NUM_THREADS``, because rayon reads
-                it when its global pool initializes.
+                it when its global pool initializes. In a forked process, such as a
+                worker of :meth:`to_dataloader` with ``num_workers > 0``, GVL's own Rust
+                kernels, SVAR3 reads, and the padding and reverse-complement of sequence
+                outputs run serially whatever this setting, because rayon's thread pool
+                does not survive a fork. Some third-party kernels can still go parallel
+                there (see the FAQ); ``num_workers=0`` is always safe.
 
         Raises:
-            ValueError: If ``parallel`` is not :code:`True`, :code:`False`, or :code:`"auto"`.
+            ValueError: If ``min_af``/``max_af`` is given for an SVAR3-backed dataset;
+                ``parallel`` is not :code:`True`, :code:`False`, or :code:`"auto"`;
+                ``flank_source="haplotype"`` is set while a deferred/device
+                :class:`VariantsOpt <genvarloader.VariantsOpt>` is active; or a translating
+                :class:`HapOpt <genvarloader.HapOpt>` is active and the new settings drop the
+                splice map.
+
+        Warns:
+            DeprecationWarning: If ``flank_length``, ``token_alphabet``, ``unknown_token`` or
+                ``flank_source`` is given; pass a :class:`VariantsOpt <genvarloader.VariantsOpt>`
+                to :meth:`with_seqs` instead. Also if ``min_af`` or ``max_af`` is given.
         """
+        if min_af is not None or max_af is not None:
+            warn_deprecated(AF_DEPRECATED_MSG)
+        deprecated = [
+            name
+            for name, val in (
+                ("flank_length", flank_length),
+                ("token_alphabet", token_alphabet),
+                ("unknown_token", unknown_token),
+                ("flank_source", flank_source),
+            )
+            if val is not None
+        ]
+        if deprecated:
+            warn_deprecated(
+                f"with_settings({', '.join(deprecated)}=...) is deprecated; use"
+                " with_seqs(gvl.VariantsOpt(flank_length=..., token_alphabet=...,"
+                " unknown_token=..., flank_source=...)) instead."
+            )
         to_evolve = {}
 
         if parallel is not None:
@@ -341,6 +502,10 @@ class Dataset:
         if min_af is not None or max_af is not None:
             if not isinstance(self._seqs, Haps):
                 raise ValueError("Dataset has no genotypes to filter.")
+            from ._svar3_haps import Svar3Haps, reject_af
+
+            if isinstance(self._seqs, Svar3Haps):
+                reject_af(min_af, max_af)
 
             if min_af is None:
                 min_af = self._seqs.min_af
@@ -359,48 +524,16 @@ class Dataset:
         if var_fields is not None:
             missing = list(set(var_fields) - set(self.available_var_fields))
             if missing or not isinstance(self._seqs, Haps):
-                raise ValueError(f"Missing variant fields: {missing}")
-
-            from ._svar2_haps import Svar2Haps
-
-            if isinstance(self._seqs, Svar2Haps):
-                # SVAR2 field values are read on demand by the decode kernel
-                # (decode_variants_from_svar2_readbound); there is no SVAR1 variants
-                # table to lazily load INFO/dosage/custom-FORMAT columns from — this
-                # reconstructor's `variants` is a dummy placeholder.
-                haps = replace(
-                    to_evolve.get("_seqs", self._seqs), var_fields=var_fields
+                raise ValueError(
+                    f"Missing variant fields: {missing}."
+                    f" Available: {self.available_var_fields}"
                 )
-                to_evolve["_seqs"] = haps
-            else:
-                haps = to_evolve.get("_seqs", self._seqs)
-                # Discover custom FORMAT fields so we don't try to load them as INFO.
-                custom_fmt = _svar_format_fields(haps.variants.path.parent)
-                # Lazily load any newly-requested info columns into the existing
-                # _Variants struct (mutates haps.variants.info in place).
-                builtin = {"alt", "ilen", "start", "ref", "dosage"}
-                new_info_fields = [
-                    f
-                    for f in var_fields
-                    if f not in builtin
-                    and f not in haps.variants.info
-                    and f not in custom_fmt
-                ]
-                if new_info_fields:
-                    haps.variants.load_info(new_info_fields)
-                # Lazily memmap dosages if newly requested.
-                if "dosage" in var_fields and haps.dosages is None:
-                    haps = _lazy_load_dosages(self, haps)
-                # Lazily memmap custom FORMAT fields if newly requested.
-                new_custom_fields = {
-                    f: custom_fmt[f]
-                    for f in var_fields
-                    if f in custom_fmt and f not in haps.var_field_data
-                }
-                if new_custom_fields:
-                    haps = _lazy_load_custom_fields(self, haps, new_custom_fields)
-                haps = replace(haps, var_fields=var_fields)
-                to_evolve["_seqs"] = haps
+
+            # Each backend knows how (and whether) to make the requested
+            # fields readable: SVAR1 lazily memmaps the columns, SVAR2 reads
+            # them on demand in the decode kernel and only has to record them.
+            haps = to_evolve.get("_seqs", self._seqs)
+            to_evolve["_seqs"] = haps.prepare_var_fields(var_fields)
 
         if splice_info is not None:
             if splice_info is False:
@@ -485,6 +618,24 @@ class Dataset:
                 haps = to_evolve.get("_seqs", self._seqs)
                 to_evolve["_seqs"] = replace(haps, dummy_variant=dummy_variant)
 
+        if flank_source is not None:
+            if not isinstance(self._seqs, Haps):
+                raise ValueError(
+                    "flank_source requires a dataset with genotypes (variants)."
+                )
+            if flank_source not in ("reference", "haplotype"):
+                raise ValueError(
+                    f"flank_source must be 'reference' or 'haplotype', got {flank_source!r}"
+                )
+            haps = to_evolve.get("_seqs", self._seqs)
+            if flank_source == "haplotype" and haps.flank_on_device:
+                raise ValueError(
+                    "flank_source='haplotype' is not supported with a deferred/device"
+                    " flank-token build (VariantsOpt(deferred=True / device=...)); pass"
+                    " with_seqs(VariantsOpt(..., flank_source='haplotype')) instead."
+                )
+            to_evolve["_seqs"] = replace(haps, flank_source=flank_source)
+
         if unphased_union is not None:
             if not isinstance(self._seqs, Haps):
                 raise ValueError(
@@ -514,7 +665,27 @@ class Dataset:
 
         return self
 
+    def _check_translate(self) -> None:
+        """Raise if a translating ``HapOpt`` is active but the dataset cannot translate.
+
+        Raises:
+            ValueError: Naming what is missing: a splice map or ragged output length.
+        """
+        if not _hap_opt(self._seqs).translate:
+            return
+        if not self.is_spliced:
+            raise ValueError(
+                "HapOpt(translate=True) needs a splice map: open the dataset with"
+                " splice_info=... or call with_settings(splice_info=...)."
+            )
+        if self.output_length != "ragged":
+            raise ValueError(
+                "HapOpt(translate=True) needs output length 'ragged', not"
+                f" {self.output_length!r}; call with_len('ragged')."
+            )
+
     def _check_valid_state(self):
+        self._check_translate()
         if self.is_spliced:
             if self.jitter > 0:
                 raise RuntimeError(
@@ -531,6 +702,10 @@ class Dataset:
             if self.sequence_type == "variants" and self.output_format == "flat":
                 raise ValueError("Spliced variants require output_format='ragged'.")
 
+        if self.max_jitter < 0:
+            raise ValueError(
+                f"max_jitter ({self.max_jitter}) must be a non-negative integer."
+            )
         if self.jitter < 0:
             raise ValueError(f"Jitter ({self.jitter}) must be a non-negative integer.")
         elif self.jitter > self.max_jitter:
@@ -575,6 +750,8 @@ class Dataset:
                 " with_settings(unphased_union=False)."
             )
 
+        _check_hap_flanks(self._seqs, self.sequence_type)
+
         if self.sequence_type == "variant-windows":
             haps = self._seqs
             if not isinstance(haps, Haps) or haps.window_opt is None:
@@ -612,6 +789,12 @@ class Dataset:
                         f" The maximum output length is the minimum region length ({min_r_len}) + 2 * (max_jitter={self.max_jitter})."
                     )
 
+            if _hap_opt(self._seqs).translate:
+                raise ValueError(
+                    "HapOpt(translate=True) needs output length 'ragged', not"
+                    f" {output_length!r}; clear it with"
+                    " with_seqs(HapOpt(translate=False, ...)) first."
+                )
             return ArrayDataset(
                 path=self.path,
                 output_length=output_length,
@@ -633,6 +816,8 @@ class Dataset:
                 _rng=self._rng,
                 output_format=self.output_format,
                 realign_tracks=self.realign_tracks,
+                parallel=self.parallel,
+                _recipe=self._recipe,
             )
         else:
             out = RaggedDataset(
@@ -656,6 +841,8 @@ class Dataset:
                 _rng=self._rng,
                 output_format=self.output_format,
                 realign_tracks=self.realign_tracks,
+                parallel=self.parallel,
+                _recipe=self._recipe,
             )
 
         out._check_valid_state()
@@ -667,6 +854,9 @@ class Dataset:
         kind: Literal[
             "reference", "haplotypes", "annotated", "variants", "variant-windows"
         ]
+        | HapOpt
+        | VariantsOpt
+        | VarWindowOpt
         | None,
         window_opt: "VarWindowOpt | None" = None,
     ):
@@ -676,8 +866,17 @@ class Dataset:
 
         - :code:`"reference"`: reference sequences.
         - :code:`"haplotypes"`: personalized haplotype sequences.
+        - a :class:`HapOpt <genvarloader.HapOpt>`: personalized haplotype sequences built as
+          the option says (on the CPU, as a deferred :class:`HapPayload <genvarloader.HapPayload>`,
+          or on a device, optionally translated to protein). :code:`"haplotypes"` is the same as
+          :code:`HapOpt()`.
         - :code:`"annotated"`: annotated haplotype sequences, which includes personalized haplotypes along with annotations.
         - :code:`"variants"`: no sequences, just variants as :class:`RaggedVariants`
+        - a :class:`VariantsOpt <genvarloader.VariantsOpt>`: variants plus ride-along, tokenized
+          ``flank_tokens`` around each variant (flat output), built on the CPU, deferred to a
+          ``WindowPayload``, or built on a device.
+        - a :class:`VarWindowOpt <genvarloader.VarWindowOpt>`: :code:`"variant-windows"`, fixed-length
+          tokenized windows around each variant (flat output).
 
         Annotated haplotypes are returned as the :class:`~genvarloader._types.AnnotatedHaps` class which is roughly:
 
@@ -717,13 +916,72 @@ class Dataset:
         field is a Ragged array instead of NumPy arrays.
 
         Args:
-            kind: The type of sequences to return. Can be one of :code:`"reference"`, :code:`"haplotypes"`, :code:`"annotated"`, :code:`"variants"`, or :code:`None`
-                to return no sequences.
-            window_opt: Required when :code:`kind="variant-windows"`. A :class:`VarWindowOpt`
-                configuring the flank length, token alphabet, and unknown token used to
-                extract fixed-length windows around each variant.
+            kind: The type of sequences to return. Can be one of :code:`"reference"`, :code:`"haplotypes"`, :code:`"annotated"`, :code:`"variants"`,
+                a :class:`HapOpt <genvarloader.HapOpt>` (haplotypes), a :class:`VariantsOpt <genvarloader.VariantsOpt>`
+                (variants with flank tokens), a :class:`VarWindowOpt <genvarloader.VarWindowOpt>` (variant windows),
+                or :code:`None` to return no sequences.
+                Any kind other than a :class:`HapOpt <genvarloader.HapOpt>` resets the haplotype build to :code:`HapOpt()`,
+                and any kind other than a :class:`VariantsOpt <genvarloader.VariantsOpt>` resets the flank-token build to
+                the CPU (the flank settings themselves are kept).
+            window_opt: Deprecated: pass the :class:`VarWindowOpt <genvarloader.VarWindowOpt>` as ``kind``.
+                ``with_seqs("variant-windows", window_opt)`` still works with a ``DeprecationWarning``.
+
+        Raises:
+            ValueError: If the dataset cannot produce the requested kind (an
+                SVAR3-backed dataset opened without ``reference=`` produces none), or a
+                :class:`HapOpt <genvarloader.HapOpt>` with ``device``, ``deferred`` or
+                ``translate`` is given for a dataset that is not SVAR3-backed, or
+                ``translate=True`` without a splice map or ragged output length.
+                Also if a deferred/device :class:`HapOpt <genvarloader.HapOpt>`,
+                :class:`VariantsOpt <genvarloader.VariantsOpt>` or
+                :class:`VarWindowOpt <genvarloader.VarWindowOpt>` is combined with active tracks.
+
+        Warns:
+            DeprecationWarning: If :code:`"variant-windows"` is passed with ``window_opt``;
+                pass ``with_seqs(VarWindowOpt(...))`` instead.
         """
+        from ._svar3_haps import Svar3Haps
+
+        hap_opt = HapOpt()
+        variants_opt: VariantsOpt | None = None
+        if isinstance(kind, VarWindowOpt):
+            if window_opt is not None:
+                raise ValueError(
+                    "Pass the VarWindowOpt once: with_seqs(VarWindowOpt(...))."
+                )
+            window_opt, kind = kind, "variant-windows"
+        elif kind == "variant-windows" and window_opt is not None:
+            warn_deprecated(
+                "with_seqs('variant-windows', window_opt) is deprecated; use"
+                " with_seqs(window_opt) with the VarWindowOpt as the only argument."
+            )
+        elif isinstance(kind, VariantsOpt):
+            variants_opt, kind = kind, "variants"
+        if isinstance(kind, HapOpt):
+            hap_opt, kind = kind, "haplotypes"
+            if hap_opt != HapOpt() and not isinstance(self._seqs, Svar3Haps):
+                raise ValueError(
+                    f"{hap_opt!r} (device, deferred or translate) needs an SVAR3 dataset;"
+                    f" this one is backed by {_backend_name(self._seqs)}. Convert the"
+                    " variants with genoray.SparseVar3.from_svar1 / from_svar2 / from_vcf"
+                    " and open the store with gvl.Dataset.from_svar3."
+                )
+
         # Validate the requested kind against storage state.
+        if (
+            kind is not None
+            and isinstance(self._seqs, Svar3Haps)
+            and self._seqs.reference is None
+        ):
+            from ._svar3_haps import NO_REFERENCE_MSG
+
+            raise ValueError(NO_REFERENCE_MSG)
+        if kind == "variants" and getattr(self._seqs, "reference", 0) is None:
+            from ._svar2_haps import NO_REFERENCE_MSG as SVAR2_NO_REFERENCE_MSG
+            from ._svar2_haps import Svar2Haps
+
+            if isinstance(self._seqs, Svar2Haps):
+                raise ValueError(SVAR2_NO_REFERENCE_MSG)
         if kind is None:
             tracks_active = self._tracks is not None and bool(
                 self._tracks.active_tracks
@@ -752,11 +1010,11 @@ class Dataset:
                 )
             if window_opt is None:
                 raise ValueError(
-                    "with_seqs('variant-windows') requires a VarWindowOpt, e.g."
-                    " with_seqs('variant-windows', VarWindowOpt(flank_length=...,"
+                    "Variant windows need a VarWindowOpt: pass it in place of the"
+                    " string, e.g. with_seqs(VarWindowOpt(flank_length=...,"
                     " token_alphabet=..., unknown_token=...))."
                 )
-            if window_opt.ref == "allele" and self._seqs.variants.ref is None:
+            if window_opt.ref == "allele" and not self._seqs.has_ref_alleles:
                 raise ValueError(
                     "VarWindowOpt(ref='allele') needs REF alleles, but this dataset"
                     " has none. Use ref='window', or write the dataset with REF."
@@ -765,6 +1023,29 @@ class Dataset:
             assert_never(kind)
 
         new_seqs = self._seqs
+        if isinstance(new_seqs, Svar3Haps) and new_seqs.hap_opt != hap_opt:
+            new_seqs = replace(new_seqs, hap_opt=hap_opt)
+        if variants_opt is not None:
+            from ._flat_flanks import build_token_lut
+
+            assert isinstance(new_seqs, Haps)
+            lut, lut_dtype = build_token_lut(
+                variants_opt.token_alphabet, variants_opt.unknown_token
+            )
+            new_seqs = replace(
+                new_seqs,
+                flank_length=variants_opt.flank_length,
+                token_lut=lut,
+                token_dtype=lut_dtype,
+                unknown_token=variants_opt.unknown_token,
+                token_alphabet=variants_opt.token_alphabet,
+                flank_source=variants_opt.flank_source,
+                flank_device=variants_opt.device,
+                flank_deferred=variants_opt.deferred,
+            )
+        elif isinstance(new_seqs, Haps) and new_seqs.flank_on_device:
+            # Only a VariantsOpt carries a deferred/device flank-token build.
+            new_seqs = replace(new_seqs, flank_device=None, flank_deferred=False)
         if kind == "variant-windows":
             from ._flat_flanks import build_token_lut
 
@@ -775,7 +1056,7 @@ class Dataset:
                 window_opt.token_alphabet, window_opt.unknown_token
             )
             new_seqs = replace(
-                self._seqs,
+                new_seqs,
                 token_lut=lut,
                 token_dtype=lut_dtype,
                 window_opt=window_opt,
@@ -793,10 +1074,13 @@ class Dataset:
                 " or 'variants', or clear the flag with"
                 " with_settings(unphased_union=False)."
             )
+        _check_hap_flanks(new_seqs, kind)
         new_recon = _build_reconstructor(
             new_seqs, self._tracks, kind, self.realign_tracks
         )
-        return replace(self, _seqs=new_seqs, _seqs_kind=kind, _recon=new_recon)
+        out = replace(self, _seqs=new_seqs, _seqs_kind=kind, _recon=new_recon)
+        out._check_translate()
+        return out
 
     def with_tracks(
         self,
@@ -970,15 +1254,96 @@ class Dataset:
     kernels to run multithreaded, :code:`False` forces them serial, and
     :code:`"auto"` (default) decides per batch from the output size.
 
-    An explicit :code:`True`/:code:`False` beats the ``GVL_FORCE_PARALLEL``
-    environment variable, so a script's parallelism can be determined by reading
+    An explicit :code:`True`/:code:`False` beats the deprecated ``GVL_FORCE_PARALLEL``
+    environment variable (use ``parallel=True`` instead), so a script's parallelism can be determined by reading
     the script (issue #352). :code:`"auto"` defers to the environment, so a
     dataset that never sets this behaves exactly as it did before."""
+    _recipe: "WrittenRecipe | Svar3Recipe | None" = None
+    """How to rebuild this dataset in another process (loader producers and
+    workers): :meth:`open`'s or :meth:`from_svar3`'s arguments. None only for a
+    dataset built in memory (e.g. the dummy dataset)."""
 
     @property
     def is_subset(self) -> bool:
         """Whether the dataset is a subset."""
         return self._idxer.is_subset
+
+    @property
+    def is_region_subset(self) -> bool:
+        """Whether the dataset's regions are a subset (see :meth:`subset_to`)."""
+        return self._idxer.region_subset_idxs is not None
+
+    @property
+    def is_sample_subset(self) -> bool:
+        """Whether the dataset's samples are a subset (see :meth:`subset_to`)."""
+        return self._idxer.sample_subset_idxs is not None
+
+    @property
+    def region_names(self) -> pl.Series | None:
+        """Region names in row order, aligned with :attr:`regions`.
+
+        These are the values of the ``region_names=`` column given to :meth:`Dataset.open`,
+        and they are what string region indices resolve against. ``None`` when the
+        dataset was opened without ``region_names=``.
+        """
+        r2i_map = self._idxer.r2i_map
+        if r2i_map is None:
+            return None
+        names = np.asarray(r2i_map.keys)
+        if self._idxer.region_subset_idxs is not None:
+            names = names[self._idxer.region_subset_idxs]
+        return pl.Series("region_name", names)
+
+    @property
+    def var_filter(self) -> Literal["exonic"] | None:
+        """The active variant filter (set by ``var_filter=`` in :meth:`with_settings`), or ``None``."""
+        if isinstance(self._seqs, Haps):
+            return self._seqs.filter
+        return None
+
+    def with_region_columns(
+        self, *exprs: pl.Expr | pl.Series, **named_exprs: pl.Expr | pl.Series
+    ) -> Self:
+        """Return a copy with columns added to (or replaced in) the regions table.
+
+        The expressions are evaluated with :meth:`polars.DataFrame.with_columns` over
+        **all** regions of the full dataset in on-disk order, ignoring any
+        :meth:`subset_to`, so a row index such as ``pl.int_range(pl.len())`` is a key that
+        stays stable across subsets. The new columns then show up in :attr:`regions`.
+        Region coordinates cannot change: the ``chrom``, ``chromStart``, ``chromEnd``
+        and ``strand`` columns must come out identical.
+
+        Args:
+            *exprs: Polars expressions or Series, as for :meth:`polars.DataFrame.with_columns`.
+            **named_exprs: Named expressions or Series, as for :meth:`polars.DataFrame.with_columns`.
+
+        Returns:
+            A new dataset whose :attr:`regions` include the added columns.
+
+        Raises:
+            ValueError: If the result changes the number of regions or any coordinate column.
+
+        Example:
+            .. code-block:: python
+
+                ds = ds.with_region_columns(region_id=pl.int_range(pl.len(), dtype=pl.UInt32))
+                ds.regions["region_id"]
+        """
+        new_bed = self._full_bed.with_columns(*exprs, **named_exprs)
+        if new_bed.height != self._full_bed.height:
+            raise ValueError(
+                f"with_region_columns changed the number of regions ({self._full_bed.height} -> {new_bed.height})."
+            )
+        for col in ("chrom", "chromStart", "chromEnd", "strand"):
+            if col not in self._full_bed.columns:
+                continue
+            if col not in new_bed.columns or not new_bed[col].equals(
+                self._full_bed[col]
+            ):
+                raise ValueError(
+                    f"with_region_columns cannot change the region coordinate column {col!r}."
+                )
+        return replace(self, _full_bed=new_bed)
 
     @property
     def is_spliced(self) -> bool:
@@ -1058,7 +1423,7 @@ class Dataset:
         if isinstance(self._seqs, Haps):
             if self._seqs.unphased_union:
                 return 1
-            return self._seqs.genotypes.shape[-2]
+            return self._seqs.stored_ploidy
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -1117,6 +1482,11 @@ class Dataset:
             case Ref():
                 return ["reference"]
             case Haps():
+                from ._svar3_haps import Svar3Haps
+
+                if isinstance(self._seqs, Svar3Haps):
+                    # The outputs _svar3_haps supports.
+                    return ["reference", "haplotypes", "variants", "variant-windows"]
                 return [
                     "reference",
                     "haplotypes",
@@ -1147,7 +1517,7 @@ class Dataset:
             seq_type = None
         else:
             seqs = self._available_sequences
-            if self.sequence_type is not None:
+            if self.sequence_type in seqs:
                 seqs[seqs.index(self.sequence_type)] = f"[{self.sequence_type}]"
             seq_type = " ".join(seqs)
 
@@ -1315,7 +1685,7 @@ class Dataset:
         if out_reshape is not None:
             hap_lens = hap_lens.reshape(
                 *out_reshape,
-                self._seqs.genotypes.shape[-2],
+                self._seqs.stored_ploidy,
             )
 
         return hap_lens
@@ -1327,13 +1697,22 @@ class Dataset:
     ) -> NDArray[np.int32]:
         """The number of variants in the dataset for specified regions and samples.
 
+        Indexing follows ``ds[regions, samples]``: two integer arrays of the same shape
+        select paired ``(region, sample)`` items (not their outer product), and slices
+        give the full grid. Under ``unphased_union`` the ploidy axis is folded to 1
+        (the naive sum over haplotypes).
+
+        .. note::
+            On ``.svar2`` and ``.svar3`` datasets this currently returns zeros (#363).
+            :meth:`n_allele_bases` decodes and is correct on every backend.
+
         Args:
             regions: Regions to compute the number of variants for.
             samples: Samples to compute the number of variants for.
 
         Returns:
             Array with shape (..., ploidy). The number of variants in the dataset for the specified regions and samples.
-            If the dataset does not have genotypes, this will return :code:`None`.
+            Datasets without genotypes return zeros with ploidy 1.
         """
         if regions is None:
             regions = slice(None)
@@ -1365,6 +1744,75 @@ class Dataset:
             n_vars = n_vars.reshape(*out_reshape, n_vars.shape[-1])
 
         return n_vars
+
+    def n_allele_bases(
+        self,
+        regions: Idx | None = None,
+        samples: StrIdx | None = None,
+        *,
+        alleles: Literal["ref+alt", "ref", "alt"] = "ref+alt",
+    ) -> NDArray[np.int64]:
+        """Total allele bases carried by each (region, sample), summed over haplotypes.
+
+        Per variant, the REF allele is ``1 + max(-ilen, 0)`` bases and the ALT allele is
+        ``1 + max(ilen, 0)`` bases (a deletion's ALT is its anchor base). Use this to
+        budget variant-window tokens without reconstructing anything: with
+        ``VarWindowOpt(ref="window", alt="window", flank_length=L)`` an item's
+        ``ref_window`` plus ``alt_window`` tokens are
+        ``n_allele_bases(...) + 4 * L * n_variants``.
+
+        Indexing follows ``ds[regions, samples]`` and :meth:`n_variants`. Counts
+        include ``min_af``/``max_af`` filtering but not ``var_filter`` or
+        ``dummy_variant``. Unlike :meth:`n_variants`, this decodes the variants, so it
+        is correct on ``.svar2`` and ``.svar3`` datasets, at decode cost.
+
+        Args:
+            regions: Regions to measure.
+            samples: Samples to measure.
+            alleles: Which alleles to count: ``"ref+alt"`` (default), ``"ref"`` or ``"alt"``.
+
+        Returns:
+            int64 array with the shape of ``ds[regions, samples]`` (no ploidy axis).
+
+        Raises:
+            ValueError: If the dataset has no genotypes or ``alleles`` is invalid.
+            NotImplementedError: For spliced datasets.
+        """
+        if alleles not in ("ref+alt", "ref", "alt"):
+            raise ValueError(
+                f"alleles must be 'ref+alt', 'ref' or 'alt', got {alleles!r}."
+            )
+        if not isinstance(self._seqs, Haps):
+            raise ValueError("Dataset has no genotypes to count allele bases from.")
+        if self.is_spliced:
+            raise NotImplementedError(
+                "n_allele_bases does not support spliced datasets."
+            )
+
+        if regions is None:
+            regions = slice(None)
+        if samples is None:
+            samples = slice(None)
+        ds_idx, squeeze, out_reshape = self._idxer.parse_idx((regions, samples))
+        ds_idx = np.atleast_1d(ds_idx)
+        r_idx, _ = np.unravel_index(ds_idx, self.full_shape)
+
+        _, ref_bases, alt_bases = self._seqs.measure_variant_payload(
+            ds_idx, self._full_regions[r_idx]
+        )
+        if alleles == "ref":
+            out = ref_bases
+        elif alleles == "alt":
+            out = alt_bases
+        else:
+            out = ref_bases + alt_bases
+        out = out.astype(np.int64, copy=False)
+
+        if squeeze:
+            out = out.squeeze(0)
+        if out_reshape is not None:
+            out = out.reshape(out_reshape)
+        return out
 
     def _output_bytes_per_instance(
         self,
@@ -1469,80 +1917,57 @@ class Dataset:
                 raise AssertionError("variants mode requires Haps")
             haps_obj = self._seqs
             var_fields = haps_obj.var_fields
-            n_vars = self.n_variants(regions, samples)  # (n_inst, ploidy)
-            n_vars_flat = n_vars.reshape(-1, n_vars.shape[-1]).astype(np.int64)
-            n_vars_total = n_vars_flat.sum(-1)  # over ploidy → (n_inst,)
-            ploidy = n_vars.shape[-1]
-            # Real (on-disk) ploidy, NOT `ploidy` above: under unphased_union,
-            # `ploidy` is folded to 1 (see Dataset.n_variants), but
-            # _allele_bytes_sum groups by the STORED genotypes shape (always
-            # the real ploidy, unphased_union-agnostic). Reshaping its
-            # (len(ds_idx) * real_ploidy,) result with the folded `ploidy`
-            # mis-groups it (wrong element count -> ValueError) instead of
-            # summing every real haplotype's contribution into one
-            # per-instance total, which is what unphased_union's un-deduped
-            # union semantics require either way.
-            real_ploidy = haps_obj.genotypes.shape[-2]
+            # `ploidy` here is the OUTPUT ploidy axis (folded to 1 under
+            # unphased_union; see Dataset.n_variants), used only for the
+            # per-group offset and dummy-fill accounting below. The payload
+            # measures come from the reconstructor, already summed over the
+            # stored ploidy.
+            ploidy = self.n_variants(regions, samples).shape[-1]
 
-            # Svar2Haps: self.n_variants (-> self.genotypes.lengths) and
-            # _allele_bytes_sum (-> self.genotypes[...]/self.variants.alt) both
-            # read permanently-empty SVAR1-shaped placeholders for this
-            # reconstructor (see Svar2Haps.from_path) -- they are never
-            # populated because svar2 reconstructs read-bound straight from the
-            # on-disk store. Re-derive n_vars_total (and, below, the alt byte
-            # sum) from the SAME per-instance decode
-            # measure_variant_payload/_reconstruct_variants use, instead of
-            # those placeholders (issue #315).
-            from ._svar2_haps import Svar2Haps
-
-            svar2_alt_bytes: NDArray[np.int64] | None = None
-            if isinstance(haps_obj, Svar2Haps):
-                # NB: unlike the reference/track branches, we do NOT widen
-                # regions_arr by self.jitter here. The Svar2Haps read-bound
-                # decode guards jitter>0 (raises NotImplementedError, "right-
-                # clip"; see _svar2_haps.py and its jitter_guard tests), so this
-                # branch only ever runs at jitter=0 and the raw region is the
-                # exact decode window. If that guard is ever lifted (right-clip
-                # added), widen by self.jitter here to keep est an upper bound.
-                regions_arr = self._full_regions[r_idx]
-                n_vars_total, _svar2_ref_span_unused, svar2_alt_bytes = (
-                    haps_obj.measure_variant_payload(ds_idx, regions_arr)
-                )
+            # NB: regions_arr is NOT widened by self.jitter (unlike the
+            # reference/track branches). The SVAR1 measure ignores it outright
+            # -- its genotypes are already grouped by region -- and the
+            # Svar2Haps read-bound decode guards jitter>0 (raises ValueError,
+            # "right-clip"; see _svar2_haps.py and its jitter_guard tests), so it
+            # only ever runs at jitter=0, where the
+            # raw region is the exact decode window. If that guard is lifted,
+            # widen by self.jitter here to keep est an upper bound.
+            regions_arr = self._full_regions[r_idx]
+            payload = haps_obj.measure_variant_payload(ds_idx, regions_arr)
+            n_vars_total, _, alt_bytes = payload
 
             # "start" is unconditionally emitted by the flat/ragged variant
             # builders regardless of var_fields (see get_variants_flat's
             # "start: ALWAYS"), so charge it independent of var_fields
             # membership -- charging it only when "start" in var_fields
             # under-counts for e.g. the legal var_fields=["alt"].
-            total += n_vars_total * haps_obj.variants.start.dtype.itemsize
+            total += n_vars_total * haps_obj.var_field_dtype("start").itemsize
             for f in var_fields:
                 if f == "start":
                     continue  # charged unconditionally above
                 elif f == "ilen":
-                    total += n_vars_total * haps_obj.variants.ilen.dtype.itemsize
+                    total += n_vars_total * haps_obj.var_field_dtype("ilen").itemsize
                 elif f == "dosage":
-                    if haps_obj.dosages is None:
+                    if not haps_obj.has_dosages:
                         continue
-                    dosage_dtype = haps_obj.dosages.data.dtype
+                    dosage_dtype = haps_obj.var_field_dtype("dosage")
                     total += n_vars_total * dosage_dtype.itemsize
-                elif f in ("alt", "ref"):
-                    if svar2_alt_bytes is not None:
-                        # Svar2Haps: "ref" is never in available_var_fields (its
-                        # .variants.ref is always None), so this is always "alt".
-                        assert f == "alt", (
-                            "Svar2Haps does not support the bare 'ref' var_field"
-                        )
-                        total += svar2_alt_bytes
-                    else:
-                        # Allele scan: _allele_bytes_sum returns (len(ds_idx) * real_ploidy,).
-                        per_ploid = haps_obj._allele_bytes_sum(ds_idx, f)
-                        total += per_ploid.reshape(-1, real_ploidy).sum(-1)
+                elif f == "alt":
+                    total += alt_bytes
+                elif f == "ref":
+                    # Bare REF allele bytes -- distinct from the ref="window"
+                    # genome span. Only reachable on a backend that stores REF;
+                    # with_seqs/with_var_fields rejects "ref" otherwise.
+                    # `payload` is passed so SVAR2/SVAR3 (REF from the reference)
+                    # reuse its REF span rather than walking the store twice.
+                    total += haps_obj.ref_allele_bytes(
+                        ds_idx, regions_arr, payload=payload
+                    )
                 else:
-                    # INFO column: numeric, known dtype from on-disk schema.
-                    # _info_field_dtype guards Svar2Haps, whose .variants is a
-                    # dummy placeholder (info={}) -- store fields' dtypes live
-                    # in the store manifest instead.
-                    info_dtype = _info_field_dtype(haps_obj, f)
+                    # INFO column: numeric, known dtype -- from the on-disk
+                    # schema on SVAR1, from the store manifest on SVAR2.
+                    # var_field_dtype knows which; the caller does not care.
+                    info_dtype = haps_obj.var_field_dtype(f)
                     total += n_vars_total * info_dtype.itemsize
             # ride-along flank tokens (flat output only): 2L tokens per variant.
             if getattr(haps_obj, "flank_length", 0) and haps_obj.token_lut is not None:
@@ -1568,14 +1993,10 @@ class Dataset:
             # dummy-variant fill: a (region, sample, ploid) group with 0
             # *post-filter* variants still emits one dummy row when
             # dummy_variant is active (see Haps.dummy_variant /
-            # _FlatVariants.fill_empty_groups). n_vars_total/n_vars_flat above
-            # are *raw on-disk* counts (self.n_variants()), not post-AF-filter
-            # counts -- min_af/max_af can zero out a group that had real
-            # on-disk variants, so "raw count == 0" is NOT a safe test for
-            # "the flat builder will dummy-fill this group". Rather than
-            # re-deriving the exact post-filter empty-group count here (a
-            # second AF-filter pass duplicating the one in
-            # Haps._allele_bytes_sum / the ref="window" span above),
+            # _FlatVariants.fill_empty_groups). n_vars_total above is a
+            # per-instance total already summed over the stored ploidy, so it
+            # cannot say WHICH of an instance's groups came out empty.
+            # Rather than re-deriving the per-group post-filter counts here,
             # conservatively charge the dummy row's cost for *every*
             # (region, sample, ploid) group -- there are exactly `ploidy` such
             # groups per instance. This only ever over-counts (each instance
@@ -1590,22 +2011,26 @@ class Dataset:
                 # (including "start") for each empty group -- so charge it
                 # once here, outside the var_fields loop, mirroring the
                 # real-variant charge above.
-                total += n_dummy_groups * haps_obj.variants.start.dtype.itemsize
+                total += n_dummy_groups * haps_obj.var_field_dtype("start").itemsize
                 for f in var_fields:
                     if f == "start":
                         continue  # charged unconditionally above
                     elif f == "ilen":
-                        total += n_dummy_groups * haps_obj.variants.ilen.dtype.itemsize
+                        total += (
+                            n_dummy_groups * haps_obj.var_field_dtype("ilen").itemsize
+                        )
                     elif f == "dosage":
-                        if haps_obj.dosages is None:
+                        if not haps_obj.has_dosages:
                             continue
-                        total += n_dummy_groups * haps_obj.dosages.data.dtype.itemsize
+                        total += (
+                            n_dummy_groups * haps_obj.var_field_dtype("dosage").itemsize
+                        )
                     elif f == "alt":
                         total += n_dummy_groups * len(dummy.alt)
                     elif f == "ref":
                         total += n_dummy_groups * len(dummy.ref)
                     else:
-                        info_dtype = _info_field_dtype(haps_obj, f)
+                        info_dtype = haps_obj.var_field_dtype(f)
                         total += n_dummy_groups * info_dtype.itemsize
                 if (
                     getattr(haps_obj, "flank_length", 0)
@@ -1632,110 +2057,25 @@ class Dataset:
             assert opt is not None, "variant-windows requires a VarWindowOpt"
             L = int(opt.flank_length)
             tok_itemsize = np.dtype(haps_obj.token_lut.dtype).itemsize
-            n_vars = self.n_variants(regions, samples)  # (n_inst, ploidy)
-            n_vars_flat = n_vars.reshape(-1, n_vars.shape[-1]).astype(np.int64)
-            n_vars_total = n_vars_flat.sum(-1)
-            ploidy = n_vars.shape[-1]
-            # Real (on-disk) ploidy, NOT `ploidy` above: under unphased_union,
-            # `ploidy` is folded to 1 (see Dataset.n_variants), but
-            # _allele_bytes_sum/genotypes group by the STORED genotypes shape
-            # (always the real ploidy, unphased_union-agnostic). Reshaping
-            # with the folded `ploidy` mis-groups those results (wrong
-            # element count -> ValueError) instead of summing every real
-            # haplotype's contribution into one per-instance total, which is
-            # what unphased_union's un-deduped union semantics require either
-            # way (see the "variants" branch above for the same fix).
-            real_ploidy = haps_obj.genotypes.shape[-2]
+            # `ploidy` here is the OUTPUT ploidy axis (folded to 1 under
+            # unphased_union; see Dataset.n_variants), used only for the
+            # per-group offset and dummy-fill accounting below. The payload
+            # measures come from the reconstructor, already summed over the
+            # stored ploidy.
+            ploidy = self.n_variants(regions, samples).shape[-1]
 
-            # Svar2Haps: self.n_variants/self.genotypes/self.variants are
-            # permanently-empty SVAR1-shaped placeholders for this
-            # reconstructor (see Svar2Haps.from_path) -- svar2 reconstructs
-            # read-bound straight from the on-disk store, never populating
-            # them. Re-derive n_vars_total/ref_span/alt_alleles from the SAME
-            # per-instance decode _reconstruct_variant_windows uses, instead of
-            # those placeholders (issue #315). ref="allele" is unreachable
-            # here for Svar2Haps -- with_seqs already rejects it (its
-            # .variants.ref is always None) -- so ref="window" (the ilen-span
-            # branch below) is the only case that needs covering.
-            from ._svar2_haps import Svar2Haps
-
-            if isinstance(haps_obj, Svar2Haps):
-                # NB: not widened by self.jitter (unlike the reference/track
-                # branches) -- the Svar2Haps read-bound decode guards jitter>0
-                # (raises NotImplementedError, "right-clip"; see _svar2_haps.py
-                # and its jitter_guard tests), so this branch only runs at
-                # jitter=0 and the raw region is the exact decode window. If that
-                # guard is lifted, widen by self.jitter here to keep est an
-                # upper bound.
-                regions_arr = self._full_regions[r_idx]
-                n_vars_total, ref_span, alt_alleles = haps_obj.measure_variant_payload(
-                    ds_idx, regions_arr
-                )
-            elif opt.ref == "allele":
-                # alt bytes are always stored on disk (unlike ref); exact sum
-                # reused by both alt="window" (flank5 . alt . flank3) and
-                # alt="allele" (bare alt), same primitive the "variants" branch
-                # uses for alt/ref.
-                alt_alleles = (
-                    haps_obj._allele_bytes_sum(ds_idx, "alt")
-                    .reshape(-1, real_ploidy)
-                    .sum(-1)
-                )
-                # bare REF allele bytes. with_seqs('variant-windows', ...)
-                # already rejects ref="allele" when self.variants.ref is
-                # None, so _allele_bytes_sum is safe to call here.
-                ref_span = (
-                    haps_obj._allele_bytes_sum(ds_idx, "ref")
-                    .reshape(-1, real_ploidy)
-                    .sum(-1)
-                )
-            else:
-                # alt bytes are always stored on disk (unlike ref); exact sum
-                # reused by both alt="window" (flank5 . alt . flank3) and
-                # alt="allele" (bare alt), same primitive the "variants" branch
-                # uses for alt/ref.
-                alt_alleles = (
-                    haps_obj._allele_bytes_sum(ds_idx, "alt")
-                    .reshape(-1, real_ploidy)
-                    .sum(-1)
-                )
-                # ref="window" reads [start-L, end+L) from the *reference
-                # genome*, not the stored REF allele -- which may not even be
-                # present (e.g. an ALT-only Haps, like get_dummy_dataset()).
-                # Its span is derivable exactly from ilen alone: for
-                # normalized bi-allelic records len(REF) - len(ALT) == -ilen,
-                # i.e. span = 1 + max(-ilen, 0), so this doesn't need REF
-                # storage at all.
-                r_idx_grp, s_idx_grp = np.unravel_index(
-                    ds_idx, haps_obj.genotypes.shape[:2]
-                )
-                genos = haps_obj.genotypes[r_idx_grp, s_idx_grp].to_packed()
-                v_idxs = genos.data
-                grp_offsets = np.asarray(genos.offsets, np.int64)
-                if haps_obj.min_af is not None or haps_obj.max_af is not None:
-                    geno_afs = haps_obj.variants.info["AF"][v_idxs]
-                    keep = np.full(len(v_idxs), True, np.bool_)
-                    if haps_obj.min_af is not None:
-                        keep &= geno_afs >= haps_obj.min_af
-                    if haps_obj.max_af is not None:
-                        keep &= geno_afs <= haps_obj.max_af
-                    v_idxs = v_idxs[keep]
-                    keep_csum = np.concatenate(
-                        [
-                            [np.int64(0)],
-                            np.cumsum(keep.astype(np.int64), dtype=np.int64),
-                        ]
-                    )
-                    grp_offsets = keep_csum[grp_offsets]
-                ilen_sel = np.asarray(haps_obj.variants.ilen)[v_idxs].astype(np.int64)
-                span = 1 + np.maximum(-ilen_sel, 0)
-                span_csum = np.concatenate(
-                    [[np.int64(0)], np.cumsum(span, dtype=np.int64)]
-                )
-                ref_span = (
-                    (span_csum[grp_offsets[1:]] - span_csum[grp_offsets[:-1]])
-                    .reshape(-1, real_ploidy)
-                    .sum(-1)
+            # NB: regions_arr is NOT widened by self.jitter -- see the
+            # "variants" branch above for why.
+            regions_arr = self._full_regions[r_idx]
+            payload = haps_obj.measure_variant_payload(ds_idx, regions_arr)
+            n_vars_total, ref_span, alt_alleles = payload
+            if opt.ref == "allele":
+                # ref="allele" emits the bare stored REF allele, not the
+                # ref="window" reference-genome span measure_variant_payload
+                # returns. with_seqs('variant-windows', ...) already rejects
+                # ref="allele" on a backend without REF bytes, so this is safe.
+                ref_span = haps_obj.ref_allele_bytes(
+                    ds_idx, regions_arr, payload=payload
                 )
             # token count per present window slot: window slots add 2L flank
             # tokens per variant; bare allele slots do not.
@@ -1754,22 +2094,21 @@ class Dataset:
             # get_variants_flat's "start: ALWAYS"), so charge it independent of
             # var_fields membership -- charging it only when "start" in
             # var_fields under-counts for e.g. the legal var_fields=["alt"].
-            total += n_vars_total * haps_obj.variants.start.dtype.itemsize
+            total += n_vars_total * haps_obj.var_field_dtype("start").itemsize
             for f in haps_obj.var_fields:
                 if f in ("alt", "ref", "start"):
                     continue  # "start" charged unconditionally above
                 if f == "ilen":
-                    total += n_vars_total * haps_obj.variants.ilen.dtype.itemsize
+                    total += n_vars_total * haps_obj.var_field_dtype("ilen").itemsize
                 elif f == "dosage":
-                    if haps_obj.dosages is None:
+                    if not haps_obj.has_dosages:
                         continue
-                    total += n_vars_total * haps_obj.dosages.data.dtype.itemsize
+                    total += n_vars_total * haps_obj.var_field_dtype("dosage").itemsize
                 else:
-                    # INFO column: numeric, known dtype from on-disk schema.
-                    # _info_field_dtype guards Svar2Haps, whose .variants is a
-                    # dummy placeholder (info={}) -- store fields' dtypes live
-                    # in the store manifest instead.
-                    info_dtype = _info_field_dtype(haps_obj, f)
+                    # INFO column: numeric, known dtype -- from the on-disk
+                    # schema on SVAR1, from the store manifest on SVAR2.
+                    # var_field_dtype knows which; the caller does not care.
+                    info_dtype = haps_obj.var_field_dtype(f)
                     total += n_vars_total * info_dtype.itemsize
             if include_offsets:
                 # "start" always has its own outer-offsets array (it is
@@ -1789,12 +2128,12 @@ class Dataset:
             # dummy-variant fill (see the "variants" branch above for the
             # full rationale): a group with 0 *post-filter* variants still
             # gets one dummy window/allele entry per window slot when
-            # dummy_variant is active. n_vars_flat is a *raw on-disk* count,
-            # not post-AF-filter, so it cannot safely identify which groups
-            # the flat builder will actually dummy-fill under min_af/max_af.
-            # Conservatively charge every one of the `ploidy` groups/instance
-            # instead of only the raw-empty ones -- a provable upper bound
-            # under any AF-filter config, at the cost of a modest over-count
+            # dummy_variant is active. n_vars_total is summed over the stored
+            # ploidy, so it cannot identify which groups the flat builder will
+            # actually dummy-fill. Conservatively charge every one of the
+            # `ploidy` groups/instance instead of only the empty ones -- a
+            # provable upper bound under any config, at the cost of a modest
+            # over-count
             # (only incurred when dummy_variant is opted in). Window slots
             # (opt.*="window") get a full 2L-flanked dummy window;
             # bare-allele slots (opt.*="allele") get just the dummy allele's
@@ -1812,18 +2151,22 @@ class Dataset:
                 # "start" dummy rows are filled unconditionally too (see the
                 # "variants" branch's dummy loop above for the same rationale)
                 # -- charge it once here, outside the var_fields loop.
-                total += n_dummy_groups * haps_obj.variants.start.dtype.itemsize
+                total += n_dummy_groups * haps_obj.var_field_dtype("start").itemsize
                 for f in haps_obj.var_fields:
                     if f in ("alt", "ref", "start"):
                         continue  # "start" charged unconditionally above
                     if f == "ilen":
-                        total += n_dummy_groups * haps_obj.variants.ilen.dtype.itemsize
+                        total += (
+                            n_dummy_groups * haps_obj.var_field_dtype("ilen").itemsize
+                        )
                     elif f == "dosage":
-                        if haps_obj.dosages is None:
+                        if not haps_obj.has_dosages:
                             continue
-                        total += n_dummy_groups * haps_obj.dosages.data.dtype.itemsize
+                        total += (
+                            n_dummy_groups * haps_obj.var_field_dtype("dosage").itemsize
+                        )
                     else:
-                        info_dtype = _info_field_dtype(haps_obj, f)
+                        info_dtype = haps_obj.var_field_dtype(f)
                         total += n_dummy_groups * info_dtype.itemsize
                 if include_offsets:
                     # Only the window slots' inner (per-variant) offsets grow
@@ -1904,13 +2247,20 @@ class Dataset:
             n_itvs = np.zeros((len(r_idx), len(s_idx)), dtype=np.int32)
         else:
             ls = []
+            n_samples = self._tracks.n_samples
             for name, kind in self._tracks.active_tracks.items():
                 if kind is TrackType.SAMPLE:
-                    ls.append(self._tracks.intervals[name].values.lengths[r_idx, s_idx])
+                    rows = r_idx * n_samples + s_idx
                 elif kind is TrackType.ANNOT:
-                    ls.append(self._tracks.intervals[name].values.lengths[r_idx])
+                    rows = r_idx
+                elif kind is TrackType.HAP:
+                    raise NotImplementedError(
+                        f"Per-haplotype track {name!r} has no n_intervals: it has one"
+                        " row per haplotype, not per (region, sample)."
+                    )
                 else:
                     assert_never(kind)
+                ls.append(row_lengths(self._tracks.intervals[name], rows))
             n_itvs = np.stack(ls, axis=-1)
 
         if squeeze:
@@ -1951,6 +2301,11 @@ class Dataset:
         """
         if self._tracks is None:
             raise ValueError("Dataset has no tracks to transform.")
+        if self._tracks.available_tracks.get(existing_track) is TrackType.HAP:
+            raise NotImplementedError(
+                f"Cannot transform {existing_track!r}: writing transformed"
+                " per-haplotype tracks is not supported."
+            )
 
         new_tracks = self._tracks.write_transformed_track(
             new_track,
@@ -1966,6 +2321,88 @@ class Dataset:
         )
 
         return replace(self, _tracks=new_tracks)  # type: ignore[bad-return]  # dataclasses.replace returns Self but pyrefly widens to base Dataset union
+
+    def _deferred_haps(self) -> Haps | None:
+        """The active reconstructor when it would return a deferred payload, else ``None``."""
+        recon = self._recon
+        if isinstance(recon, Haps) and recon.deferred_requested:
+            return recon
+        return None
+
+    def _window_device(self) -> str | None:
+        """Device set on the active deferred build (``VarWindowOpt.device``, ``VariantsOpt.device`` or ``HapOpt.device``)."""
+        haps = self._deferred_haps()
+        if haps is None:
+            return None
+        if haps.kind is RaggedSeqs:
+            return _hap_opt(haps).device
+        if issubclass(haps.kind, FlatVariantWindows):
+            assert haps.window_opt is not None
+            return haps.window_opt.device
+        return haps.flank_device
+
+    def _as_deferred(self) -> Self:
+        """Copy with the active device build set to ``deferred=True`` and the device cleared.
+
+        Picks ``HapOpt(deferred=True)`` for SVAR3 haplotype output, else the window /
+        flank-token build.
+
+        Raises:
+            ValueError: If the dataset outputs neither SVAR3 haplotypes, variant
+                windows nor variants with flank tokens, or a window / flank-token
+                build's output format is not ``"flat"``.
+        """
+        from ._svar3_haps import Svar3Haps
+
+        recon = self._recon
+        seqs = self._seqs
+        # Keyed on the seqs, not the recon: with tracks the recon is a wrapper, and
+        # rebuilding it below raises the same error as ds[...].
+        if isinstance(seqs, Svar3Haps) and self._seqs_kind == "haplotypes":
+            new_opt = HapOpt(deferred=True, translate=seqs.hap_opt.translate)
+            new_seqs = replace(seqs, hap_opt=new_opt)
+            new_recon = _build_reconstructor(
+                new_seqs, self._tracks, self._seqs_kind, self.realign_tracks
+            )
+            return replace(self, _seqs=new_seqs, _recon=new_recon)
+        is_window = isinstance(recon, Haps) and (
+            issubclass(recon.kind, FlatVariantWindows)
+            or issubclass(recon.kind, RaggedVariants)
+        )
+        if is_window and self.output_format != "flat":
+            raise ValueError(
+                "Deferred/device window builds require the flat output format;"
+                " call with_output_format('flat')."
+            )
+        if (
+            isinstance(recon, Haps)
+            and isinstance(seqs, Haps)
+            and issubclass(recon.kind, FlatVariantWindows)
+        ):
+            assert seqs.window_opt is not None
+            new_seqs = replace(
+                seqs,
+                window_opt=replace(seqs.window_opt, deferred=True, device=None),
+            )
+        elif (
+            isinstance(recon, Haps)
+            and isinstance(seqs, Haps)
+            and issubclass(recon.kind, RaggedVariants)
+            and bool(recon.flank_length)
+            and recon.token_lut is not None
+        ):
+            new_seqs = replace(seqs, flank_deferred=True, flank_device=None)
+        else:
+            raise ValueError(
+                "device= requires variant-window output (with_seqs(VarWindowOpt(...))),"
+                " variants with flank tokens (with_seqs(VariantsOpt(flank_length=...,"
+                " token_alphabet=..., unknown_token=...))), or haplotypes from an SVAR3"
+                " (.svar3) dataset (with_seqs('haplotypes'))."
+            )
+        new_recon = _build_reconstructor(
+            new_seqs, self._tracks, self._seqs_kind, self.realign_tracks
+        )
+        return replace(self, _seqs=new_seqs, _recon=new_recon)
 
     def to_torch_dataset(
         self, return_indices: bool, transform: Callable | None
@@ -2013,7 +2450,8 @@ class Dataset:
         buffer_bytes: int = 2 * 1024**3,
         copy: bool = True,
         heartbeat_seconds: float = 60.0,
-    ) -> td.DataLoader:
+        device: str | torch.device | None = None,
+    ) -> td.DataLoader | DeviceDataLoader:
         """Convert the dataset to a PyTorch :class:`DataLoader <torch.utils.data.DataLoader>`.
 
         The parameters are the same as a :class:`DataLoader <torch.utils.data.DataLoader>`
@@ -2063,8 +2501,54 @@ class Dataset:
             copy: Only used when :code:`mode="double_buffered"`. If :code:`True` (default), each batch owns its data. If :code:`False`,
                 batches are zero-copy views into shared memory and are only valid until the next batch is yielded.
             heartbeat_seconds: Only used when :code:`mode="double_buffered"`. Seconds to wait per slot before checking that the producer is still alive.
+            device: Device (e.g. :code:`"cuda"` or :code:`"cuda:0"`) to build variant-window tokens, flank tokens or
+                SVAR3 haplotypes on. Defaults to the device set with :code:`VarWindowOpt(device=...)` (variant-windows
+                output), :code:`VariantsOpt(device=...)` (variants output) or
+                :code:`with_seqs(HapOpt(device=...))` (haplotypes output of an SVAR3 dataset), if any. With a device, the
+                workers (or the main process when :code:`num_workers=0`) only build CPU :class:`WindowPayload` /
+                :class:`HapPayload` objects, exactly as with :code:`deferred=True` (so a :code:`transform` receives
+                payloads), and each batch's payloads are built on the device in the main process, yielding
+                :class:`DeviceHaps` for haplotypes. Needs the :code:`gpu` extra (torch and triton) and :code:`mode=None`;
+                window and flank-token builds also need the flat output format.
+
+        Returns:
+            A :class:`DataLoader <torch.utils.data.DataLoader>`, or a :code:`DeviceDataLoader` wrapping one when a device is
+            in effect. The wrapper yields the same batches with every :class:`WindowPayload` or :class:`HapPayload` (the
+            whole batch, or an element of a top-level tuple, list or dict) replaced by its device-built output;
+            :code:`len()` and every other attribute are forwarded to the wrapped loader.
+
+        Raises:
+            ImportError: If ``device`` is given and the :code:`gpu` extra (torch and triton) is not installed.
+            ValueError: If a device is given but the dataset outputs neither variant windows, variants with flank
+                tokens, nor SVAR3 haplotypes; or :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"`
+                and a device or a deferred build (:class:`HapOpt <genvarloader.HapOpt>`,
+                :class:`VariantsOpt <genvarloader.VariantsOpt>` or :class:`VarWindowOpt <genvarloader.VarWindowOpt>`)
+                is in effect; or SVAR3 haplotypes with tracks are built on a device.
         """
+        if device is not None:
+            from .._gpu._deps import _require_gpu_extra
+
+            _require_gpu_extra()
+        eff_device = device if device is not None else self._window_device()
         if mode is not None:
+            if eff_device is not None or self._deferred_haps() is not None:
+                from ._svar3_haps import Svar3Haps
+
+                if (
+                    isinstance(self._seqs, Svar3Haps)
+                    and self._seqs_kind == "haplotypes"
+                ):
+                    raise ValueError(
+                        f"mode={mode!r} does not support deferred or device haplotype"
+                        " builds (with_seqs(HapOpt(deferred=True / device=...)) or"
+                        " to_dataloader(device=...)). Use mode=None."
+                    )
+                raise ValueError(
+                    f"mode={mode!r} does not support deferred or device window /"
+                    " flank-token builds (VarWindowOpt(deferred=True / device=...),"
+                    " VariantsOpt(deferred=True / device=...), or"
+                    " to_dataloader(device=...)). Use mode=None."
+                )
             # Buffered modes operate directly on the Dataset, not on a TorchDataset wrapper,
             # because they need access to _output_bytes_per_instance and raw indexing.
             return get_dataloader(
@@ -2083,8 +2567,16 @@ class Dataset:
                 copy=copy,
                 heartbeat_seconds=heartbeat_seconds,
             )
-        return get_dataloader(
-            dataset=self.to_torch_dataset(return_indices, transform),
+        dataset = self
+        gpu_ref = None
+        if eff_device is not None:
+            from .._gpu._reference import get_gpu_reference
+
+            # Workers only build CPU payloads: no CUDA in worker processes.
+            dataset = self._as_deferred()
+            gpu_ref = get_gpu_reference(self._require_reference(), eff_device)
+        loader = get_dataloader(
+            dataset=dataset.to_torch_dataset(return_indices, transform),
             batch_size=batch_size,
             shuffle=shuffle,
             sampler=sampler,
@@ -2100,6 +2592,11 @@ class Dataset:
             persistent_workers=persistent_workers,
             pin_memory_device=pin_memory_device,
         )
+        if gpu_ref is None:
+            return loader
+        from .._gpu._loader import DeviceDataLoader
+
+        return DeviceDataLoader(loader, gpu_ref)
 
     def __getitem__(
         self, idx: StrIdx | tuple[StrIdx] | tuple[StrIdx, StrIdx]
@@ -2120,6 +2617,22 @@ class Dataset:
             ...,
         ]
     ):
+        """Eagerly read the data for ``dataset[regions, samples]``.
+
+        Args:
+            idx: Region index, or ``(region, sample)`` indices (ints, slices,
+                arrays or names).
+
+        Returns:
+            The active sequences and/or tracks; with a deferred or device build,
+            a payload or device output instead (see :meth:`with_seqs` with a
+            :class:`HapOpt <genvarloader.HapOpt>`, and :class:`VarWindowOpt <genvarloader.VarWindowOpt>`).
+
+        Raises:
+            ValueError: If ``dummy_variant`` is set for an output other than
+                ``"variants"`` / ``"variant-windows"``.
+            RuntimeError: If a device build is indexed inside a DataLoader worker.
+        """
         # Thin facade: package state into a QueryView and hand off to the
         # query module's free functions, which carry the actual logic.
         if (
@@ -2136,6 +2649,18 @@ class Dataset:
 
         from ._query import QueryView, getitem
 
+        device = self._window_device()
+        if device is not None and TORCH_AVAILABLE and td.get_worker_info() is not None:
+            raise RuntimeError(
+                f"Indexing with a device window build (device={device!r}) is not"
+                " allowed inside a DataLoader worker: workers must not use CUDA."
+                " Set deferred=True (VarWindowOpt(deferred=True),"
+                " VariantsOpt(deferred=True) or"
+                " with_seqs(HapOpt(deferred=True))) for the worker and build on"
+                " the device in the main process, or use"
+                " Dataset.to_dataloader(device=...), which does this for you."
+            )
+
         view = QueryView(
             idxer=self._idxer,
             sp_idxer=self._sp_idxer,
@@ -2151,114 +2676,37 @@ class Dataset:
         if self.parallel == "auto":
             # Default policy: nothing to establish, so skip the scope entirely
             # and leave the hot path exactly as cheap as it was before #352.
-            return getitem(view, idx)
-        # Set at read time, not when the setting was chosen: this is what carries
-        # the policy into dataloader worker processes, which receive a pickled
-        # copy of this dataset and re-enter here. A ContextVar set in the parent
-        # would not survive a spawn.
-        with parallel_policy(self.parallel):
-            return getitem(view, idx)
+            out = getitem(view, idx)
+        else:
+            # Set at read time, not when the setting was chosen: this is what carries
+            # the policy into dataloader worker processes, which receive a pickled
+            # copy of this dataset and re-enter here. A ContextVar set in the parent
+            # would not survive a spawn.
+            with parallel_policy(self.parallel):
+                out = getitem(view, idx)
+        if device is not None:
+            out = self._payloads_to_device(out, device)
+        return out
 
+    def _require_reference(self) -> Reference:
+        reference = self.reference
+        if reference is None:
+            raise ValueError("A device window build requires a reference genome.")
+        return reference
 
-def _lazy_load_dosages(dataset: Dataset, haps: Haps) -> Haps:
-    """Open the dosages memmap for a Haps that didn't request them at open time.
+    def _payloads_to_device(self, out: Any, device: str) -> Any:
+        """Build every ``WindowPayload`` / ``HapPayload`` in ``out`` (one output or a tuple) on ``device``."""
+        from .._gpu._hap_payload import HapPayload
+        from .._gpu._payload import WindowPayload
+        from .._gpu._reference import get_gpu_reference
 
-    Reuses the same path-resolution logic that ``Haps.from_path`` used. Returns
-    a new ``Haps`` with ``dosages`` populated (does NOT mutate the input).
-    """
-    import json as _json
-
-    from genoray._types import DOSAGE_TYPE
-
-    from ._svar_link import _resolve_svar
-    from ._write import Metadata
-
-    path = haps.path
-    svar_meta_path = path / "genotypes" / "svar_meta.json"
-    if not svar_meta_path.exists():
-        raise ValueError(
-            "Dosage requested but this dataset is not SVAR-backed; no dosages.npy possible."
-        )
-
-    with open(svar_meta_path) as f:
-        svar_meta = _json.load(f)
-    shape = tuple(svar_meta["shape"])
-    dtype = np.dtype(svar_meta["dtype"])
-
-    offset_path = path / "genotypes" / "offsets.npy"
-
-    # Resolve the SVAR directory the same way Haps.from_path did. Dataset does
-    # not retain Metadata, so re-read metadata.json from disk.
-    meta = Metadata.model_validate_json((path / "metadata.json").read_text())
-    svar_link = meta.svar_link
-    if svar_link is not None:
-        svar_path = _resolve_svar(path, svar_link, None)
-    else:
-        legacy_link = path / "genotypes" / "link.svar"
-        svar_path = legacy_link.resolve()
-
-    dosage_path = svar_path / "dosages.npy"
-    if not dosage_path.exists():
-        raise ValueError(
-            f"Dosage requested but {dosage_path} does not exist. "
-            f"Check the SVAR was built with dosages."
-        )
-
-    offsets = np.memmap(offset_path, shape=shape, dtype=dtype, mode="r")
-    dosages_mm = np.memmap(dosage_path, dtype=DOSAGE_TYPE, mode="r")
-    rag_shape = (*shape[1:], None)
-    dosages = Ragged.from_offsets(dosages_mm, rag_shape, offsets.reshape(2, -1))
-    return replace(haps, dosages=dosages)
-
-
-def _lazy_load_custom_fields(
-    dataset: Dataset,
-    haps: Haps,
-    new_fields: dict[str, np.dtype],
-) -> Haps:
-    """Memmap custom FORMAT fields (Number=G, stored as <name>.npy) into ``haps.var_field_data`` for fields that were not loaded at open time.
-
-    ``new_fields`` maps field name → numpy dtype (already confirmed present in
-    the SVAR metadata). Returns a new ``Haps`` with updated ``var_field_data``.
-    """
-    import json as _json
-
-    path = haps.path
-    svar_meta_path = path / "genotypes" / "svar_meta.json"
-    if not svar_meta_path.exists():
-        raise ValueError(
-            "Custom FORMAT fields requested but this dataset is not SVAR-backed."
-        )
-
-    with open(svar_meta_path) as f:
-        svar_meta = _json.load(f)
-    shape = tuple(svar_meta["shape"])
-    dtype = np.dtype(svar_meta["dtype"])
-
-    offset_path = path / "genotypes" / "offsets.npy"
-
-    # The resolved SVAR directory is already embedded in haps.variants.path
-    # (which was set to <svar_path>/index.arrow by Haps.from_path, respecting any
-    # svar_override). Using .parent avoids re-resolving from metadata and correctly
-    # handles the svar_override case that the legacy link.svar branch would miss.
-    svar_path = haps.variants.path.parent
-
-    offsets = np.memmap(offset_path, shape=shape, dtype=dtype, mode="r")
-    rag_shape = (*shape[1:], None)
-
-    updated_var_field_data = dict(haps.var_field_data)
-    for name, ftype in new_fields.items():
-        field_path = svar_path / f"{name}.npy"
-        if not field_path.exists():
-            raise ValueError(
-                f"Custom FORMAT field '{name}' registered in SVAR metadata but "
-                f"{field_path} does not exist."
+        gpu_ref = get_gpu_reference(self._require_reference(), device)
+        payloads = (WindowPayload, HapPayload)
+        if isinstance(out, tuple):
+            return tuple(
+                o.to_device(gpu_ref) if isinstance(o, payloads) else o for o in out
             )
-        field_mm = np.memmap(field_path, dtype=ftype, mode="r")
-        updated_var_field_data[name] = Ragged.from_offsets(
-            field_mm, rag_shape, offsets.reshape(2, -1)
-        )
-    return replace(haps, var_field_data=updated_var_field_data)
+        return out.to_device(gpu_ref) if isinstance(out, payloads) else out
 
 
 SEQ = TypeVar("SEQ", NDArray[np.bytes_], AnnotatedHaps, RaggedVariants)
@@ -2316,7 +2764,7 @@ class ArrayDataset(Dataset, Generic[MaybeSEQ, MaybeTRK]):
     def with_seqs(self, kind: None) -> ArrayDataset[None, MaybeTRK]: ...
     @overload
     def with_seqs(
-        self, kind: Literal["reference", "haplotypes"]
+        self, kind: Literal["reference", "haplotypes"] | HapOpt
     ) -> ArrayDataset[NDArray[np.bytes_], MaybeTRK]: ...
     @overload
     def with_seqs(
@@ -2324,13 +2772,22 @@ class ArrayDataset(Dataset, Generic[MaybeSEQ, MaybeTRK]):
     ) -> ArrayDataset[AnnotatedHaps, MaybeTRK]: ...
     @overload
     def with_seqs(
-        self, kind: Literal["variants"]
+        self, kind: Literal["variants"] | VariantsOpt
     ) -> ArrayDataset[RaggedVariants, MaybeTRK]: ...
+    @overload
+    def with_seqs(self, kind: VarWindowOpt) -> ArrayDataset[Any, MaybeTRK]: ...
+    @overload
+    def with_seqs(
+        self, kind: Literal["variant-windows"], window_opt: VarWindowOpt
+    ) -> ArrayDataset[Any, MaybeTRK]: ...
     def with_seqs(
         self,
         kind: Literal[
             "reference", "haplotypes", "annotated", "variants", "variant-windows"
         ]
+        | HapOpt
+        | VariantsOpt
+        | VarWindowOpt
         | None,
         window_opt: "VarWindowOpt | None" = None,
     ) -> ArrayDataset:
@@ -2471,7 +2928,7 @@ class RaggedDataset(Dataset, Generic[MaybeRSEQ, MaybeRTRK]):
     def with_seqs(self, kind: None) -> RaggedDataset[None, MaybeRTRK]: ...
     @overload
     def with_seqs(
-        self, kind: Literal["reference", "haplotypes"]
+        self, kind: Literal["reference", "haplotypes"] | HapOpt
     ) -> RaggedDataset[RaggedSeqs, MaybeRTRK]: ...
     @overload
     def with_seqs(
@@ -2479,13 +2936,22 @@ class RaggedDataset(Dataset, Generic[MaybeRSEQ, MaybeRTRK]):
     ) -> RaggedDataset[RaggedAnnotatedHaps, MaybeRTRK]: ...
     @overload
     def with_seqs(
-        self, kind: Literal["variants"]
+        self, kind: Literal["variants"] | VariantsOpt
     ) -> RaggedDataset[RaggedVariants, MaybeRTRK]: ...
+    @overload
+    def with_seqs(self, kind: VarWindowOpt) -> RaggedDataset[Any, MaybeRTRK]: ...
+    @overload
+    def with_seqs(
+        self, kind: Literal["variant-windows"], window_opt: VarWindowOpt
+    ) -> RaggedDataset[Any, MaybeRTRK]: ...
     def with_seqs(
         self,
         kind: Literal[
             "reference", "haplotypes", "annotated", "variants", "variant-windows"
         ]
+        | HapOpt
+        | VariantsOpt
+        | VarWindowOpt
         | None,
         window_opt: "VarWindowOpt | None" = None,
     ) -> RaggedDataset:

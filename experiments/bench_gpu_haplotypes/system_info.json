@@ -1,0 +1,38 @@
+{
+  "platform": "Linux-6.17.13-167-gd1742b83-coreweave-amd64-x86_64-with-glibc2.39",
+  "system": "Linux",
+  "machine": "x86_64",
+  "processor": "x86_64",
+  "python": "3.10.20",
+  "logical_cpus": 128,
+  "physical_cpus": 64,
+  "ram_gib": 1006.4,
+  "cpu_hz_advertised": "3.7296 GHz",
+  "cpu_count_cpuinfo": 128,
+  "cpu_simd": [
+    "avx",
+    "avx2",
+    "avx512bw",
+    "avx512cd",
+    "avx512dq",
+    "avx512f",
+    "avx512vl",
+    "bmi2",
+    "fma",
+    "sse4_2"
+  ],
+  "cpu_brand": "INTEL(R) XEON(R) PLATINUM 8562Y+",
+  "cpu_microarch": "X86_64 family=6 model=207 stepping=2",
+  "packages": {
+    "genvarloader": "0.43.2",
+    "genoray": "6.1.0",
+    "seqpro": "0.23.0",
+    "numpy": "1.26.4",
+    "polars": "1.37.1",
+    "awkward": "2.10.0",
+    "torch": "2.13.0",
+    "py-cpuinfo": "9.0.0"
+  },
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "cuda_visible_devices": "3"
+}
