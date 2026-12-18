@@ -202,13 +202,6 @@ class _Svar3Backend:
                     "support this combination); use with_seqs('haplotypes') "
                     "(the default) with tracks=."
                 )
-            if ds._jitter > 0 and ds._realign_tracks:
-                raise NotImplementedError(
-                    "StreamingDataset read-time jitter (jitter>0) is not yet "
-                    "supported together with tracks= re-alignment (realign_tracks="
-                    "True, the default). Use jitter=0, or "
-                    "with_settings(realign_tracks=False)."
-                )
         mixed = _Svar3Mixed(haps, ds._regions, ds.n_samples, self.ploidy)
         flat = ds._seq_kind is dict  # variant windows need the flat output format
         rng = ds._rng_gen()
@@ -289,23 +282,24 @@ class _Svar3Mixed:
         row_starts: NDArray[np.int32],
         row_ends: NDArray[np.int32],
         engine: object | None = None,
-    ) -> "tuple[_MixedRealign, NDArray[np.int32]]":
-        """One window's realign state and deletion-extended track ends.
+    ) -> "_MixedRealign":
+        """One window's realign state.
 
         Args:
             r_idx: Region indices (sorted order) of the window.
             s_idx: Sample indices of the window.
             t_starts: Unused; the per-row ``row_starts`` carry the bounds.
-            t_ends: Per-region track query ends, before extension.
+            t_ends: Unused; the per-row ``row_ends`` carry the bounds.
             row_starts: ``(len(r_idx) * len(s_idx),)`` row starts, region-major.
             row_ends: Row ends, same layout.
             engine: Unused.
 
         Returns:
-            The window's realigner and ``t_ends`` extended per region by the
-            largest deletion over the window's samples.
+            The window's realigner. Tracks are queried over ``[start, end)`` only,
+            so a deletion-shrunk haplotype's fixed-length tail is zero-filled like
+            the written path (issue #398).
         """
-        del t_starts, engine
+        del t_starts, t_ends, engine
         r_idx = np.asarray(r_idx, np.intp)
         s_idx = np.asarray(s_idx, np.intp)
         rows_r = np.repeat(r_idx, len(s_idx))
@@ -315,13 +309,7 @@ class _Svar3Mixed:
             [self.regions[rows_r, 0], row_starts, row_ends], axis=1
         ).astype(np.int32)
         diffs = self.haps._haplotype_diffs(idx, regions)
-        region_max_del = (
-            (-diffs.clip(max=0).min(1)).reshape(len(r_idx), len(s_idx)).max(1)
-        )
-        t_ends_ext = np.ascontiguousarray(
-            t_ends.astype(np.int64) + region_max_del, np.int32
-        )
-        return _Svar3Realign(self.haps, idx, regions, diffs, self.ploidy), t_ends_ext
+        return _Svar3Realign(self.haps, idx, regions, diffs, self.ploidy)
 
 
 @dataclass(slots=True)

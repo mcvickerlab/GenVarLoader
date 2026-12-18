@@ -335,9 +335,11 @@ def test_realigned_tracks_match_written(src, stores, written_tracks, batch_size)
 
 def test_realigned_tracks_with_len(src, stores, written_tracks):
     """Fixed length: haplotypes always match; tracks match wherever no deletion
-    shortens a haplotype below the region (the documented `with_len` parity gap:
-    streaming reads real signal past the region end where a written dataset
-    zero-pads)."""
+    shortens a haplotype below the region. Past a deletion-shrunk haplotype's
+    natural length streaming zero-fills (issue #398), while this fixture's written
+    dataset (``extend_to_length=True``, ``max_jitter>0``) may hold signal out to its
+    stored extent -- the documented #376 difference -- so any mismatch must be a
+    streaming zero."""
     _, ref = src
     length = 50
     sds = _stream(stores, ref, tracks=_bigwigs(written_tracks)).with_len(length)
@@ -352,7 +354,9 @@ def test_realigned_tracks_with_len(src, stores, written_tracks):
         got_t = np.asarray(data[1])
         assert got_t.shape == np.asarray(exp_t).shape
         no_del = (oracle.haplotype_lengths(r, s) >= region_len[r, None]).all(1)
-        assert np.array_equal(got_t[no_del], np.asarray(exp_t)[no_del])
+        exp_t = np.asarray(exp_t)
+        assert np.array_equal(got_t[no_del], exp_t[no_del])
+        assert (got_t[got_t != exp_t] == 0).all()
         n_exact += int(no_del.sum())
     assert n_exact > 0
 
@@ -363,9 +367,6 @@ def test_unrealigned_tracks_and_unsupported_combos(src, stores, written_tracks):
     sds = _stream(stores, ref, tracks=tracks).with_settings(realign_tracks=False)
     for data, _, _ in sds.to_iter(batch_size=8, return_indices=True):
         assert data[1].shape[1] == 1
-    jit = _stream(stores, ref, tracks=tracks, jitter=2)
-    with pytest.raises(NotImplementedError, match="jitter"):
-        next(iter(jit.to_iter(4)))
     with pytest.raises(NotImplementedError, match="tracks="):
         next(iter(_stream(stores, ref, tracks=tracks).with_seqs("variants").to_iter(4)))
     with pytest.raises(ValueError, match="realign_tracks"):
@@ -374,3 +375,42 @@ def test_unrealigned_tracks_and_unsupported_combos(src, stores, written_tracks):
             gvl.VarWindowOpt(flank_length=8, token_alphabet=b"ACGT", unknown_token=4),
         )
         next(iter(sds.to_iter(4)))
+
+
+@pytest.mark.parametrize("seed", [0, 7])
+def test_jitter_with_realigned_tracks(src, stores, written_tracks, seed):
+    """Jitter + re-aligned tracks (issue #383): both halves equal an un-jittered
+    stream over the BED translated by the stream's own per-region offsets."""
+    import polars as pl
+
+    _, ref = src
+    j = 3
+    tracks = _bigwigs(written_tracks)
+    sds = _stream(stores, ref, tracks=tracks, jitter=j).with_settings(rng=seed)
+    offs = sds._region_jitter_offsets(sds._rng_gen())
+    # `_region_jitter_offsets` is indexed in sorted-region order; map to BED rows.
+    bed_offs = np.empty_like(offs)
+    bed_offs[sds._sort_order] = offs
+    assert (bed_offs != 0).any()
+    base = _BED["chromStart"].to_numpy().astype(np.int64)
+    bed_offs = np.maximum(bed_offs, -base)  # `_jitter_region_bounds` clamps start >= 0
+    starts = base + bed_offs
+    widths = (_BED["chromEnd"] - _BED["chromStart"]).to_numpy()
+    shifted = _BED.with_columns(
+        chromStart=pl.Series(starts), chromEnd=pl.Series(starts + widths)
+    )
+    plain = gvl.StreamingDataset(
+        shifted, reference=ref, variants=stores[1], tracks=tracks
+    )
+    exp = {
+        (int(r), int(s)): (h, t)
+        for (h_b, t_b), rr, ss in plain.to_iter(batch_size=1, return_indices=True)
+        for h, t, r, s in [(h_b, t_b, rr[0], ss[0])]
+    }
+    n = 0
+    for (h_b, t_b), rr, ss in sds.to_iter(batch_size=1, return_indices=True):
+        h, t = exp[(int(rr[0]), int(ss[0]))]
+        _assert_ragged_same(h_b, h)
+        _assert_tracks_same(t_b, t)
+        n += 1
+    assert n == len(_all_cells(sds))
