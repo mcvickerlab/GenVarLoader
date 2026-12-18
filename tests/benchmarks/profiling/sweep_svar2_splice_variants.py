@@ -9,8 +9,9 @@ This is the moving-target harness for the performant-py-rust loop; the committed
 regression benchmark is ``tests/benchmarks/test_e2e_svar2_splice_variants.py``.
 
 Thread control MUST be set before genvarloader is imported: this driver sets
-``GVL_FORCE_PARALLEL=1`` (so every sweep point runs the *same* parallel code path,
-not flipping at GVL's size gate) and ``GVL_NUM_THREADS=--threads``. GVL memoizes
+``GVL_NUM_THREADS=--threads``, and opens every dataset with
+``with_settings(parallel=True)`` so every sweep point runs the *same* parallel code
+path, not flipping at GVL's size gate. GVL memoizes
 the worker count at first parallel call, so run once per thread count
 (``--threads 1`` ~serial curve, ``--threads $(nproc)`` parallel curve).
 
@@ -59,7 +60,7 @@ def _open(fixture):
 
     return (
         gvl.Dataset.open(fixture.gvl_path, reference=fixture.reference)
-        .with_settings(splice_info=SPLICE_INFO, var_filter="exonic")
+        .with_settings(splice_info=SPLICE_INFO, var_filter="exonic", parallel=True)
         .with_seqs("variants")
     )
 
@@ -182,7 +183,6 @@ def main() -> None:
     p.add_argument("--out", type=Path, default=None)
     args = p.parse_args()
 
-    os.environ["GVL_FORCE_PARALLEL"] = "1"
     os.environ["GVL_NUM_THREADS"] = str(args.threads)
     args.work.mkdir(parents=True, exist_ok=True)
 

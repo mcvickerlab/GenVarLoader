@@ -3167,7 +3167,8 @@ class StreamingDataset:
                 intact -- see :attr:`parallel`.
                 An explicit ``True``/``False`` set here beats both an ambient
                 :func:`~genvarloader.parallel_policy` block and the
-                ``GVL_FORCE_PARALLEL`` environment variable, so a script's
+                deprecated ``GVL_FORCE_PARALLEL`` environment variable (use
+                ``parallel=True`` instead), so a script's
                 parallelism can be determined by reading the script. This chooses
                 *whether* to parallelize, not how many threads to use -- the
                 worker count comes from :func:`~genvarloader.set_num_threads`.

@@ -15,16 +15,17 @@ from numpy.typing import NDArray
 from seqpro.rag import Ragged
 
 # Core-utilization fixture: SNP-only, wide enough (rows * ploidy >> num_threads) that
-# a single core-saturating super-batch under GVL_FORCE_PARALLEL actually engages
+# a single core-saturating super-batch under parallel=True actually engages
 # multiple cores, not just clears the size gate. Sized so each window is ~2400 rows
 # (8 regions x 300 samples) -> one ~4800-haplotype parallel super-batch, big enough
-# that the accumulated cpu/wall signal clears the noise floor over repeated timed
+# that the accumulated per-thread CPU clears the clock-tick floor over repeated timed
 # passes. See test_super_batch_engages_multiple_cores below.
 _CU_N_VARIANTS = 200
 _CU_N_SAMPLES = 300
 _CU_CONTIG_LEN = 4000
 _CU_N_REGIONS = 8
 _CU_REGION_WIDTH = 100
+_MIN_BUSY_THREADS = 3  # serial: main thread + at most one producer thread
 
 
 @dataclass(frozen=True)
@@ -199,69 +200,71 @@ def test_super_batch_fill_drain_matches_per_batch_ffi(
         np.testing.assert_array_equal(got, ref)
 
 
-def test_super_batch_engages_multiple_cores(svar2_scale_fixture, monkeypatch) -> None:
-    """With a core-saturating super-batch, cpu_secs/wall rises materially above the
-    single-core (~1x) PR-1 baseline. GVL_FORCE_PARALLEL removes the size gate so the
-    fixture still dispatches rayon; the signal is threads engaged, not speed.
+def _thread_cpu_ticks() -> dict[int, int]:
+    """Per-OS-thread CPU time (utime + stime, clock ticks) from ``/proc/self/task``."""
+    ticks: dict[int, int] = {}
+    for stat in Path("/proc/self/task").glob("*/stat"):
+        try:
+            raw = stat.read_text()
+        except OSError:  # thread exited between glob and read
+            continue
+        # comm (field 2) may contain spaces/parens; fields resume after the last ')'.
+        # After it: state=0 ... utime=11, stime=12 (fields 14 and 15 of the full line).
+        rest = raw.rsplit(")", 1)[1].split()
+        ticks[int(stat.parent.name)] = int(rest[11]) + int(rest[12])
+    return ticks
 
-    The ratio is accumulated over many repeated passes so the totals reach tens of ms
-    -- a single pass is only a few ms of CPU, where timer quantization and scheduler
-    jitter can flip a tight ratio across the threshold (a real, reproduced flake). The
-    bound stays loose (1.3) for shared-node noise; the point is *threads engaged*, not
-    a precise speedup. Skipped rather than asserted on single-core nodes, where the
-    ratio cannot exceed ~1 no matter how well the work parallelizes.
+
+def test_super_batch_engages_multiple_cores(svar2_scale_fixture) -> None:
+    """A core-saturating super-batch runs on more than one OS thread.
+
+    ``parallel=True`` removes the size gate so the fixture still dispatches rayon.
+    The assertion is direct: sample per-thread CPU time from ``/proc/self/task``
+    around the timed passes and require several distinct threads to have accrued
+    CPU. This does not depend on how many cores the node actually grants us, unlike
+    a cpu/wall ratio, which on a contended node measures other tenants rather than
+    whether the work was spread across threads (issue #468).
+
+    A serial reconstruct accrues CPU on the main thread plus at most the one
+    double-buffer producer thread, so the bar is set above that.
     """
     import os
-    import time
 
     import pytest
 
     import genvarloader as gvl
 
     if len(os.sched_getaffinity(0)) < 2:
-        pytest.skip("core-utilization gate is meaningless on a single-core node")
+        pytest.skip("multi-thread gate is meaningless on a single-core node")
 
-    # Coverage instrumentation traces the Python driver loop serially, adding
-    # CPU+wall overhead around the GIL-free Rust rayon section and pinning cpu/wall
-    # near ~1.1 no matter how well the reconstruct parallelizes -- the same reason
-    # this gate is meaningless on a single-core node. Skip when a coverage session
-    # is active so the threshold is only asserted where the measurement is valid.
-    try:
-        import coverage
-    except ImportError:
-        coverage = None
-    if coverage is not None and coverage.Coverage.current() is not None:
-        pytest.skip(
-            "cpu/wall parallelism signal is invalid under coverage instrumentation"
-        )
-
-    monkeypatch.setenv("GVL_FORCE_PARALLEL", "1")
     fx = svar2_scale_fixture
-    sds = gvl.StreamingDataset(
-        fx.bed, reference=fx.reference_path, variants=fx.svar2_path
-    ).with_seqs("haplotypes")
+    sds = (
+        gvl.StreamingDataset(
+            fx.bed, reference=fx.reference_path, variants=fx.svar2_path
+        )
+        .with_seqs("haplotypes")
+        .with_settings(parallel=True)
+    )
 
     for _ in sds.to_iter(batch_size=8):  # warm import/JIT/FASTA-cache off the clock
         pass
 
-    # Accumulate cpu/wall over repeated passes: totals in the tens-of-ms range make the
-    # ratio robust to the sub-ms timer jitter that flakes a single ~3ms pass.
+    # Repeated passes so each rayon worker accrues at least one clock tick (10 ms).
     repeats = 30
-    cpu, wall = 0.0, 0.0
+    before = _thread_cpu_ticks()
     n = 0
     for _ in range(repeats):
-        cpu0, wall0 = time.process_time(), time.perf_counter()
         for _data, _r, _s in sds.to_iter(batch_size=8):
             n += 1
-        cpu += time.process_time() - cpu0
-        wall += time.perf_counter() - wall0
+    after = _thread_cpu_ticks()
 
-    ratio = cpu / wall if wall > 0 else 0.0
-    print(
-        f"[svar2 core-util] cpu={cpu:.3f}s wall={wall:.3f}s ratio={ratio:.2f} "
-        f"batches={n} repeats={repeats}"
-    )
-    assert ratio > 1.3, (
-        f"super-batch reconstruct did not engage multiple cores (cpu/wall={ratio:.2f}); "
-        "expected >1.3 with GVL_FORCE_PARALLEL"
+    busy = {
+        tid: after[tid] - before.get(tid, 0)
+        for tid in after
+        if after[tid] - before.get(tid, 0) > 0
+    }
+    print(f"[svar2 core-util] threads_with_cpu={len(busy)} ticks={busy} batches={n}")
+    assert len(busy) >= _MIN_BUSY_THREADS, (
+        f"super-batch reconstruct ran on {len(busy)} thread(s) {busy}; "
+        f"expected >= {_MIN_BUSY_THREADS} with parallel=True"
     )

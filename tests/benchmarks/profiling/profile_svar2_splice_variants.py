@@ -37,7 +37,6 @@ def main() -> None:
     p.add_argument("--html", type=Path, default=None)
     args = p.parse_args()
 
-    os.environ["GVL_FORCE_PARALLEL"] = "1"
     os.environ["GVL_NUM_THREADS"] = str(args.threads)
 
     import genvarloader as gvl
@@ -54,7 +53,9 @@ def main() -> None:
     ds = (
         gvl.Dataset.open(fx.gvl_path, reference=fx.reference)
         .with_settings(
-            splice_info=("transcript_id", "exon_number"), var_filter="exonic"
+            splice_info=("transcript_id", "exon_number"),
+            var_filter="exonic",
+            parallel=True,
         )
         .with_seqs("variants")
     )
