@@ -3793,8 +3793,10 @@ pub fn _debug_hash4(a: u64, b: u64, c: u64, d: u64) -> u64 {
 /// `(n, P)` per-haplotype length deltas over `regions[q] = [start, end)` for
 /// the store haplotypes `haps` on `contig` (see `svar3::reconstruct::hap_diffs`;
 /// wraps genoray's `region_ilen_batch`). `parallel` gates rayon (see
-/// `svar3::with_parallelism`).
+/// `svar3::with_parallelism`). `filter_exonic` sums only the calls inside each
+/// region.
 #[pyfunction]
+#[pyo3(signature = (store, contig, regions, haps, parallel, filter_exonic=false))]
 pub fn svar3_hap_diffs<'py>(
     py: Python<'py>,
     store: PyRef<'py, crate::svar3::store::Svar3Store>,
@@ -3802,6 +3804,7 @@ pub fn svar3_hap_diffs<'py>(
     regions: PyReadonlyArray2<i32>,
     haps: PyReadonlyArray2<u32>,
     parallel: bool,
+    filter_exonic: bool,
 ) -> PyResult<Bound<'py, PyArray2<i32>>> {
     let regions_a = regions.as_array();
     let haps_a = haps.as_array();
@@ -3816,7 +3819,7 @@ pub fn svar3_hap_diffs<'py>(
     check_svar3_haps(haps_a, reader.n_haps())?;
     py.detach(|| {
         crate::svar3::with_parallelism(parallel, || {
-            crate::svar3::reconstruct::hap_diffs(reader, regions_a, haps_a)
+            crate::svar3::reconstruct::hap_diffs(reader, regions_a, haps_a, filter_exonic)
         })
     })?
     .map(|d| d.into_pyarray(py))
@@ -3842,8 +3845,9 @@ fn check_svar3_haps(haps: numpy::ndarray::ArrayView2<u32>, n_haps: u32) -> PyRes
 /// `out_offsets` is `(n * P + 1)`. `output_length >= 0` asserts every row has
 /// that length; `-1` means ragged. `to_rc` (`n * P`, row `k = q * P + p`)
 /// reverse-complements the marked rows in place, as SVAR1's fused kernel does.
+/// `filter_exonic` applies only the calls inside each read region.
 #[pyfunction]
-#[pyo3(signature = (store, contig, regions, windows, haps, shifts, out_offsets, ref_, ref_offsets, pad_char, output_length, parallel, keep=None, keep_offsets=None, to_rc=None))]
+#[pyo3(signature = (store, contig, regions, windows, haps, shifts, out_offsets, ref_, ref_offsets, pad_char, output_length, parallel, filter_exonic=false, to_rc=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn reconstruct_haplotypes_from_svar3<'py>(
     py: Python<'py>,
@@ -3859,8 +3863,7 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
     pad_char: u8,
     output_length: i64,
     parallel: bool,
-    keep: Option<PyReadonlyArray1<bool>>,
-    keep_offsets: Option<PyReadonlyArray1<i64>>,
+    filter_exonic: bool,
     to_rc: Option<PyReadonlyArray1<bool>>,
 ) -> PyResult<Bound<'py, PyArray1<u8>>> {
     use pyo3::exceptions::PyValueError;
@@ -3871,18 +3874,8 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
     let off_a = out_offsets.as_array();
     let ref_a = ref_.as_array();
     let ref_off_a = ref_offsets.as_array();
-    let keep_a = keep.as_ref().map(|k| k.as_array());
-    let keep_off_a = keep_offsets.as_ref().map(|k| k.as_array());
     let (n, ploidy) = haps_a.dim();
-    check_svar3_recon_inputs(
-        regions_a,
-        windows_a,
-        haps_a,
-        shifts_a,
-        ref_off_a,
-        keep_off_a,
-        keep_a.is_some(),
-    )?;
+    check_svar3_recon_inputs(regions_a, windows_a, haps_a, shifts_a, ref_off_a)?;
     let row_lens: Vec<i64> = off_a.windows(2).into_iter().map(|w| w[1] - w[0]).collect();
     if off_a.len() != n * ploidy + 1 || off_a[0] != 0 || row_lens.iter().any(|&l| l < 0) {
         return Err(PyValueError::new_err(
@@ -3909,8 +3902,17 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
         .detach(|| {
             crate::svar3::with_parallelism(parallel, || {
                 crate::svar3::reconstruct::reconstruct_haplotypes(
-                    reader, regions_a, windows_a, haps_a, shifts_a, off_a, ref_a, ref_off_a,
-                    pad_char, parallel, keep_a, keep_off_a,
+                    reader,
+                    regions_a,
+                    windows_a,
+                    haps_a,
+                    shifts_a,
+                    off_a,
+                    ref_a,
+                    ref_off_a,
+                    pad_char,
+                    parallel,
+                    filter_exonic,
                 )
             })
         })?
@@ -4032,8 +4034,6 @@ fn check_svar3_recon_inputs(
     haps: numpy::ndarray::ArrayView2<u32>,
     shifts: numpy::ndarray::ArrayView2<i32>,
     ref_offsets: numpy::ndarray::ArrayView1<i64>,
-    keep_offsets: Option<numpy::ndarray::ArrayView1<i64>>,
-    has_keep: bool,
 ) -> PyResult<()> {
     use pyo3::exceptions::PyValueError;
     let (n, ploidy) = haps.dim();
@@ -4055,12 +4055,6 @@ fn check_svar3_recon_inputs(
         return Err(PyValueError::new_err(
             "regions[:, 0] out of range for ref_offsets",
         ));
-    }
-    if has_keep != keep_offsets.is_some() {
-        return Err(PyValueError::new_err("keep and keep_offsets go together"));
-    }
-    if keep_offsets.is_some_and(|ko| ko.len() != n * ploidy + 1) {
-        return Err(PyValueError::new_err("keep_offsets must be (n * P + 1,)"));
     }
     Ok(())
 }
@@ -4088,7 +4082,7 @@ fn svar3_recon_err(
 ) -> PyErr {
     use crate::svar3::reconstruct::ReconError;
     match e {
-        ReconError::Keep(m) | ReconError::Plan(m) => pyo3::exceptions::PyValueError::new_err(m),
+        ReconError::Plan(m) => pyo3::exceptions::PyValueError::new_err(m),
         ReconError::Read(m) => pyo3::exceptions::PyIOError::new_err(format!(
             "{entry} {}: {m}",
             contig.unwrap_or("<none>")
@@ -4238,9 +4232,10 @@ fn check_svar3_windows(
 /// (0 = REF, 1 = ALT, 2 = PAD), "seg_src": i64[m], "row_seg_offsets":
 /// i64[n*P+1], "row_len": i64[n*P], "alt_pool": u8[k]}`. Row `k = q * P + p`'s
 /// segments are `row_seg_offsets[k]..row_seg_offsets[k + 1]`, in output order,
-/// tiling `[0, row_len[k])`.
+/// tiling `[0, row_len[k])`. `filter_exonic` applies (and counts in `row_len`)
+/// only the calls inside each read region.
 #[pyfunction]
-#[pyo3(signature = (store, contig, regions, windows, haps, shifts, ref_, ref_offsets, ref_global_offset, pad_char, output_length, parallel))]
+#[pyo3(signature = (store, contig, regions, windows, haps, shifts, ref_, ref_offsets, ref_global_offset, pad_char, output_length, parallel, filter_exonic=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn plan_svar3_haplotype_segments<'py>(
     py: Python<'py>,
@@ -4256,6 +4251,7 @@ pub fn plan_svar3_haplotype_segments<'py>(
     pad_char: u8,
     output_length: i64,
     parallel: bool,
+    filter_exonic: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     use pyo3::exceptions::PyValueError;
     let regions_a = regions.as_array();
@@ -4264,9 +4260,7 @@ pub fn plan_svar3_haplotype_segments<'py>(
     let shifts_a = shifts.as_array();
     let ref_a = ref_.as_array();
     let ref_off_a = ref_offsets.as_array();
-    check_svar3_recon_inputs(
-        regions_a, windows_a, haps_a, shifts_a, ref_off_a, None, false,
-    )?;
+    check_svar3_recon_inputs(regions_a, windows_a, haps_a, shifts_a, ref_off_a)?;
     if output_length < -1 {
         return Err(PyValueError::new_err(format!(
             "output_length must be >= 0, or -1 for ragged; got {output_length}"
@@ -4298,6 +4292,7 @@ pub fn plan_svar3_haplotype_segments<'py>(
                     pad_char,
                     output_length,
                     parallel,
+                    filter_exonic,
                 )
             })
         })?
@@ -4324,9 +4319,10 @@ pub fn plan_svar3_haplotype_segments<'py>(
 /// `.permuted_out_offsets`; `out` is the shared spliced buffer
 /// (`permuted_out_offsets[-1]` bytes) that this call fills for its group's
 /// rows only; `to_rc` (permuted order) reverse-complements per exon element.
+/// `filter_exonic` applies only the calls inside each exon (read region).
 /// Mirrors `reconstruct_haplotypes_spliced_fused`.
 #[pyfunction]
-#[pyo3(signature = (store, contig, regions, windows, haps, shifts, qsel, permutation, permuted_out_offsets, out, ref_, ref_offsets, pad_char, parallel, to_rc=None, keep=None, keep_offsets=None))]
+#[pyo3(signature = (store, contig, regions, windows, haps, shifts, qsel, permutation, permuted_out_offsets, out, ref_, ref_offsets, pad_char, parallel, to_rc=None, filter_exonic=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn reconstruct_haplotypes_spliced_from_svar3<'py>(
     py: Python<'py>,
@@ -4345,8 +4341,7 @@ pub fn reconstruct_haplotypes_spliced_from_svar3<'py>(
     pad_char: u8,
     parallel: bool,
     to_rc: Option<PyReadonlyArray1<bool>>,
-    keep: Option<PyReadonlyArray1<bool>>,
-    keep_offsets: Option<PyReadonlyArray1<i64>>,
+    filter_exonic: bool,
 ) -> PyResult<()> {
     let regions_a = regions.as_array();
     let windows_a = windows.as_array();
@@ -4358,17 +4353,7 @@ pub fn reconstruct_haplotypes_spliced_from_svar3<'py>(
     let ref_a = ref_.as_array();
     let ref_off_a = ref_offsets.as_array();
     let to_rc_a = to_rc.as_ref().map(|r| r.as_array());
-    let keep_a = keep.as_ref().map(|k| k.as_array());
-    let keep_off_a = keep_offsets.as_ref().map(|k| k.as_array());
-    check_svar3_recon_inputs(
-        regions_a,
-        windows_a,
-        haps_a,
-        shifts_a,
-        ref_off_a,
-        keep_off_a,
-        keep_a.is_some(),
-    )?;
+    check_svar3_recon_inputs(regions_a, windows_a, haps_a, shifts_a, ref_off_a)?;
     if qsel_a.len() != haps_a.nrows() {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
             "qsel must be ({},), got {}",
@@ -4383,8 +4368,21 @@ pub fn reconstruct_haplotypes_spliced_from_svar3<'py>(
     py.detach(|| {
         crate::svar3::with_parallelism(parallel, || {
             crate::svar3::reconstruct::reconstruct_haplotypes_spliced(
-                reader, regions_a, windows_a, haps_a, shifts_a, qsel_a, perm_a, off_a, out_s,
-                to_rc_a, ref_a, ref_off_a, pad_char, parallel, keep_a, keep_off_a,
+                reader,
+                regions_a,
+                windows_a,
+                haps_a,
+                shifts_a,
+                qsel_a,
+                perm_a,
+                off_a,
+                out_s,
+                to_rc_a,
+                ref_a,
+                ref_off_a,
+                pad_char,
+                parallel,
+                filter_exonic,
             )
         })
     })?

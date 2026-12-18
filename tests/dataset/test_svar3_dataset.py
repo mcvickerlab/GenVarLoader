@@ -691,17 +691,152 @@ def test_svar3_spliced_is_exon_concatenation(spliced_written, src, rc_neg):
                 assert bytes(np.asarray(got[p])) == want, (tid, s, p)
 
 
-def test_svar3_exonic_filter_raises(spliced_written, src):
-    _, ref = src
-    _, p3 = spliced_written
-    ds = gvl.Dataset.open(
-        p3,
-        reference=ref,
-        splice_info=("transcript_id", "exon_number"),
-        var_filter="exonic",
+_SPLICE = ("transcript_id", "exon_number")
+
+
+def _exon_crossing_differs(ds) -> None:
+    """Fail unless ``var_filter="exonic"`` changes some haplotype of ``ds``."""
+    plain = ds.with_settings(var_filter=False)[:, :]
+    exonic = ds[:, :]
+    assert not np.array_equal(np.asarray(plain.offsets), np.asarray(exonic.offsets)), (
+        "fixture has no exon-crossing indel"
     )
-    with pytest.raises(ValueError, match="not supported for SVAR3"):
-        ds.with_seqs("haplotypes")[0, 0]
+
+
+@pytest.mark.parametrize("rc_neg", [True, False])
+def test_svar3_exonic_spliced_match_svar1(spliced_written, src, rc_neg):
+    """Spliced haplotypes with ``var_filter="exonic"`` are byte-identical to SVAR1 (#476)."""
+    _, ref = src
+    ds1, ds3 = _open_pair(
+        spliced_written, ref, splice_info=_SPLICE, var_filter="exonic"
+    )
+    ds1 = ds1.with_seqs("haplotypes").with_settings(rc_neg=rc_neg)
+    ds3 = ds3.with_seqs("haplotypes").with_settings(rc_neg=rc_neg)
+    _exon_crossing_differs(ds3)
+    _assert_same(ds1[:, :], ds3[:, :])
+    for t, s in [(0, 0), (1, 2), (3, 1)]:
+        _assert_same(ds1[t, s], ds3[t, s])
+    _assert_same(ds1[[2, 0], [2, 0]], ds3[[2, 0], [2, 0]])
+    # The per-batch fetch bound gives the same bytes as the stored one.
+    _assert_same(_no_bound(ds3)[:, :], ds3[:, :])
+
+
+@pytest.mark.parametrize("rc_neg", [True, False])
+@pytest.mark.parametrize("deterministic", [True, False])
+@pytest.mark.parametrize("jitter", [0, 3])
+@pytest.mark.parametrize("output_length", ["ragged", "variable", 50, 7])
+def test_svar3_exonic_unspliced_match_svar1(
+    written, src, output_length, jitter, deterministic, rc_neg
+):
+    _, ref = src
+    ds1, ds3 = _open_pair(written, ref, var_filter="exonic")
+    ds1 = _configure(ds1, output_length, jitter, deterministic, rc_neg)
+    ds3 = _configure(ds3, output_length, jitter, deterministic, rc_neg)
+    for _ in range(2):
+        _assert_same(ds1[:, :], ds3[:, :])
+
+
+def test_svar3_exonic_haplotype_lengths_match_svar1(written, src):
+    _, ref = src
+    ds1, ds3 = _open_pair(written, ref, var_filter="exonic")
+    hl1, hl3 = ds1.haplotype_lengths(), ds3.haplotype_lengths()
+    assert hl1 is not None and hl3 is not None
+    np.testing.assert_array_equal(hl3, hl1)
+    plain = _open_pair(written, ref)[1].haplotype_lengths()
+    assert not np.array_equal(hl3, plain), "fixture has no region-crossing indel"
+    # Queries (region r, sample s) over each region's own coordinates.
+    r, s = np.arange(4), np.array([0, 1, 2, 0])
+    idx = np.ravel_multi_index((r, s), (ds3.n_regions, ds3.n_samples))
+    regions = np.ascontiguousarray(ds3._seqs.input_regions[r, :3], np.int32)
+    np.testing.assert_array_equal(
+        ds3._seqs.haplotype_lengths_for_plan(idx, regions),
+        ds1._seqs.haplotype_lengths_for_plan(idx, regions),
+    )
+
+
+def _payload_bytes(payload, reference) -> tuple[np.ndarray, np.ndarray]:
+    from genvarloader._gpu._hap_exec import execute_segments_cpu
+
+    plan = {
+        "seg_out": payload.seg_out,
+        "seg_len": payload.seg_len,
+        "seg_kind": payload.seg_kind,
+        "seg_src": payload.seg_src,
+        "row_seg_offsets": payload.row_seg_offsets,
+        "row_len": np.diff(payload.row_offsets),
+        "alt_pool": payload.alt_pool,
+    }
+    return execute_segments_cpu(
+        plan, reference.reference, reference.offsets, payload.pad_char
+    )
+
+
+@pytest.mark.parametrize("spliced", [False, True])
+def test_svar3_exonic_deferred_matches_cpu(written, spliced_written, src, spliced):
+    """A deferred ``HapPayload`` with the exonic filter builds the CPU bytes."""
+    _, ref = src
+    kw = {"splice_info": _SPLICE} if spliced else {}
+    p3 = (spliced_written if spliced else written)[1]
+    # No reverse complement: the payload carries it as flags, applied on device.
+    ds = gvl.Dataset.open(p3, reference=ref, var_filter="exonic", **kw).with_settings(
+        rc_neg=False
+    )
+    cpu = ds.with_seqs("haplotypes")[:, :]
+    payload = ds.with_seqs(gvl.HapOpt(deferred=True))[:, :]
+    data, offsets = _payload_bytes(payload, ds._seqs.reference)
+    if spliced:  # rows are exons; the CPU output is one row per transcript
+        offsets = payload.group_offsets
+    np.testing.assert_array_equal(offsets, np.asarray(cpu.offsets).ravel())
+    np.testing.assert_array_equal(data, np.asarray(cpu.data).view(np.uint8))
+
+
+def test_svar3_exonic_issue_476_reprex(tmp_path):
+    """The #476 reprex: an intron-to-exon deletion is dropped from the spliced
+    haplotype on SVAR3 (written and write-free) as on SVAR2."""
+    from genoray import SparseVar2, SparseVar3
+
+    ref = tmp_path / "ref.fa"
+    ref.write_text(">chr1\n" + "ACGT" * 250 + "\n")
+    subprocess.run(["samtools", "faidx", str(ref)], check=True)
+    vcf = tmp_path / "in.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=1000>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n"
+        "chr1\t101\t.\tA\tC\t.\tPASS\t.\tGT\t0|1\t1|0\n"
+        "chr1\t298\t.\tCGTACG\tC\t.\tPASS\t.\tGT\t1|0\t0|1\n"
+    )
+    bcf = tmp_path / "in.bcf"
+    subprocess.run(["bcftools", "view", "-Ob", "-o", str(bcf), str(vcf)], check=True)
+    subprocess.run(["bcftools", "index", str(bcf)], check=True)
+    svar2, svar3 = tmp_path / "s.svar2", tmp_path / "s.svar3"
+    SparseVar2.from_vcf(svar2, bcf, ref, max_mem="1g")
+    SparseVar3.from_vcf(svar3, bcf, reference=ref)
+    bed = pl.DataFrame(
+        {
+            "chrom": ["chr1", "chr1"],
+            "chromStart": [80, 300],
+            "chromEnd": [250, 450],
+            "strand": ["+", "+"],
+            "transcript_id": ["tx1", "tx1"],
+            "exon_number": [1, 2],
+        }
+    )
+    g2, g3 = tmp_path / "s2.gvl", tmp_path / "s3.gvl"
+    gvl.write(g2, bed, svar2)
+    gvl.write(g3, bed, svar3)
+    opened = [
+        gvl.Dataset.open(g, reference=ref, splice_info=_SPLICE, var_filter="exonic")
+        for g in (g2, g3)
+    ]
+    free = gvl.Dataset.from_svar3(svar3, bed, ref, splice_info=_SPLICE).with_settings(
+        var_filter="exonic"
+    )
+    want = opened[0].with_seqs("haplotypes")[0, 0]
+    assert [len(bytes(np.asarray(h))) for h in want] == [320, 320]
+    for ds in (opened[1], free):
+        _assert_same(want, ds.with_seqs("haplotypes")[0, 0])
 
 
 # ---- review follow-ups ----
@@ -767,21 +902,6 @@ def test_svar3_write_accepts_sparsevar3_instance(written, stores, tmp_path):
     np.testing.assert_array_equal(
         np.load(p3 / "regions.npy"), np.load(p3_ref / "regions.npy")
     )
-
-
-def test_svar3_haplotype_lengths_respect_unsupported_guard(written, src):
-    _, ref = src
-    _, p3 = written
-    ds = gvl.Dataset.open(p3, reference=ref, var_filter="exonic")
-    with pytest.raises(ValueError, match="not supported for SVAR3"):
-        ds.haplotype_lengths()
-    from genvarloader._dataset._svar3_haps import Svar3Haps
-
-    seqs = ds._seqs
-    assert isinstance(seqs, Svar3Haps)
-    regions = np.load(p3 / "regions.npy")[:2]
-    with pytest.raises(ValueError, match="not supported for SVAR3"):
-        seqs.haplotype_lengths_for_plan(np.arange(2), regions)
 
 
 def test_svar3_no_reference_raises_actionable(written):
