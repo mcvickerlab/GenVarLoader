@@ -448,7 +448,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -600,7 +600,7 @@ dependencies = [
 [[package]]
 name = "genoray"
 version = "0.1.0"
-source = "git+https://github.com/d-laub/genoray.git?tag=6.2.0#e5954cded7ccfc43f6a18b4509209d26ac9d180d"
+source = "git+https://github.com/d-laub/genoray.git?rev=9223c786f95968fa6891319a76dacdcec5702543#9223c786f95968fa6891319a76dacdcec5702543"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -1540,7 +1540,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1766,7 +1766,7 @@ dependencies = [
 [[package]]
 name = "svar2-codec"
 version = "0.1.0"
-source = "git+https://github.com/d-laub/genoray.git?tag=6.2.0#e5954cded7ccfc43f6a18b4509209d26ac9d180d"
+source = "git+https://github.com/d-laub/genoray.git?rev=9223c786f95968fa6891319a76dacdcec5702543#9223c786f95968fa6891319a76dacdcec5702543"
 
 [[package]]
 name = "syn"
@@ -1828,7 +1828,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
