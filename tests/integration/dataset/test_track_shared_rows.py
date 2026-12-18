@@ -48,7 +48,13 @@ def _bed() -> pl.DataFrame:
     return pl.DataFrame(rows, schema=["chrom", "chromStart", "chromEnd"], orient="row")
 
 
-def test_overlapping_regions_share_and_read_identically(tmp_path: Path):
+def _check_shared_vs_single(tmp_path: Path, stride: int):
+    """Compare shared-row regions to same-region single writes.
+
+    Each single write costs a gvl.write, so the fast tier checks every
+    ``stride``-th region plus the regions past the chr1 block (contig-end
+    overrun and the chr2 overlaps); the slow tier checks all (``stride=1``).
+    """
     tracks = _bigwigs(tmp_path)
     bed = _bed()
     shared = tmp_path / "shared.gvl"
@@ -62,12 +68,19 @@ def test_overlapping_regions_share_and_read_identically(tmp_path: Path):
 
     ds = gvl.Dataset.open(shared)
     regions = ds.regions
+    shared_ds = {
+        mode: gvl.Dataset.open(shared).with_tracks("sig", mode).with_len("ragged")
+        for mode in ("tracks", "intervals")
+    }
+    n_chr1 = int((bed["chrom"] == "chr1").sum())
     for i in range(regions.height):
+        if i < n_chr1 and i % stride:
+            continue
         row = regions[i]
         single = tmp_path / f"r{i}.gvl"
         gvl.write(path=single, bed=row.select(bed.columns), tracks=tracks)
         for mode in ("tracks", "intervals"):
-            a_ds = gvl.Dataset.open(shared).with_tracks("sig", mode).with_len("ragged")
+            a_ds = shared_ds[mode]
             b_ds = gvl.Dataset.open(single).with_tracks("sig", mode).with_len("ragged")
             for s in range(ds.n_samples):
                 a, b = a_ds[i, s], b_ds[0, s]
@@ -79,6 +92,15 @@ def test_overlapping_regions_share_and_read_identically(tmp_path: Path):
                             np.asarray(getattr(a, f)), np.asarray(getattr(b, f))
                         )
         np.testing.assert_array_equal(
-            gvl.Dataset.open(shared).n_intervals(i, [0, 1]),
+            ds.n_intervals(i, [0, 1]),
             gvl.Dataset.open(single).n_intervals(0, [0, 1]),
         )
+
+
+def test_overlapping_regions_share_and_read_identically(tmp_path: Path):
+    _check_shared_vs_single(tmp_path, stride=5)
+
+
+@pytest.mark.slow
+def test_overlapping_regions_share_and_read_identically_all_regions(tmp_path: Path):
+    _check_shared_vs_single(tmp_path, stride=1)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -778,32 +779,55 @@ def written_rich(tmp_path_factory):
     return out, ref
 
 
+def _check_identical_haps(written_rich, backend, fill, stride):
+    """Compare HAP vs per-sample tracks over the (len, jitter, rc_neg, det) grid.
+
+    ``stride`` thins the grid: the fast tier checks every ``len(_FILLS)``-th
+    combination, rotated by the fill's index, so that across the fills every
+    combination is still exercised per backend; the slow tier uses ``stride=1``.
+    """
+    from tests.dataset.test_svar3_dataset import _assert_same
+
+    paths, ref = written_rich
+    ols: list = ["ragged", "variable"] + ([] if backend == "svar2" else [50, 7])
+    rcs = [False] if backend == "svar2" else [True, False]
+    grid = list(product(ols, (0, 3), rcs, (True, False)))
+    offset = list(_FILLS).index(fill) % stride
+    for ol, jitter, rc_neg, det in grid[offset::stride]:
+        bw, hx = (
+            gvl.Dataset.open(paths[backend], reference=ref, rng=1234)
+            .with_seqs("haplotypes")
+            .with_settings(jitter=jitter, deterministic=det, rc_neg=rc_neg)
+            .with_len(ol)
+            .with_tracks(n)
+            .with_insertion_fill(_FILLS[fill])
+            for n in ("bw", "hx")
+        )
+        for _ in range(2):  # the second batch draws from an advanced rng
+            _assert_same(bw[:, :][1], hx[:, :][1])
+        idx = [1, 9, 11, 14]
+        _assert_same(bw[idx, [0, 2, 1, 0]][1], hx[idx, [0, 2, 1, 0]][1])
+
+
 @pytest.mark.parametrize("fill", list(_FILLS))
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_identical_haps_byte_identical_to_per_sample(written_rich, backend, fill):
     """With h1 == h2 == bw, the HAP track equals the per-sample track byte for byte
     over every output length, jitter, rc_neg and determinism (svar2: ragged/variable,
     rc_neg False only). The jitter is at most 3 (max_jitter 3), so the SVAR1 short
-    output panic at jitter 10 (#458) is not reached and nothing is skipped."""
-    from tests.dataset.test_svar3_dataset import _assert_same
+    output panic at jitter 10 (#458) is not reached and nothing is skipped.
 
-    paths, ref = written_rich
-    ols: list = ["ragged", "variable"] + ([] if backend == "svar2" else [50, 7])
-    rcs = [False] if backend == "svar2" else [True, False]
-    for ol in ols:
-        for jitter in (0, 3):
-            for rc_neg in rcs:
-                for det in (True, False):
-                    bw, hx = (
-                        gvl.Dataset.open(paths[backend], reference=ref, rng=1234)
-                        .with_seqs("haplotypes")
-                        .with_settings(jitter=jitter, deterministic=det, rc_neg=rc_neg)
-                        .with_len(ol)
-                        .with_tracks(n)
-                        .with_insertion_fill(_FILLS[fill])
-                        for n in ("bw", "hx")
-                    )
-                    for _ in range(2):  # the second batch draws from an advanced rng
-                        _assert_same(bw[:, :][1], hx[:, :][1])
-                    idx = [1, 9, 11, 14]
-                    _assert_same(bw[idx, [0, 2, 1, 0]][1], hx[idx, [0, 2, 1, 0]][1])
+    Fast tier: a rotating 1-in-``len(_FILLS)`` slice of the grid per fill (the
+    union over fills is the full grid); the full grid per fill is the slow test.
+    """
+    _check_identical_haps(written_rich, backend, fill, stride=len(_FILLS))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("fill", list(_FILLS))
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_identical_haps_byte_identical_to_per_sample_full_grid(
+    written_rich, backend, fill
+):
+    """Every fill x the full (len, jitter, rc_neg, deterministic) grid."""
+    _check_identical_haps(written_rich, backend, fill, stride=1)
