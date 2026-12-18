@@ -100,6 +100,194 @@
 # Changelog
 
 
+# Changelog
+
+
+## v0.45.0 (2026-12-18)
+
+### BREAKING CHANGE
+
+- new datasets are written with format_version 3.0.0, which
+genvarloader versions without format-3 support refuse to open.
+
+### Feat
+
+- **svar3**: read cold SVAR3 stores (genoray main, genoray#239)
+- **svar3**: explain cold-store open failures; add cold-tier streaming parity tests
+- **streaming**: haplotype-realigned tracks= for .svar3 sources
+- **streaming**: .svar3 backend for StreamingDataset (haplotypes, variants, variant-windows, jitter)
+- **streaming**: dataset-global var_idxs for VCF annotated output (#305)
+- **streaming**: size track windows from sampled interval density (#382)
+- **streaming**: annot_tracks= support in StreamingDataset
+- **streaming**: jitter with variants + realigned tracks (#383)
+- **streaming**: jitter for tracks-only StreamingDataset (#383)
+- **tracks**: guard per-haplotype tracks outside realigned haplotypes; docs for format 3.1
+- **tracks**: realign each per-haplotype track onto its own haplotype (SVAR1/2/3)
+- **tracks**: per-haplotype figwig tracks on disk (hap_intervals/, format 3.1)
+- **tracks**: per_hap window index in the realign kernels
+- **tracks**: write FigWigs through gvl.write and gvl.update (MultiTrackSource)
+- **tracks**: gvl.FigWigs multi-track figwig source (discovery and validation)
+- **tracks**: share BigWig intervals across overlapping regions
+- **tracks**: compact lossless track encoding (format 3.0)
+- **tracks**: merge touching equal-valued intervals at write time
+- **svar3**: haplotype-realigned tracks on SVAR3 datasets
+- **streaming**: expose the current window's realign inputs (#400)
+- **streaming**: var_fields ride-alongs for with_seqs("variant-windows")
+- **streaming**: per-dataset parallel= policy on StreamingDataset
+- **streaming**: mixed variants+tracks parity for VCF and PGEN
+- **streaming**: wire VCF/PGEN window CSR into the fused realign kernel
+- **streaming**: expose a record-stream window's variant table and CSR
+- **streaming**: SVAR2 mixed track edge cases, with_len guard, docs
+- **streaming**: support mixed variants+tracks on the SVAR2 backend
+- **streaming**: add SVAR2 split-kernel mixed realign state
+- **streaming**: mixed variants+tracks yields (haplotypes, tracks) (#380)
+- **streaming**: expose iteration_order_is_active
+- **streaming**: guard unsupported track combinations
+- **streaming**: mixed SVAR1 variants + re-aligned tracks
+- **streaming**: tracks-only reconstruction at byte parity
+- **streaming**: accept tracks= and allow tracks-only datasets
+- **streaming**: add iteration_order and the _plan sample-major swap
+- **streaming**: add _TrackBackend interval window reads
+- **streaming**: with_seqs("variant-windows") surface + FFI (PR-B4, #304)
+- **streaming**: generate_variant_windows via assemble_windows_mode (PR-B4, #304)
+- **streaming**: SVAR1 per-call FORMAT/dosage var_fields (PR-B3b, #304)
+- **streaming**: var_fields on with_settings + available/active_var_fields (PR-B3a, #304)
+- **streaming**: marshal ref + INFO columns from next_batch_variants (PR-B3a, #304)
+- **streaming**: REF bytes for variants output on all three backends (PR-B3a, #304)
+- **streaming**: ride-along INFO columns on VariantsBatch (PR-B3a, #304)
+- **streaming**: N staged INFO columns on DecodedWindow (PR-B3a, #304)
+- **streaming**: VCF/PGEN has_cached_af + AF-missing guard parity (PR-B2, #317, #319)
+- **streaming**: fold min_af/max_af keep into the VCF record variants assembly (PR-B2, #319)
+- **streaming**: VCF filler requests INFO/AF FieldSpec into DecodedWindow.afs (PR-B2, #319)
+- **write**: cache AF from VCF INFO/AF into the .gvi index (PR-B2, #317, #319)
+- **streaming**: SVAR1 loads cached AF + threads min_af/max_af to engine (PR-B2, #317)
+- **streaming**: SVAR1 generate_variants folds min_af/max_af into keep (PR-B2, #317)
+- **streaming**: guard min_af/max_af to variants output only (PR-B2, #317)
+- **streaming**: with_settings(min_af, max_af) params + storage (PR-B2, #317)
+- **streaming**: with_seqs("variants") for SVAR1 — shared variants assembly
+- **streaming**: with_seqs("variants") for VCF/PGEN — RaggedVariants byte-identical to written
+- **streaming**: RecordBackend variants generate core — window CSR -> flat variant buffers
+- **streaming**: remap annot var_idxs via per-variant global gather; retire var_base param
+- **streaming**: carry per-variant global_v_idxs on DecodedWindow
+- **streaming**: annotated output (AnnotatedHaps) with global var_idxs (#277, #300)
+- **streaming**: read-time jitter with documented rng contract (#277)
+- **streaming**: fixed-length output (with_len) through both stream engines (#277)
+- **streaming**: with_len/with_settings/with_seqs(annotated) config surface (#277)
+- **streaming**: _PgenBackend + wire PGEN into the StreamingDataset ladder
+- **streaming**: PgenWindowFiller rejects multiallelic PGEN loudly at construction
+- **streaming**: PgenWindowFiller decodes a PGEN window via pvar range + pgenlib
+- **streaming**: _VcfBackend + wire VCF into the StreamingDataset ladder
+- **streaming**: RecordStreamEngine Python constructor (VCF) + registration
+- **streaming**: VcfWindowFiller decodes a VCF window to a DecodedWindow
+- **streaming**: RecordBackend + RecordStreamEngine core over the shared engine
+- **streaming**: DecodedWindow buffer + DenseChunk->geno_v_idxs transpose
+- **streaming**: wire Svar2StreamEngine behind svar2_engine strategy + parity (#278)
+- **streaming**: Svar2StreamEngine producer-thread pipeline (#278)
+- **streaming**: GIL-free svar2_fill_super_batch core (find_ranges->gather->reconstruct) (#278)
+- **streaming**: Python super-batch drive for SVAR2 reconstruct (#278)
+- **streaming**: Svar2ReconBuf recycled buffer + super-batch reconstruct FFI (#278)
+- **streaming**: SVAR2 read_window uses GIL-free Rust find_ranges (#278)
+- **streaming**: svar2_read_window Rust FFI over genoray find_ranges (#278)
+- **streaming**: SVAR2 backend (live _find_ranges + read-bound kernel), byte-parity (#278)
+- **streaming**: Design C single-thread read-through prefetch + cold-cache A-vs-C harness (#283)
+- **streaming**: drive Svar1StreamEngine from _iter_batches; producer/consumer overlap (Design A, #283)
+- **streaming**: Svar1StreamEngine producer/consumer engine, Rust half (Design A, #283)
+- **streaming**: WindowSpec sample span + Svar1Window Default for the engine
+- **streaming**: per-batch SVAR1 generation, output bounded by batch_size (#284)
+- **streaming**: max_mem byte budget + sample-chunked window plan (#284)
+- **streaming**: add StreamingDataset.samples, document sample_idx ordering
+- **streaming**: crossbeam double-buffer engine behind StreamBackend
+- **streaming**: to_iter is the one iteration entry point
+- **streaming**: public StreamingDataset (haplotypes/SVAR1) + to_dataloader parity
+- **streaming**: SVAR1 window read + reconstruct haplotypes via existing kernel
+- **streaming**: Svar1Store pyclass (metadata + per-contig table scaffold)
+- **streaming**: StreamingDataset region-major scheduler + iteration skeleton
+
+### Fix
+
+- **write**: picklable Table, default BED score, empty annot tracks
+- **streaming**: align .svar3 mixed tracks with #398 and #383
+- **streaming**: match written zero-padded track tail past deletion-shrunk haplotypes
+- final-review fixes for per-haplotype tracks
+- **tracks**: FigWigs write stays under figwig's dense-read limit; edge parity tests
+- **tracks**: FigWigs from_table cross-check and common dtype
+- **reconstruct**: clamp leading pad to the output length
+- **tracks**: fixed-length haplotype tracks no longer panic past the region
+- **streaming**: decline INFO/AF when a record carries multiple values
+- **streaming**: release the GIL when joining the producer on engine drop
+- **streaming**: stop record engines duplicating the reference, and correct stale docs
+- **streaming**: make the record mixed-tracks tests actually discriminate
+- **streaming**: release the GIL in debug_decode_window too
+- **streaming**: serialize the record-stream window decode against the producer
+- **streaming**: address SVAR2 edge-case review findings (#375 Track A, fix round 1)
+- **streaming**: address SVAR2 mixed-tracks review findings (#375 Track A, fix round 1)
+- **streaming**: address SVAR2 mixed-realign review findings (#375 Track A)
+- **streaming**: correct the mixed seam's contract docs and shape gate (#375 re-review)
+- **dataset**: clip variants on the tracks-active dispatch too
+- **streaming**: count batches over the drive's super-batch nesting
+- **streaming**: close four whole-branch review findings
+- **streaming**: correct iteration_order cohort-size threshold with tracks
+- **streaming**: close the Task 7 review's spec-compliance gaps
+- **streaming**: reject jitter on tracks-only, and correct a false comment
+- **tables**: recover from a poisoned tree_cache lock
+- **streaming**: repair test-only drift exposed by the main merge
+- **streaming**: NumPy-style docstrings + readahead guard for variant-windows (PR-B4, #304)
+- **streaming**: gather per-call fields in SVAR1 variant-windows (PR-B4, #304)
+- **streaming**: preserve custom FORMAT dtypes in streaming var_fields (PR-B3b, #304)
+- **streaming**: close var_fields reserved-name collision + fail unservable fields early (PR-B3a, #304)
+- **write**: decline (not raise) AF caching on ambiguous multi-value INFO/AF (PR-B2, #319)
+- **write**: coerce List INFO/AF to scalar + value-verify test (PR-B2 review, #317, #319)
+- **streaming**: clip written with_seqs("variants") to the region window (#202)
+- **streaming**: fail-fast VCF + with_seqs("annotated"); defer VCF global variant ids
+- **streaming**: record-backend var_base=0 with #305 deferral (was buggy PGEN var_start) (#277)
+- **streaming**: draw jitter offset per region, not per sample-chunk (#277)
+- **streaming**: PgenWindowFiller maps sorted-name sample_idx to physical .psam columns
+- **streaming**: RecordBackend.generate expands genotype CSR per (region,sample)
+- **streaming**: svar2_engine drive must nest over super-batches to match engine grain (#278)
+- **streaming**: clean up per-repeat temp stores in svar2 cold-cache harness (#278)
+- **streaming**: engine holds phys_sample_idx once — cohort-independent job residency (#283)
+- **streaming**: make CSR entries-touched counter process-wide (engine reads on producer thread)
+- **streaming**: _parse_max_mem accepts bare-letter size units
+- **streaming**: fix contig-naming-style crash in StreamingDataset ref lookup
+- **streaming**: close deadlock in run_windows on consumer panic
+- **streaming**: index samples by sorted name, not store column order (#275)
+- **streaming**: zero-copy v_starts_c/v_ends_c + guard non-ascending SVAR1 POS
+- **streaming**: correct DataLoader __len__ under contig grouping; validate variants
+- **streaming**: duplicate-safe original-row order via positional row-index carry
+
+### Refactor
+
+- **streaming**: split ensure_current_window out of advance (#400)
+- **streaming**: share the mixed variants+tracks drive composition
+- **streaming**: make the mixed re-align seam's contract explicit (#375 review)
+- **streaming**: extract backend-agnostic mixed re-align seam
+- **streaming**: reuse regions fixture + precise Rust citation in #202 clip
+- **streaming**: remove retired scalar var_base; per-variant global ids only (#305)
+- **streaming**: extract generic StreamEngineCore; Svar1StreamEngine wraps it
+- **streaming**: generate_batch_core takes geno_v_idxs + ploidy, not Svar1Store
+- **svar2**: use require_contiguous_1d for friendly ref_ message (#307)
+- **streaming**: extract svar2_readbound_chain shared reconstruct helper (#278)
+- **streaming**: PR-1 review cleanups — drop dead geno_offset_idx, fix stale docs/types (#284)
+- **streaming**: split svar1 window read from per-batch generation
+- **streaming**: make Reference.contig_slice private, scope its docstring
+- **streaming**: fail fast on non-contiguous SVAR index; use Reference.pad_char
+
+### Perf
+
+- **streaming**: skip identity track reorder for single-track batches
+- **streaming**: measure track read on mixed drive; GIL release not warranted (#378)
+- **streaming**: fold the mixed record decode into the producer (#400)
+- **tables**: cache per-contig COITrees in RustTable query path
+- **streaming**: reuse resolved VCF sample indices across windows (genoray with_sample_indices)
+- **streaming**: word-level two-pass counting-sort transpose
+- **streaming**: narrow PGEN per-window var_start/var_end via pvar POS index
+- **streaming**: deterministic transpose + PGEN decode counters
+- **svar2**: defer producer phys alloc to find-ranges cache miss (#307)
+- **streaming**: materialize only touched-contig reference bytes in build_engine (#307)
+- **streaming**: SVAR2 per-batch reconstruct is serial (parallel=False) (#278)
+- **streaming**: SVAR2 synchronous cold-cache baseline + IO/CPU bound split (#278)
+- **streaming**: window-granular GIL-free SVAR1 reads via genoray svar1_query
+
 ## v0.44.0 (2026-12-09)
 
 ### BREAKING CHANGE
