@@ -1801,24 +1801,14 @@ def _write_phased_variants_chunk(
 def _write_ragged_intervals(out_dir: Path, itvs: "RaggedIntervals") -> None:
     """Write a RaggedIntervals (values/starts/ends share offsets) to out_dir as struct-of-arrays: starts/ends/values.npy + offsets.npy. Single-chunk writer used for annotation tracks (format 2.0)."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    # `np.memmap` cannot create zero-length files, so write raw bytes instead.
     for name, data, dt in (
         ("starts", itvs.starts.data, np.int32),
         ("ends", itvs.ends.data, np.int32),
         ("values", itvs.values.data, np.float32),
+        ("offsets", itvs.values.offsets, itvs.values.offsets.dtype),
     ):
-        out = np.memmap(out_dir / f"{name}.npy", dtype=dt, mode="w+", shape=data.shape)
-        out[:] = data
-        out.flush()
-
-    offsets = itvs.values.offsets
-    out = np.memmap(
-        out_dir / "offsets.npy",
-        dtype=offsets.dtype,
-        mode="w+",
-        shape=len(offsets),
-    )
-    out[:] = offsets
-    out.flush()
+        np.ascontiguousarray(data, dtype=dt).tofile(out_dir / f"{name}.npy")
 
 
 def _annot_intervals(
