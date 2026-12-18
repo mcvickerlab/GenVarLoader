@@ -150,10 +150,14 @@ All commands require the `pixi` package manager. Use `pixi run -e dev <task>` fo
 # Generate test data (required before first test run)
 pixi run -e dev gen
 
-# Run all tests (pytest + cargo) — runs the WHOLE tree (tests/dataset/, tests/unit/, etc.)
+# Run the default (fast) tier: pytest in parallel (-n 8, --dist loadgroup) + cargo.
+# Covers the WHOLE tree (tests/dataset/, tests/unit/, etc.) but deselects `slow` tests.
 pixi run -e dev test
 
-# Run a single pytest test
+# Run the slow tier only (also run in CI)
+pixi run -e dev test-slow
+
+# Run a single pytest test — bare pytest is SERIAL (no xdist), best for debugging
 pixi run -e dev pytest tests/dataset/test_dataset.py::test_name -v
 
 # Run a directory's tests (cover BOTH dataset and unit when changing shared code)
@@ -169,6 +173,8 @@ pixi run -e docs doc
 ```
 
 The build system uses Maturin (Rust + Python).
+
+**Test parallelism and the `slow` marker.** `pyproject.toml` sets `addopts = "-m 'not slow'"`, so every pytest invocation deselects `@pytest.mark.slow` tests. A `-m` on the command line replaces it (last wins): `pytest -m slow` runs only the slow tier, `pytest -m ""` runs everything. Parallelism is NOT in `addopts`; the pixi `test`/`test-slow` tasks pass a fixed `-n 8 --dist loadgroup`. Never use `-n auto`: every gvl process sizes its rayon/numba/BLAS pools to all visible cores, so many workers on a big (often shared) host thrash it. Under xdist, `tests/conftest.py` caps each worker's threads (`GVL_NUM_THREADS`, `NUMBA_NUM_THREADS`, `OMP_/OPENBLAS_/MKL_NUM_THREADS`) to `max(4, usable_cores // n_workers)` via `setdefault`, so a launch-line value wins. The floor of 4 is needed by `test_super_batch_engages_multiple_cores`. Use `@pytest.mark.xdist_group("name")` to pin tests that must share a worker.
 
 **IMPORTANT — rebuild Rust before testing Rust changes:** `pixi run -e dev pytest` (and `pixi run -e dev test`) do **not** rebuild the Rust extension. After editing anything in `src/`, run `pixi run -e dev maturin develop --release` first, or pytest silently imports the *stale* compiled extension — parity/integration tests then pass or fail against the old binary, not your change. (`cargo test`/`cargo-test` compile from source and are unaffected; this only bites the Python tests that import the extension.)
 
@@ -288,4 +294,4 @@ All work on the write-free `StreamingDataset` effort (anything touching `python/
 - **Docstrings**: Google style, enforced by ruff's pydocstyle rules (`[tool.ruff] lint.pydocstyle.convention = "google"`) on `python/genvarloader/` only. The `D1xx` missing-docstring rules are off — style is enforced on docstrings that exist, not their presence. New/edited docstrings in the package must be Google-style (`Args:`/`Returns:`/`Raises:` with colons, no NumPy `----` underlines). Sphinx renders them via napoleon (`napoleon_google_docstring = True`). Run `python scripts/docstring_style.py --check python/genvarloader` to verify no NumPy/mixed docstrings remain.
 - **Pyrefly**: Configured permissively; type annotations follow patterns in `_types.py`.
 - **Conventional commits**: Project uses commitizen for versioning.
-- **Test markers**: `@pytest.mark.slow` for slow tests (excluded by default).
+- **Test markers**: `@pytest.mark.slow` for slow tests (deselected by default via `addopts`; run with `pixi run -e dev test-slow`).
