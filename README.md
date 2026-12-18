@@ -28,6 +28,8 @@ Documentation is available [here](https://genvarloader.readthedocs.io/). See our
 pip install genvarloader
 ```
 
+Prebuilt wheels cover Linux (x86_64, aarch64; glibc) and macOS (Intel, Apple silicon), the same platforms as its [genoray](https://github.com/mcvickerlab/genoray) dependency. Other platforms (Windows, musl Linux) would have to build from the source distribution, which needs a Rust toolchain, a C compiler and libclang for the bundled htslib.
+
 For GPU variant windows and haplotypes, install the optional extra with `pip install genvarloader[gpu]` (adds `torch>=2` and `triton>=3`).
 
 To write tracks from figwig files with `gvl.FigWigs`, install the figwig extra:
