@@ -843,6 +843,7 @@ a release gate: merge it to genoray `main`, then bump gvl's `rev`. Start there.
 | **1** | [#275](https://github.com/mcvickerlab/GenVarLoader/issues/275) SVAR1 window reads + double-buffer engine + `to_iter` | ⛔ serial — blocks everything below |
 | **2** | [#276](https://github.com/mcvickerlab/GenVarLoader/issues/276) VCF/PGEN · [#278](https://github.com/mcvickerlab/GenVarLoader/issues/278) SVAR2 impl · [#279](https://github.com/mcvickerlab/GenVarLoader/issues/279) interval impl | ✅ one backend each, behind the trait |
 | **3** | [#277](https://github.com/mcvickerlab/GenVarLoader/issues/277) output-mode breadth | ✅ orthogonal to backends (kernel/output dispatch, not buffers) |
+| **3+** | [#463](https://github.com/mcvickerlab/GenVarLoader/issues/463) `.svar3` backend: per-batch store queries via `Svar3Haps` (`_dataset/_streaming_svar3.py`); haplotypes, `with_len`, variants, variant-windows, jitter and realigned tracks byte-identical to `Dataset.from_svar3` / written. Cold tier verified against genoray#239 but blocked on a genoray release + `Cargo.toml` tag bump | ✅ implemented; cold tier ⛔ genoray release |
 
 Notes:
 
