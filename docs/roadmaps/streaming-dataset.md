@@ -861,6 +861,13 @@ Notes:
   values, because the RNG mixes in the batch-local query index (`src/tracks/mod.rs`). Documented
   in the `FlankSample` docstring, `docs/source/dataset.md`, and the skill's gotchas. Not a
   streaming defect; it affects every batched path.
+- ✅ **[#382](https://github.com/mcvickerlab/GenVarLoader/issues/382)**: window sizing no longer
+  hard-codes 768 B per cell per track. `_TrackBackend.estimate_bytes_per_cell` counts intervals
+  (`count_intervals`) over evenly spaced regions (16, doubling to a cap of 256 until the standard
+  error of the mean is <= 10%) and 4 evenly spaced samples, and budgets the mean + 2 SE x 12 B;
+  fully deterministic (no RNG). `TRACK_BYTES_PER_CELL` stays as the logged fallback when sampling
+  fails or there is nothing to sample. The documented 49x per-track cliff is therefore the
+  fallback figure only.
 
 ## Pointers
 

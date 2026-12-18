@@ -20,6 +20,34 @@ from .._utils import lengths_to_offsets, normalize_contig_name
 if TYPE_CHECKING:
     from .._types import IntervalTrack
 
+#: Bytes one interval occupies in a window: start + end (i32 each) + value (f32).
+INTERVAL_BYTES = 12
+
+#: Fallback intervals-per-cell, used when density cannot be sampled. The legacy
+#: budget of 64 intervals per cell per track (768 B).
+FALLBACK_INTERVALS_PER_CELL = 64
+
+#: Fallback bytes per (region, sample) cell per track.
+TRACK_BYTES_PER_CELL = INTERVAL_BYTES * FALLBACK_INTERVALS_PER_CELL
+
+# Density-sampling design. The estimand is the mean intervals per (region,
+# sample) cell. Cell counts are heavy-tailed (peaks cluster), so we sample
+# adaptively instead of fixing a size: evenly spaced regions (systematic
+# sampling over the sorted BED, so it spans the genome and needs no RNG), a few
+# evenly spaced samples (inter-sample variation in density is small next to
+# inter-region variation, and each extra sample costs a file open for BigWigs),
+# doubling the region count until the standard error of the mean is
+# <= `_TARGET_REL_SE` of the mean. 10% is far below the 49x cliff the constant
+# produced and well within the slack of a `max_mem` budget. `_MAX_REGIONS`
+# bounds the up-front cost at `_MAX_REGIONS * _N_SAMPLES` count queries/track.
+_N_SAMPLES = 4
+_MIN_REGIONS = 16
+_MAX_REGIONS = 256
+_TARGET_REL_SE = 0.1
+# The budget guards against over-committing, so use an upper confidence bound
+# on the mean (mean + 2 SE) rather than the mean itself.
+_SE_MULT = 2.0
+
 
 class _TrackBackend:
     """Window-granular interval reads over the ``IntervalTrack`` Protocol.
@@ -89,6 +117,78 @@ class _TrackBackend:
                     f" {track.name!r}. Tracks may have extra samples, but must"
                     " cover every sample in the dataset."
                 )
+
+    def _sample_mean_intervals(
+        self, track: "IntervalTrack", n_regions: int, s_names: list[str]
+    ) -> tuple[float, float]:
+        """Mean intervals per cell and its standard error over evenly spaced regions."""
+        total = len(self._regions)
+        r_idx = np.unique(
+            np.linspace(0, total - 1, min(n_regions, total)).astype(np.intp)
+        )
+        # Mean over the sampled samples of each region's count -> one value per region.
+        per_region = np.zeros(len(r_idx), np.float64)
+        for contig_idx in np.unique(self._regions[r_idx, 0]):
+            sel = np.flatnonzero(self._regions[r_idx, 0] == contig_idx)
+            contig = self._contigs[int(contig_idx)]
+            t_contig = normalize_contig_name(contig, track.contigs)
+            if t_contig is None:
+                raise ValueError(f"track {track.name!r} lacks contig {contig!r}")
+            starts = np.ascontiguousarray(self._regions[r_idx[sel], 1], np.int32)
+            ends = np.minimum(self._regions[r_idx[sel], 2], track.contigs[t_contig])
+            ends = np.ascontiguousarray(np.maximum(ends, starts), np.int32)
+            counts = np.asarray(
+                track.count_intervals(contig, starts, ends, sample=s_names)
+            )
+            per_region[sel] = counts.reshape(len(sel), -1).mean(axis=1)
+        n = len(per_region)
+        se = float(per_region.std(ddof=1) / np.sqrt(n)) if n > 1 else 0.0
+        return float(per_region.mean()), se
+
+    def estimate_bytes_per_cell(self) -> tuple[int, bool]:
+        """Estimate resident interval bytes per (region, sample) cell, summed over tracks.
+
+        Counts intervals over a small deterministic sample of regions and samples
+        (see the module-level sampling constants) so window sizing reflects the
+        actual interval density instead of a fixed guess. Falls back to
+        ``TRACK_BYTES_PER_CELL`` per track when there is nothing to sample or a
+        track cannot be queried.
+
+        Returns:
+            ``(bytes_per_cell, sampled)``; ``sampled`` is ``False`` when the
+            fallback constant was used.
+        """
+        fallback = TRACK_BYTES_PER_CELL * len(self._tracks)
+        n_total = len(self._regions)
+        if n_total == 0 or len(self._samples) == 0:
+            return fallback, False
+        s_pick = np.unique(
+            np.linspace(
+                0, len(self._samples) - 1, min(_N_SAMPLES, len(self._samples))
+            ).astype(np.intp)
+        )
+        s_names = [self._samples[int(i)] for i in s_pick]
+        n_max = min(_MAX_REGIONS, n_total)
+        try:
+            total = 0.0
+            for track in self._tracks:
+                n = min(_MIN_REGIONS, n_max)
+                while True:
+                    mean, se = self._sample_mean_intervals(track, n, s_names)
+                    if n >= n_max or se <= _TARGET_REL_SE * mean:
+                        break
+                    n = min(2 * n, n_max)
+                total += (mean + _SE_MULT * se) * INTERVAL_BYTES
+        except Exception as e:  # sampling is advisory; never block construction
+            from loguru import logger
+
+            logger.warning(
+                f"Track interval-density sampling failed ({e!r}); using the"
+                f" fallback of {TRACK_BYTES_PER_CELL} B per cell per track."
+            )
+            return fallback, False
+        # At least one interval per track so the budget stays finite and nonzero.
+        return int(max(np.ceil(total), INTERVAL_BYTES * len(self._tracks))), True
 
     def read_window(
         self,

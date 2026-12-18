@@ -614,7 +614,7 @@ explicitly — that is the intended escape hatch, not a workaround.
 
 Either way it is a **no-op unless `max_mem` forces the sample axis to chunk** —
 below that threshold both orders visit the identical plan. The threshold depends on how many
-tracks are attached (each track adds 768 B/cell to the `max_mem` budget), so don't compute it by
+tracks are attached and on their interval density (each track adds 12 B per interval per cell to the `max_mem` budget, with the density sampled from a small deterministic set of regions and samples at construction; if sampling is impossible a 768 B/cell/track fallback is used and logged), so don't compute it by
 hand — check the `iteration_order_is_active` property instead:
 
 ```python

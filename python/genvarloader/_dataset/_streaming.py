@@ -1116,9 +1116,12 @@ class StreamingDataset:
             see :meth:`to_iter` for the cartesian sweep this controls. It is a
             no-op whenever the sample axis fits in one read-window chunk. At the
             default ``max_mem="512MB"`` the threshold depends on how many tracks
-            are attached, since each track adds 768 B per cell: about 8.4M
-            samples with no tracks, ~340k with one track, ~170k with two (see
-            ``TRACK_BYTES_PER_CELL``). Below the threshold the sample loop
+            are attached and on their interval density: each track adds
+            12 B per interval per cell, sized from a cheap deterministic sample
+            of the real tracks (fallback: 768 B per cell per track, see
+            ``TRACK_BYTES_PER_CELL``), so the threshold falls from about 8.4M
+            samples with no tracks, e.g. to ~340k with one track at the
+            fallback density. Below the threshold the sample loop
             runs exactly once and both orders emit the identical plan. Check
             :attr:`iteration_order_is_active` to see whether this setting is
             actually doing anything for a given dataset/``max_mem`` combination.
@@ -1435,13 +1438,17 @@ class StreamingDataset:
         cell_bytes = getattr(_backend_obj, "_cell_bytes", int(ploidy) * 16)
         if _track_backend_obj is not None:
             # Each (region, sample) cell also materializes intervals for every
-            # track: start+end (i32) + value (f32) = 12 B per interval. Budget a
-            # conservative constant per cell per track until a measured
-            # estimate is available (follow-up) -- this is what lets
-            # `_window_samples` actually shrink under a tight `max_mem` when
-            # tracks are present (spec Sections 2.5, 4.4).
-            TRACK_BYTES_PER_CELL = 12 * 64
-            cell_bytes += TRACK_BYTES_PER_CELL * len(_track_backend_obj.names)
+            # track (12 B each). Size from a cheap deterministic density sample
+            # of the real sources (#382); falls back to the fixed constant
+            # `TRACK_BYTES_PER_CELL` per track when sampling is not possible.
+            # This is what lets `_window_samples` shrink under a tight
+            # `max_mem` when tracks are present (spec Sections 2.5, 4.4).
+            track_cell_bytes, sampled = _track_backend_obj.estimate_bytes_per_cell()
+            logger.info(
+                f"Track window sizing: {track_cell_bytes} B/cell"
+                f" ({'sampled interval density' if sampled else 'fallback constant'})."
+            )
+            cell_bytes += track_cell_bytes
         max_cells = max(1, max_mem_bytes // (cell_bytes * n_slots))
         window_samples = max(1, min(int(n_samples), max_cells))
         region_target = 64  # measured read-amortization knee; see roadmap Plan 2.
@@ -1490,8 +1497,8 @@ class StreamingDataset:
         `iteration_order` only matters when the sample axis is chunked. The
         chunk size is derived from `max_mem`; at the default `max_mem="512MB"`
         the cohort size below which it holds the entire sample axis depends on
-        track count (768 B/cell/track) -- about 8.4M with no tracks, ~340k with
-        one, ~170k with two -- below which the sample loop runs once and both
+        track count and sampled interval density (fallback 768 B/cell/track,
+        e.g. ~340k with one track, ~170k with two) -- about 8.4M with no tracks -- below which the sample loop runs once and both
         orders emit the identical plan.
 
         Returns:
@@ -1590,8 +1597,8 @@ class StreamingDataset:
         `iteration_order` only changes the VISIT ORDER, never the window set.
         It is also a no-op whenever `_window_samples == n_samples` (the
         default at `max_mem="512MB"` for any cohort under ~8.4M with no
-        tracks, ~340k with one track, or ~170k with two -- each track adds
-        768 B/cell, see `TRACK_BYTES_PER_CELL`), because the sample loop
+        tracks; each track adds its sampled interval density x 12 B per cell,
+        768 B/cell fallback = ~340k with one track, see `TRACK_BYTES_PER_CELL`), because the sample loop
         then runs exactly once.
         """
         n_regions, n_samples = self.shape
@@ -2851,8 +2858,8 @@ class StreamingDataset:
         sample-major sweeps, but it only changes anything when the sample axis
         is chunked across more than one read window. At the default
         ``max_mem="512MB"`` the sample chunk holds the entire axis unless the
-        cohort is very large -- about 8.4M samples with no tracks, but only
-        ~340k with one track and ~170k with two, since each track adds 768 B
+        cohort is very large -- about 8.4M samples with no tracks, but fewer with
+        tracks (~340k with one track and ~170k with two at the 768 B fallback), since each track adds its sampled interval density x 12 B
         per cell (see ``TRACK_BYTES_PER_CELL``). Below that threshold the
         sample loop runs once and both orders emit the identical plan. Check
         :attr:`iteration_order_is_active` before relying on it to change
