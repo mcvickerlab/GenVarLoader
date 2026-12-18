@@ -230,6 +230,7 @@ impl WindowFiller for VcfWindowFiller {
             /* skip_out_of_scope */ true,
             self.check_ref,
             &self.fields,
+            /* track_missing */ false,
         )?;
 
         match asm.read_next_chunk(self.chunk_size, 0, None)? {
@@ -269,6 +270,7 @@ impl WindowFiller for VcfWindowFiller {
                     alt: Vec::new(),
                     alt_offsets: vec![0],
                     genos: BitGrid3::zeros(0, n_local_samples, self.ploidy),
+                    missing: BitGrid3::zeros(0, 0, 0),
                     info_staged: Vec::new(),
                     format_staged: Vec::new(),
                     carriers: None,

@@ -220,7 +220,7 @@ def flatten_output(out):
       - seqpro.rag.Ragged         → {"kind":"ragged", "data":..., "offsets":...}
       - RaggedAnnotatedHaps        → {"kind":"annot", "haps_data":..., ...}
       - RaggedVariants             → {"kind":"ragged_variants", "field_names":[...], "fields":{...}}
-      - _FlatVariantWindows        → {"kind":"flat_variant_windows", "windows":{...}}
+      - FlatVariantWindows        → {"kind":"flat_variant_windows", "windows":{...}}
       - plain ndarray              → {"kind":"array", "data":...}
       - tuple thereof              → {"kind":"tuple", "items":[...]}
     """
@@ -236,7 +236,7 @@ def flatten_output(out):
         _RaggedVariants = None
 
     try:
-        from genvarloader._dataset._flat_variants import _FlatVariantWindows as _FVW
+        from genvarloader._dataset._flat_variants import FlatVariantWindows as _FVW
     except Exception:
         _FVW = None
 

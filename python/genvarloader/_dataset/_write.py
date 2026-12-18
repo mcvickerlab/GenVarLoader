@@ -1,8 +1,11 @@
 import errno
+from dataclasses import dataclass
 import gc
+import os
 import json
 import shutil
 import warnings
+from contextlib import ExitStack
 from collections.abc import Callable, Iterator, Sequence
 from importlib.metadata import version
 from pathlib import Path
@@ -11,9 +14,11 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from .._bigwig import BigWigs
     from .._table import Table
-    from .._types import IntervalTrack
+    from .._types import IntervalTrack, MultiTrackSource
     from .._ragged import RaggedIntervals
     from ._impl import Dataset
+    from genoray import SparseVar3
+    from ..genvarloader import Svar3Store
 
 import numpy as np
 import polars as pl
@@ -45,13 +50,25 @@ from .._utils import lengths_to_offsets, normalize_contig_name
 from .._variants._utils import path_is_pgen, path_is_vcf
 from ._indexing import s2i
 from ._svar2_link import Svar2Link
+from ._track_codec import encode_track_dir
+from ._svar2_ranges import ENTRY_DTYPE, _SparseWriter
+from ._svar3_link import Svar3Link, make_svar3_link
 from ._svar_link import SvarLink
 from ._utils import bed_to_regions, regions_to_bed
 
 
-DATASET_FORMAT_VERSION = SemanticVersion.parse("2.0.0")
-"""On-disk layout version for a gvl.write dataset directory. Bump MAJOR only when
-an existing dataset can no longer be read correctly by new code."""
+DATASET_FORMAT_VERSION = SemanticVersion.parse("3.1.0")
+"""On-disk layout version for a gvl.write dataset directory. Bump MAJOR when older
+genvarloader can no longer read what new code writes (3.0: compact track encoding,
+see ``_track_codec``). 3.1 adds per-haplotype tracks under ``hap_intervals/``, which
+3.0 readers ignore (they scan only ``intervals/`` and ``annot_intervals/``)."""
+
+_TRACK_KIND_DIRS = ("intervals", "annot_intervals", "hap_intervals")
+"""Dataset subdirectories of per-sample, annotation and per-haplotype tracks."""
+
+MIN_READABLE_FORMAT_MAJOR = 2
+"""Oldest format major this genvarloader still reads without migration (format 2
+tracks are the legacy uncompressed layout, read as-is)."""
 
 
 def _vcf_has_info_af(variants: VCF) -> bool:
@@ -135,7 +152,7 @@ def _check_dataset_format_version(meta: "Metadata", path: Path) -> None:
     """
     fv = meta.format_version
     current = DATASET_FORMAT_VERSION
-    if fv is None or fv.major < current.major:
+    if fv is None or fv.major < MIN_READABLE_FORMAT_MAJOR:
         raise ValueError(
             f"Dataset at {path} uses format version {fv} but this genvarloader "
             f"expects {current}. Run `genvarloader.migrate({str(path)!r})` to "
@@ -174,6 +191,7 @@ class Metadata(BaseModel, arbitrary_types_allowed=True):
     format_version: SemanticVersion | None = None
     svar_link: SvarLink | None = None
     svar2_link: Svar2Link | None = None
+    svar3_link: Svar3Link | None = None
     variants_fingerprint: "Fingerprint | None" = None
 
     @property
@@ -184,8 +202,8 @@ class Metadata(BaseModel, arbitrary_types_allowed=True):
 def write(
     path: str | Path,
     bed: str | Path | pl.DataFrame,
-    variants: str | Path | VCF | PGEN | SparseVar | SparseVar2 | None = None,
-    tracks: "IntervalTrack | Sequence[IntervalTrack] | None" = None,
+    variants: "str | Path | VCF | PGEN | SparseVar | SparseVar2 | SparseVar3 | None" = None,
+    tracks: "IntervalTrack | MultiTrackSource | Sequence[IntervalTrack | MultiTrackSource] | None" = None,
     annot_tracks: "dict[str, str | Path | pl.DataFrame | pl.LazyFrame] | None" = None,
     samples: list[str] | None = None,
     max_jitter: int | None = None,
@@ -206,9 +224,16 @@ def write(
             command can do all of this normalization. Likewise, see the `PLINK2 documentation <https://www.cog-genomics.org/plink/2.0>`_
             for PGEN files. Commands of interest include :code:`--make-bpgen` for splitting variants,
             :code:`--normalize` for left-aligning and atomizing overlapping variants, and :code:`--ref-from-fa` for REF allele correction.
-        tracks: An :class:`IntervalTrack` (e.g. :class:`BigWigs`, :class:`Table`) or a
-            sequence of them. Each track must have a unique ``name``; the on-disk
-            layout writes to ``<path>/intervals/<track.name>/``.
+            A path to a pre-built genoray sparse store is also accepted: a ``.svar``, ``.svar2`` or ``.svar3`` directory (or the matching
+            :code:`SparseVar`, :code:`SparseVar2` or :code:`SparseVar3` instance). A ``.svar3`` source supports haplotype output only (see
+            the write guide) and must not be appended to after this call.
+        tracks: An :class:`IntervalTrack` (e.g. :class:`BigWigs`, :class:`Table`), a
+            :class:`FigWigs` (one source of several tracks), or a sequence of them. Every
+            track name must be unique across all sources (a :class:`FigWigs` contributes
+            each of its ``names`` and ``hap_names``); each track is written to
+            ``<path>/intervals/<name>/``, and each per-haplotype track (``FigWigs(haps=...)``)
+            to ``<path>/hap_intervals/<name>/``. Per-haplotype tracks need ``variants`` of
+            the same ploidy (a :class:`ValueError` is raised otherwise).
         annot_tracks: Sample-independent annotation tracks, as a mapping of track name to source.
             Each source is a path to an interval table, a path to a bigWig, or a polars
             DataFrame/LazyFrame interpreted as a BED-like interval table (columns ``chrom``,
@@ -234,14 +259,22 @@ def write(
             For a ``.svar2`` variant source this also bounds the genotype
             range-cache write: ranges are produced in per-sample chunks sized to
             fit the budget rather than a whole contig at once. The cache itself is
-            **outside** this budget: it is two ``(n_regions, n_samples, ploidy, 2)``
-            int64 memmaps on disk, which reaches tens of GiB at cohort scale (60.7 GiB
-            for 1,901 regions x 535,662 diploid samples). :func:`write` logs the
-            projected size and warns when the filesystem reports too little free space.
+            **outside** this budget: it stores 28 bytes per ``(region, sample,
+            ploid)`` window that holds a variant, so it scales with variants
+            observed inside regions rather than with ``regions x samples`` -- the
+            All of Us chr22 grid (3,734 regions x 535,662 diploid samples) is
+            ~504 MB, not the ~128 GB a dense cache of that shape would need.
+            ``max_mem`` does **not** bound the per-contig accumulator that builds
+            this cache: it peaks at roughly 60 bytes per entry on the largest
+            contig, live alongside the per-chunk blocks genoray streams.
+            :func:`write` logs realized fill after the first contig and projects
+            the final size from it, warning when the filesystem reports too
+            little free space.
         extend_to_length: Whether to continue reading/writing variants until all haplotypes have a length at least as long as the intervals in `bed`.
             Otherwise, deletions can cause the length of haplotypes to be less than the intervals in `bed`. This can be disabled if having
             haplotypes shorter than the intervals is acceptable, in which case they will be padded with reference bases when appropriate.
             Disabling this also reduces the amount of data read/written and is faster to run.
+            Must be ``True`` for a ``.svar3`` variant source (a :class:`ValueError` is raised otherwise).
 
     Notes:
         The dataset directory is built atomically: all data is written to a private sibling
@@ -267,12 +300,17 @@ def write(
         elif tracks is not None:
             tracks = list(tracks)
 
-        if tracks is not None:
-            names = [t.name for t in tracks]
+        if tracks is not None or annot_tracks is not None:
+            names = [n for t in tracks or [] for n in _source_names(t)] + list(
+                annot_tracks or {}
+            )
             if len(set(names)) != len(names):
                 raise ValueError(
                     f"Duplicate track names: {names}. Each track must have a unique `name`."
                 )
+        if tracks is not None:
+            if variants is None:
+                _check_hap_ploidy(tracks, None)
 
         logger.info(f"Writing dataset to {path}")
 
@@ -309,13 +347,23 @@ def write(
                         variants = SparseVar(variants)
                     elif variants.is_dir() and variants.suffix == ".svar2":
                         variants = SparseVar2(variants)
+                    elif variants.is_dir() and variants.suffix == ".svar3":
+                        variants = _Svar3Source.open(variants)
                     else:
                         raise ValueError(
                             f"File {variants} has an unrecognized file extension. Please provide either a VCF or PGEN file.`"
                         )
 
+                elif _is_svar3(variants):
+                    # Read a SparseVar3 instance through gvl's own Rust store
+                    # handle, like a path, so both share one code path.
+                    variants = _Svar3Source.open(Path(variants.path))
+
                 if available_samples is None:
                     available_samples = set(variants.available_samples)
+
+                if tracks is not None:
+                    _check_hap_ploidy(tracks, variants.ploidy)
 
                 # Eagerly load the variant index so max_mem accounting is honest.
                 # VCF and PGEN both support lazy-index construction; without this,
@@ -430,6 +478,11 @@ def write(
                         effective_max_mem,
                     )
                     metadata["svar2_link"] = _svar2_link
+                elif isinstance(variants, _Svar3Source):
+                    gvl_bed, _svar3_link = _write_from_svar3(
+                        path, gvl_bed, variants, samples, extend_to_length
+                    )
+                    metadata["svar3_link"] = _svar3_link
                 metadata["ploidy"] = variants.ploidy
                 # free memory
                 del variants
@@ -446,9 +499,7 @@ def write(
                     mm: int, _tracks: list = _tracks, _bed: pl.DataFrame = _bed
                 ) -> None:
                     for tr in _tracks:
-                        _write_track(
-                            path / "intervals" / tr.name, _bed, tr, samples, mm
-                        )
+                        _write_source(path, tr, _bed, samples, mm, atomic=False)
 
                 jobs.append(_tracks_job)
 
@@ -483,7 +534,7 @@ def write(
 
 def update(
     dataset: "str | Path | Dataset",
-    tracks: "IntervalTrack | Sequence[IntervalTrack] | None" = None,
+    tracks: "IntervalTrack | MultiTrackSource | Sequence[IntervalTrack | MultiTrackSource] | None" = None,
     annot_tracks: "dict[str, str | Path | pl.DataFrame | pl.LazyFrame] | None" = None,
     *,
     overwrite: bool = False,
@@ -495,18 +546,28 @@ def update(
         dataset: Path to a dataset directory, or an opened :class:`Dataset` (its ``.path`` is used).
             A live dataset can be read while it is being updated; it will not observe the new
             track until reopened.
-        tracks: Per-sample :class:`IntervalTrack` source(s) (:class:`BigWigs`, :class:`Table`),
-            written to ``<path>/intervals/<name>/``. The track's sample set must match the
-            dataset's exactly (no missing, no extra); samples are reordered to the dataset
-            order automatically.
+        tracks: Per-sample :class:`IntervalTrack` source(s) (:class:`BigWigs`, :class:`Table`)
+            and/or :class:`FigWigs` sources, each track written to
+            ``<path>/intervals/<name>/`` (a :class:`FigWigs` writes one directory per name in
+            its ``names``, and one per name in its ``hap_names`` under
+            ``<path>/hap_intervals/``). A source's sample set must match the dataset's
+            exactly (no missing, no extra); samples are reordered to the dataset order
+            automatically. Per-haplotype tracks need the dataset's genotypes to have the
+            same ploidy; adding one stamps format version 3.1.
         annot_tracks: Sample-independent sources, identical to :func:`write`'s ``annot_tracks``, written
             to ``<path>/annot_intervals/<name>/``.
         overwrite: Replace a track of the same name if present; otherwise adding a duplicate name
             raises ``FileExistsError``.
         max_mem: Approximate memory budget, divided across concurrently-running categories.
+
+    Raises:
+        ValueError: before anything is written, if a new name already exists as another
+            kind of track (per-sample, annotation or per-haplotype), or a per-haplotype
+            track's ploidy does not match the dataset's.
     """
     warnings.simplefilter("ignore", RuntimeWarning)
     try:
+        from .._types import is_multi_track
         from ._impl import Dataset
 
         path = Path(dataset.path if isinstance(dataset, Dataset) else dataset)
@@ -519,6 +580,7 @@ def update(
             )
 
         meta = Metadata.model_validate_json((path / "metadata.json").read_text())
+        _check_dataset_format_version(meta, path)
         contigs = meta.contigs
         ds_samples = meta.samples
         max_mem_b = parse_memory(max_mem)
@@ -527,7 +589,9 @@ def update(
             tracks = [tracks]
         _tracks = list(tracks) if tracks is not None else []
 
-        names = [tr.name for tr in _tracks]
+        names = [n for tr in _tracks for n in _source_names(tr)] + list(
+            annot_tracks or {}
+        )
         if len(set(names)) != len(names):
             raise ValueError(
                 f"Duplicate track names: {names}. Each track must have a unique `name`."
@@ -539,9 +603,31 @@ def update(
                 missing = set(ds_samples) - set(tr.samples)
                 extra = set(tr.samples) - set(ds_samples)
                 raise ValueError(
-                    f"Track {tr.name!r} samples must exactly match the dataset's. "
+                    f"Track {', '.join(_source_names(tr))!r} samples must exactly match"
+                    " the dataset's. "
                     f"missing={missing or '{}'} extra={extra or '{}'}"
                 )
+
+        _check_hap_ploidy(_tracks, meta.ploidy)
+
+        # a name is one kind of track: refuse one that exists under another kind's dir
+        new_kind = {
+            n: d.parent.name
+            for tr in _tracks
+            for n, d in _source_dirs(path, tr).items()
+        } | {n: "annot_intervals" for n in (annot_tracks or {})}
+        clashes = [
+            f"{n!r} ({kind}/) already exists as {other}/{n}"
+            for n, kind in new_kind.items()
+            for other in _TRACK_KIND_DIRS
+            if other != kind and (path / other / n).is_dir()
+        ]
+        if clashes:
+            raise ValueError(
+                "track names must be unique across per-sample, annotation and"
+                f" per-haplotype tracks: {'; '.join(clashes)}."
+            )
+        wrote_hap = any(is_multi_track(tr) and tr.hap_names for tr in _tracks)
 
         bed = regions_to_bed(np.load(path / "regions.npy"), contigs)
         sample_bed = bed.select("chrom", "chromStart", "chromEnd")
@@ -550,17 +636,21 @@ def update(
         jobs: list[Callable[[int], None]] = []
 
         if _tracks:
-            (path / "intervals").mkdir(exist_ok=True)
             _tr = _tracks
 
             def _tracks_job(
                 mm: int, _tr: list = _tr, _bed: pl.DataFrame = sample_bed
             ) -> None:
                 for tr in _tr:
-                    with atomic_dir(
-                        path / "intervals" / tr.name, overwrite=overwrite
-                    ) as tmp:
-                        _write_track(tmp, _bed, tr, ds_samples, mm)
+                    _write_source(
+                        path,
+                        tr,
+                        _bed,
+                        ds_samples,
+                        mm,
+                        atomic=True,
+                        overwrite=overwrite,
+                    )
 
             jobs.append(_tracks_job)
 
@@ -580,6 +670,17 @@ def update(
             jobs.append(_annot_job)
 
         _run_jobs(jobs, max_mem_b)
+        if jobs and (
+            meta.format_version is None
+            or meta.format_version.major < DATASET_FORMAT_VERSION.major
+            or (wrote_hap and meta.format_version < DATASET_FORMAT_VERSION)
+        ):
+            # new tracks are written encoded: stop older readers from opening it.
+            # A per-haplotype track needs format 3.1 (older 3.x readers ignore it).
+            meta.format_version = DATASET_FORMAT_VERSION
+            tmp_meta = path / "metadata.json.tmp"
+            tmp_meta.write_text(meta.model_dump_json())
+            os.replace(tmp_meta, path / "metadata.json")
     finally:
         warnings.simplefilter("default")
 
@@ -1168,12 +1269,200 @@ def _write_from_svar(
     ), svar_link
 
 
-def _svar2_ranges_cache_bytes(n_regions: int, n_samples: int, ploidy: int) -> int:
-    """Permanent on-disk size of the two ``svar2_ranges`` var-key caches.
+@dataclass(frozen=True)
+class _Svar3Source:
+    """A ``.svar3`` variant source, read through gvl's compiled Rust ``Svar3Store``.
 
-    Each of ``vk_snp_range`` and ``vk_indel_range`` is a
-    ``(regions, samples, ploidy, 2)`` int64 array. These are NOT small: one
-    chromosome of a 414k-sample cohort over ~4k regions is ~98 GiB.
+    Writing a ``.svar3``-backed dataset needs no Python ``genoray.SparseVar3``
+    (absent from released genoray): samples, ploidy, contigs and per-contig
+    site counts all come from this handle.
+    """
+
+    path: Path
+    store: "Svar3Store"
+    """Handle on every store contig (readers open lazily)."""
+
+    @classmethod
+    def open(cls, path: Path) -> "_Svar3Source":
+        """Open the ``.svar3`` store at ``path``.
+
+        Args:
+            path: The ``.svar3`` store directory.
+
+        Returns:
+            The source.
+        """
+        from ..genvarloader import Svar3Store
+
+        return cls(path=path, store=Svar3Store(str(path)))
+
+    @property
+    def available_samples(self) -> list[str]:
+        """Store sample names, in store order."""
+        return list(self.store.samples())
+
+    @property
+    def ploidy(self) -> int:
+        """The store's ploidy."""
+        return int(self.store.ploidy())
+
+    @property
+    def contigs(self) -> list[str]:
+        """The store's contig names, in store order."""
+        return list(self.store.store_contigs())
+
+
+def _is_svar3(variants: object) -> bool:
+    """Whether ``variants`` is a :class:`genoray.SparseVar3`.
+
+    Imported lazily: ``SparseVar3`` is absent from older genoray releases that
+    still satisfy the runtime requirement for every other source.
+    """
+    try:
+        from genoray import SparseVar3
+    except ImportError:
+        return False
+    return isinstance(variants, SparseVar3)
+
+
+def _svar3_contig_map(bed: pl.DataFrame, store_contigs: list[str]) -> dict[str, str]:
+    """Map each BED contig name to its ``.svar3`` store contig.
+
+    The Rust store reader does no ``chr`` normalization, so BED names are mapped
+    once here. A BED contig with no store contig is left out: every haplotype on
+    it is the reference.
+
+    Args:
+        bed: Regions with a ``chrom`` column.
+        store_contigs: The store's contig names.
+
+    Returns:
+        BED contig -> store contig, for the BED contigs the store has.
+    """
+    contig_map: dict[str, str] = {}
+    for c in cast(list[str], bed["chrom"].unique(maintain_order=True).to_list()):
+        sc = normalize_contig_name(c, store_contigs)
+        if sc is not None:
+            contig_map[c] = sc
+    return contig_map
+
+
+def _write_from_svar3(
+    path: Path,
+    bed: pl.DataFrame,
+    svar3: _Svar3Source,
+    samples: list[str],
+    extend_to_length: bool,
+) -> tuple[pl.DataFrame, Svar3Link]:
+    """Link a dataset to a ``.svar3`` store and extend its regions.
+
+    Writes no per-region genotype arrays: SVAR3 queries are cheap enough to
+    run at read time. Persists only ``genotypes/svar3_meta.json`` (store sample
+    order, ploidy, and the dataset -> store contig name map, since the Rust
+    reader does no ``chr`` normalization) and returns ``bed`` with
+    ``chromEnd`` extended exactly as SVAR1's ``_write_from_svar`` does, so
+    ``regions.npy`` matches a ``.svar`` dataset of the same data.
+
+    Args:
+        path: Dataset directory being written.
+        bed: Sorted regions (``chrom``, ``chromStart``, ``chromEnd``, ...).
+        svar3: The ``.svar3`` store.
+        samples: Selected samples, in dataset order.
+        extend_to_length: Must be ``True``.
+
+    Returns:
+        The regions with extended ``chromEnd``, and the store link.
+
+    Raises:
+        ValueError: ``extend_to_length`` is ``False``, or a selected sample is
+            not in the store.
+    """
+    if not extend_to_length:
+        raise ValueError(
+            "extend_to_length=False is not supported for a .svar3 variant source: "
+            "SVAR3 haplotypes are sized from the write-time extended regions. "
+            "Use a .svar/VCF/PGEN source if you need un-extended haplotypes."
+        )
+
+    from ..genvarloader import svar3_fetch_ends
+
+    store_path = svar3.path
+    store = svar3.store
+    store_samples = svar3.available_samples
+    ploidy = svar3.ploidy
+    store_contigs = svar3.contigs
+
+    s2i_map = {s: i for i, s in enumerate(store_samples)}
+    if len(s2i_map) != len(store_samples):
+        raise ValueError(
+            "The .svar3 store has duplicate sample names, so haplotypes cannot be"
+            " assigned unambiguously."
+        )
+    if missing := [s for s in samples if s not in s2i_map]:
+        raise ValueError(f"Samples {missing} not found in the .svar3 store.")
+    s_idx = np.array([s2i_map[s] for s in samples], np.uint32)
+    haps = (s_idx[:, None] * ploidy + np.arange(ploidy, dtype=np.uint32)).ravel()
+
+    contig_map = _svar3_contig_map(bed, store_contigs)
+
+    required, optional = store.features()
+
+    out_dir = path / "genotypes"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with open(out_dir / "svar3_meta.json", "w") as f:
+        json.dump(
+            {
+                "store_samples": store_samples,
+                "ploidy": ploidy,
+                "contig_map": contig_map,
+                # Diagnostics only; deliberately not part of the fingerprint, so a
+                # re-convert under a newer format_minor stays valid.
+                "format_minor": store.format_minor(),
+                "features": {"required": required, "optional": optional},
+            },
+            f,
+        )
+
+    # The extended chromEnd is the store's fetch bound (``fetch_end``).
+    fetch_ends = bed["chromEnd"].to_numpy().astype(np.int32, copy=True)
+    contig_offset = 0
+    pbar = tqdm(total=bed.height, unit=" region")
+    for (c,), df in bed.partition_by(
+        "chrom", as_dict=True, maintain_order=True
+    ).items():
+        c = cast(str, c)
+        sc = contig_map.get(c)
+        if sc is not None:
+            pbar.set_description(
+                f"Extending {df.height} regions on contig {c} from the svar3 store"
+            )
+            fetch_ends[contig_offset : contig_offset + df.height] = svar3_fetch_ends(
+                store,
+                sc,
+                df["chromStart"].to_numpy().astype(np.int32),
+                df["chromEnd"].to_numpy().astype(np.int32),
+                haps,
+            )
+        contig_offset += df.height
+        pbar.update(df.height)
+    pbar.close()
+
+    return bed.with_columns(chromEnd=pl.Series(fetch_ends)), make_svar3_link(
+        path, store_path, store
+    )
+
+
+def _svar2_ranges_cache_bytes(n_regions: int, n_samples: int, ploidy: int) -> int:
+    """What the pre-0.43.0 DENSE var-key cache would have occupied.
+
+    Two ``(regions, samples, ploidy, 2)`` int64 arrays: 32 bytes for every
+    ``(region, sample, ploid)`` cell, over 99% of them empty at cohort scale.
+    One chromosome of a 414k-sample cohort over ~4k regions is ~98 GiB.
+
+    The writer no longer emits this layout (#357) -- this is kept as the
+    reference figure the preflight logs for context, so the log says what the
+    change is worth. For what will actually be written, see
+    :func:`_svar2_fill_projection`.
 
     Args:
         n_regions: Number of BED rows in the dataset.
@@ -1181,16 +1470,18 @@ def _svar2_ranges_cache_bytes(n_regions: int, n_samples: int, ploidy: int) -> in
         ploidy: Ploidy of the variant source.
 
     Returns:
-        Total bytes both channels will occupy on disk.
+        Total bytes the two dense channels would have occupied.
     """
     return 2 * n_regions * n_samples * ploidy * 2 * 8
 
 
 def _svar2_preflight(out_dir: Path, n_regions: int, n_samples: int, ploidy: int) -> int:
-    """Log the projected ``svar2_ranges`` cache size and warn if disk is short.
+    """Log what the old dense range cache would have cost. Does not warn.
 
-    Warns rather than raising: free-space reporting is unreliable on some
-    network filesystems, and a false refusal would block a valid large build.
+    A worst-case sparse bound is useless here: ``28 * R * S * P`` genome-wide is
+    6.06 TB against a 6.93 TB dense cache, for a realized ~27 GB. Warning on that
+    would fire on every cohort build. The real check runs after the first contig
+    (:func:`_svar2_fill_projection`), once there is a fill to extrapolate from.
 
     Args:
         out_dir: Directory the cache will be written to.
@@ -1199,12 +1490,54 @@ def _svar2_preflight(out_dir: Path, n_regions: int, n_samples: int, ploidy: int)
         ploidy: Ploidy of the variant source.
 
     Returns:
-        Projected total bytes of the two var-key caches.
+        The dense-equivalent byte count that was logged.
     """
     n_bytes = _svar2_ranges_cache_bytes(n_regions, n_samples, ploidy)
     logger.info(
-        f"svar2 range cache: {format_memory(n_bytes)} for {n_regions} regions "
-        f"x {n_samples} samples x ploidy {ploidy}."
+        f"svar2 range cache at {out_dir}: the pre-0.43.0 dense layout would have "
+        f"needed {format_memory(n_bytes)} for {n_regions} regions x {n_samples} "
+        f"samples x ploidy {ploidy}. The sparse layout stores only non-empty "
+        f"windows; the projected size is logged after the first contig."
+    )
+    return n_bytes
+
+
+def _svar2_fill_projection(
+    out_dir: Path,
+    n_entries: int,
+    regions_done: int,
+    n_regions: int,
+    n_samples: int,
+    ploidy: int,
+) -> int:
+    """Project the sparse cache size from realized fill, and check free space.
+
+    Warns rather than raising: free-space reporting is unreliable on some
+    network filesystems, and a false refusal would block a valid large build.
+
+    Args:
+        out_dir: Directory the cache is being written to.
+        n_entries: Non-empty cells written so far.
+        regions_done: Region rows completed so far.
+        n_regions: Total BED rows in the dataset.
+        n_samples: Number of selected samples.
+        ploidy: Ploidy of the variant source.
+
+    Returns:
+        Projected total bytes, or ``0`` if there is nothing to extrapolate from
+        yet -- no finished contig, or a finished contig that held no variant.
+    """
+    if regions_done <= 0 or n_entries <= 0:
+        # Nothing to extrapolate from. Returning 0 rather than warning about a
+        # 0-byte projection is what lets the caller's latch ask again after the
+        # next contig; see _write_from_svar2.
+        return 0
+    per_region = n_entries / regions_done
+    n_bytes = int(28 * per_region * n_regions)
+    fill = n_entries / max(regions_done * n_samples * ploidy, 1)
+    logger.info(
+        f"svar2 range cache: {fill:.4%} of windows hold a variant so far; "
+        f"projecting {format_memory(n_bytes)} for {n_regions} regions."
     )
     try:
         free = shutil.disk_usage(out_dir).free
@@ -1212,7 +1545,7 @@ def _svar2_preflight(out_dir: Path, n_regions: int, n_samples: int, ploidy: int)
         return n_bytes
     if n_bytes > free:
         logger.warning(
-            f"svar2 range cache needs {format_memory(n_bytes)} but only "
+            f"svar2 range cache projects {format_memory(n_bytes)} but only "
             f"{format_memory(free)} is free at {out_dir}. The write will likely "
             f"fail with ENOSPC."
         )
@@ -1243,10 +1576,6 @@ def _write_from_svar2(
 
     R, S, P = bed.height, len(samples), svar2.ploidy
     _svar2_preflight(out_dir, R, S, P)
-    vk_snp = np.memmap(out_dir / "vk_snp_range.npy", np.int64, "w+", shape=(R, S, P, 2))
-    vk_indel = np.memmap(
-        out_dir / "vk_indel_range.npy", np.int64, "w+", shape=(R, S, P, 2)
-    )
     dense_snp = np.memmap(out_dir / "dense_snp_range.npy", np.int64, "w+", shape=(R, 2))
     dense_indel = np.memmap(
         out_dir / "dense_indel_range.npy", np.int64, "w+", shape=(R, 2)
@@ -1278,11 +1607,146 @@ def _write_from_svar2(
     # store whose own order is sorted.
     sel: list[str] | None = None if samples == avail.tolist() else samples
 
+    max_ends = np.empty(R, np.int32)
+    contig_offset = 0
+    projected = False
+    pbar = tqdm(total=R, unit=" region")
+    with _SparseWriter(out_dir, n_samples=S, ploidy=P) as writer:
+        for (c,), df in bed.partition_by(
+            "chrom", as_dict=True, maintain_order=True
+        ).items():
+            c = cast(str, c)
+            pbar.set_description(
+                f"Processing svar2 ranges for {df.height} regions on {c}"
+            )
+            lo, hi = contig_offset, contig_offset + df.height
+            rc = df.height
+            starts = df["chromStart"].to_numpy()
+            ends = df["chromEnd"].to_numpy()
+            # extend_to_length is validated at function entry (False raises); the
+            # read-bound kernel sizes haplotype output at read time.
+            stream = svar2._find_ranges_chunked_sparse(
+                c, starts, ends, samples=sel, max_mem=max_mem
+            )
+            dense_snp[lo:hi] = np.asarray(stream.dense_snp_range, np.int64).reshape(
+                rc, 2
+            )
+            dense_indel[lo:hi] = np.asarray(stream.dense_indel_range, np.int64).reshape(
+                rc, 2
+            )
+
+            # Packed (pos << SHIFT) | ext keys, NOT unpacked ends: SVAR1 parity
+            # picks the highest-POSITION variant (ties by end), so a
+            # lower-position variant with a longer deletion must not win the
+            # cross-chunk reduction.
+            keys = stream.dense_max_end_keys.copy()
+            acc_r: list[NDArray[np.int32]] = []
+            acc_c: list[NDArray[np.int32]] = []
+            acc_e: list[NDArray[np.void]] = []
+            prev_sample_start = -1
+            for ch in stream.chunks:
+                # append_contig's counting-sort merge assumes chunk i's sample
+                # slots lie entirely below chunk i + 1's (see its docstring): the
+                # merged order is fixed by region alone only because of that.
+                # genoray's `_find_ranges_chunked_sparse` happens to yield ascending
+                # `sample_start` today, but that is a generator's behaviour in a
+                # separate package, asserted nowhere on either side -- an
+                # out-of-order chunk stream would corrupt the merge silently
+                # (every CSR invariant still holds; only cell_id order within a
+                # region is wrong), so pin it here where it's cheap to check.
+                # Strict `<=`, not `<`: an equal `sample_start` means two chunks
+                # claim the same sample slots, which duplicates cell ids within
+                # a region -- genoray's chunker can never produce this (its
+                # step is always >= 1, so sample_start strictly increases), so
+                # this costs nothing and closes the last loose edge.
+                if ch.sample_start <= prev_sample_start:
+                    raise ValueError(
+                        "svar2 range cache requires chunks in strictly ascending"
+                        f" sample_start order: got {ch.sample_start} after"
+                        f" {prev_sample_start}."
+                    )
+                prev_sample_start = ch.sample_start
+                # The chunk already IS the non-empty set, region-major with
+                # ascending cell_id -- the shape append_contig wants. What used
+                # to stand here was a transpose plus an `np.nonzero` scan over a
+                # dense (samples, ploidy, regions, 2) block, 71% of this kernel
+                # and ~128 GB per All of Us chr22 contig (#405). genoray filters
+                # on the same predicate (`end > start` in either channel) and
+                # emits the same absolute `slot * ploidy + ploid`, so the bytes
+                # written here are unchanged.
+                #
+                # CSR in, region column out: append_contig counts on the region
+                # axis, so expand `region_ptr` rather than make genoray send a
+                # column it would have to build from the same offsets.
+                r = np.repeat(np.arange(rc, dtype=np.int32), np.diff(ch.region_ptr))
+                ent = np.empty(len(ch.cell_id), ENTRY_DTYPE)
+                ent["snp_start"] = ch.snp_start
+                ent["snp_len"] = ch.snp_len
+                ent["indel_start"] = ch.indel_start
+                ent["indel_len"] = ch.indel_len
+                # genoray filters on width, not on its raw start == end insertion
+                # point (which is what a *dense* cell would carry at the same
+                # coordinate). An all-empty (region, sample, ploid) cell is
+                # therefore never written here, so a real dataset's
+                # `_SparseRanges.lookup` always returns (0, 0) for it, never
+                # genoray's insertion point -- unlike `_DenseRanges.lookup`, which
+                # would surface (x, x). That is the one place the two layouts are
+                # not byte-identical (see `_SparseRanges`'s docstring). A cell
+                # non-empty in only ONE channel still carries the other channel's
+                # raw start with length 0, exactly as the dense path produced it.
+                acc_r.append(r)
+                acc_c.append(ch.cell_id)
+                acc_e.append(ent)
+                np.maximum(keys, ch.max_end_keys, out=keys)
+                pbar.update(rc * ch.n_samples / S)
+
+            # Merge the contig's chunks into region-major order and append. Each
+            # chunk is already region-major over a contiguous, ascending slot
+            # block, so the merge is a counting sort keyed on region alone -- see
+            # _SparseWriter.append_contig for why this is not an argsort.
+            writer.append_contig(acc_r, acc_c, acc_e, lo=lo, rc=rc)
+            del acc_r, acc_c, acc_e
+
+            # Project from the first contig that produced anything, not from the
+            # first contig full stop. A variant-free leading contig -- a small or
+            # unplaced one, or a region set whose first contig happens to miss
+            # every variant -- would otherwise project 0 bytes, log "0.0000% of
+            # windows hold a variant", and permanently suppress the free-space
+            # check for the rest of the build. `projected` latches, so this still
+            # runs exactly once.
+            if not projected and writer.n_entries:
+                _svar2_fill_projection(out_dir, writer.n_entries, hi, R, S, P)
+                projected = True
+
+            mask = (1 << MAX_END_SHIFT) - 1
+            region_ends = np.asarray(ends, np.int64).copy()
+            has = keys > 0  # 0 is the "no variant in this region" sentinel
+            region_ends[has] = (keys[has] >> MAX_END_SHIFT) + (keys[has] & mask)
+            max_ends[lo:hi] = region_ends.astype(np.int32)
+
+            contig_offset += df.height
+
+    # Outside the `with`: the writer has closed its handles and published
+    # region_ptr, so n_entries is final.
+    pbar.close()
+    n_entries = writer.n_entries
+    # dense_snp/dense_indel are still memmaps (dense_abs_row uses .start as an
+    # index base, so those two stay dense); flush them before the meta claims
+    # they exist.
+    for mm in (dense_snp, dense_indel):
+        mm.flush()
+
     with open(out_dir / "svar2_meta.json", "w") as f:
         json.dump(
             {
-                "vk_snp_range": {"shape": [R, S, P, 2], "dtype": "<i8"},
-                "vk_indel_range": {"shape": [R, S, P, 2], "dtype": "<i8"},
+                "layout": "sparse",
+                "n_regions": R,
+                "n_samples": S,
+                "n_entries": n_entries,
+                "fill": (n_entries / (R * S * P)) if R * S * P else 0.0,
+                "region_ptr": {"shape": [R + 1], "dtype": "<i8"},
+                "cell_id": {"shape": [n_entries], "dtype": "<i4"},
+                "cell_vk": {"shape": [n_entries], "dtype": ENTRY_DTYPE.descr},
                 "dense_snp_range": {"shape": [R, 2], "dtype": "<i8"},
                 "dense_indel_range": {"shape": [R, 2], "dtype": "<i8"},
                 "sample_cols": {"shape": [S], "dtype": "<i8"},
@@ -1290,57 +1754,6 @@ def _write_from_svar2(
             },
             f,
         )
-
-    max_ends = np.empty(R, np.int32)
-    contig_offset = 0
-    pbar = tqdm(total=R, unit=" region")
-    for (c,), df in bed.partition_by(
-        "chrom", as_dict=True, maintain_order=True
-    ).items():
-        c = cast(str, c)
-        pbar.set_description(f"Processing svar2 ranges for {df.height} regions on {c}")
-        lo, hi = contig_offset, contig_offset + df.height
-        rc = df.height
-        starts = df["chromStart"].to_numpy()
-        ends = df["chromEnd"].to_numpy()
-        # extend_to_length is validated at function entry (False raises); the
-        # read-bound kernel sizes haplotype output at read time.
-        stream = svar2._find_ranges_chunked(
-            c, starts, ends, samples=sel, max_mem=max_mem
-        )
-        dense_snp[lo:hi] = np.asarray(stream.dense_snp_range, np.int64).reshape(rc, 2)
-        dense_indel[lo:hi] = np.asarray(stream.dense_indel_range, np.int64).reshape(
-            rc, 2
-        )
-
-        # Packed (pos << SHIFT) | ext keys, NOT unpacked ends: SVAR1 parity picks
-        # the highest-POSITION variant (ties by end), so a lower-position variant
-        # with a longer deletion must not win the cross-chunk reduction.
-        keys = stream.dense_max_end_keys.copy()
-        for ch in stream.chunks:
-            s0, s1 = ch.sample_start, ch.sample_start + ch.n_samples
-            # Chunks are hap-major (samples, ploidy, regions, 2); the cache is
-            # region-major. transpose() is a view -- numpy copies straight into
-            # the memmap with no intermediate array.
-            vk_snp[lo:hi, s0:s1] = ch.vk_snp_range.transpose(2, 0, 1, 3)
-            vk_indel[lo:hi, s0:s1] = ch.vk_indel_range.transpose(2, 0, 1, 3)
-            np.maximum(keys, ch.max_end_keys, out=keys)
-            # Bound the dirty page cache: at cohort scale these memmaps are tens
-            # of GiB and the kernel would otherwise reclaim at unpredictable times.
-            vk_snp.flush()
-            vk_indel.flush()
-            pbar.update(rc * ch.n_samples / S)
-
-        mask = (1 << MAX_END_SHIFT) - 1
-        region_ends = np.asarray(ends, np.int64).copy()
-        has = keys > 0  # 0 is the "no variant in this region" sentinel
-        region_ends[has] = (keys[has] >> MAX_END_SHIFT) + (keys[has] & mask)
-        max_ends[lo:hi] = region_ends.astype(np.int32)
-
-        contig_offset += df.height
-    pbar.close()
-    for mm in (vk_snp, vk_indel, dense_snp, dense_indel):
-        mm.flush()
 
     from ._svar2_link import make_svar2_link
 
@@ -1522,6 +1935,17 @@ def _write_annot_track(
     source: "str | Path | pl.DataFrame | pl.LazyFrame",
     max_mem: int,
 ) -> None:
+    """Write an annotation track, then re-encode it compactly (format 3)."""
+    _write_annot_track_legacy(out_dir, regions, source, max_mem)
+    encode_track_dir(out_dir)
+
+
+def _write_annot_track_legacy(
+    out_dir: Path,
+    regions: pl.DataFrame,
+    source: "str | Path | pl.DataFrame | pl.LazyFrame",
+    max_mem: int,
+) -> None:
     if isinstance(source, (str, Path)) and Path(source).suffix.lower() in (
         ".bw",
         ".bigwig",
@@ -1592,6 +2016,129 @@ def _write_track_table(
 
 
 def _write_track(
+    out_dir: Path,
+    bed: pl.DataFrame,
+    track: "IntervalTrack",
+    samples: list[str] | None,
+    max_mem: int,
+) -> None:
+    """Write a per-sample track, then re-encode it compactly (format 3)."""
+    _write_track_legacy(out_dir, bed, track, samples, max_mem)
+    encode_track_dir(out_dir)
+
+
+def _source_names(tr: "IntervalTrack | MultiTrackSource") -> list[str]:
+    """The track names a source writes: ``names + hap_names`` for a multi-track source."""
+    from .._types import is_multi_track
+
+    if is_multi_track(tr):
+        return [*tr.names, *tr.hap_names]
+    return [cast("IntervalTrack", tr).name]
+
+
+def _source_dirs(root: Path, tr: "IntervalTrack | MultiTrackSource") -> dict[str, Path]:
+    """The output directory of each track name of a source, under dataset ``root``.
+
+    Per-sample tracks go to ``intervals/<name>``, per-haplotype tracks (a multi-track
+    source's ``hap_names``) to ``hap_intervals/<name>``.
+    """
+    from .._types import is_multi_track
+
+    if not is_multi_track(tr):
+        return {n: root / "intervals" / n for n in _source_names(tr)}
+    return {n: root / "intervals" / n for n in tr.names} | {
+        n: root / "hap_intervals" / n for n in tr.hap_names
+    }
+
+
+def _hap_ploidy(tracks: "Sequence[IntervalTrack | MultiTrackSource]") -> int | None:
+    """The ploidy of the sources' per-haplotype tracks, or None if they have none."""
+    from .._types import is_multi_track
+
+    ps = {
+        t.hap_ploidy
+        for t in tracks
+        if is_multi_track(t) and t.hap_names and t.hap_ploidy is not None
+    }
+    if len(ps) > 1:
+        raise ValueError(
+            f"per-haplotype tracks of different ploidy in one call: {sorted(ps)}."
+        )
+    return next(iter(ps), None)
+
+
+def _check_hap_ploidy(
+    tracks: "Sequence[IntervalTrack | MultiTrackSource]", ploidy: int | None
+) -> None:
+    """Raise unless every per-haplotype track's ploidy equals the variants' ``ploidy``.
+
+    ``ploidy`` None means the dataset has no variants.
+    """
+    from .._types import is_multi_track
+
+    hp = _hap_ploidy(tracks)
+    if hp is None:
+        return
+    hap_names = [n for t in tracks if is_multi_track(t) for n in t.hap_names]
+    if ploidy is None:
+        raise ValueError(
+            f"per-haplotype tracks need variants (tracks {hap_names}): each haplotype's"
+            " signal is realigned onto its own haplotype."
+        )
+    if hp != ploidy:
+        raise ValueError(
+            f"per-haplotype tracks {hap_names} have ploidy {hp} (the length of their"
+            f" `haps` tuples) but the variants have ploidy {ploidy}."
+        )
+
+
+def _write_source(
+    root: Path,
+    tr: "IntervalTrack | MultiTrackSource",
+    bed: pl.DataFrame,
+    samples: list[str],
+    max_mem: int,
+    *,
+    atomic: bool,
+    overwrite: bool = False,
+) -> None:
+    """Write every track of one source under dataset ``root``.
+
+    With ``atomic``, each track directory is built in a private temp dir and published
+    by :func:`atomic_dir`. A multi-track source's directories are published only after
+    every one is written, one ``os.replace`` each: each is atomic, the set is not.
+    Otherwise they are written in place.
+    """
+    from .._types import is_multi_track
+
+    dirs = _source_dirs(root, tr)
+    if not is_multi_track(tr):
+        (out_dir,) = dirs.values()
+        track = cast("IntervalTrack", tr)
+        if atomic:
+            # atomic_dir's FileLock sits next to the destination
+            out_dir.parent.mkdir(parents=True, exist_ok=True)
+            with atomic_dir(out_dir, overwrite=overwrite) as tmp:
+                _write_track(tmp, bed, track, samples, max_mem)
+        else:
+            _write_track(out_dir, bed, track, samples, max_mem)
+        return
+    if missing := (set(samples) - set(tr.samples)):
+        raise ValueError(f"Samples {missing} not found in track.")
+    with ExitStack() as stack:
+        if atomic:
+            tmp_dirs: dict[str, Path] = {}
+            for n, d in dirs.items():
+                d.parent.mkdir(parents=True, exist_ok=True)
+                tmp_dirs[n] = stack.enter_context(atomic_dir(d, overwrite=overwrite))
+        else:
+            tmp_dirs = dirs
+            for d in dirs.values():
+                d.mkdir(parents=True)
+        tr._write_tracks(tmp_dirs, bed, samples, max_mem)
+
+
+def _write_track_legacy(
     out_dir: Path,
     bed: pl.DataFrame,
     track: "IntervalTrack",

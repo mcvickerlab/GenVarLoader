@@ -17,6 +17,7 @@ from genvarloader._dataset._reconstruct import (
     Ref,
     SeqsTracks,
     Tracks,
+    TrackType,
     _build_reconstructor,
 )
 from genvarloader._ragged import RaggedTracks
@@ -26,6 +27,8 @@ def _haps_mock(with_reference: bool = True) -> Haps:
     m = Mock(spec=Haps)
     m.reference = Mock() if with_reference else None
     m.to_kind = Mock(return_value=m)  # to_kind returns same mock for routing tests
+    m.deferred_requested = False  # eager build (no WindowPayload)
+    m.hap_deferred = False  # eager haplotypes (no HapPayload)
     return m
 
 
@@ -35,7 +38,7 @@ def _ref_mock() -> Ref:
 
 def _tracks_mock() -> Tracks:
     m = Mock(spec=Tracks)
-    m.active_tracks = ["dummy_track"]  # non-None signals "active"
+    m.active_tracks = {"dummy_track": TrackType.SAMPLE}  # non-None signals "active"
     m.kind = RaggedTracks  # real type so issubclass(t.kind, RaggedIntervals) works
     return m
 

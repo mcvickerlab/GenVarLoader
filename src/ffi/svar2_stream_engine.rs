@@ -638,6 +638,9 @@ mod tests {
                 // One shard reader: this fixture is a handful of records on a single
                 // contig, so sharding it would only add threads, never work.
                 reader_workers: 1,
+                overshard: 1,
+                contig_records: None,
+                pending_budget_bytes: u64::MAX,
                 regions: Vec::new(),
                 overlap: OverlapMode::Pos,
             },
@@ -650,7 +653,10 @@ mod tests {
             4096, // long_allele_capacity
             false,
             CheckRef::Error,
-            1,     // processing_threads
+            1, // processing_threads
+            genoray_core::tuning::TuningIn::default()
+                .resolve(1, 1)
+                .with_merge_threads(1),
             false, // signatures
             &[],   // fields
             // Progress/telemetry sink: a test fixture has no consumer for the events,

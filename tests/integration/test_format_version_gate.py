@@ -35,12 +35,12 @@ def test_none_version_raises_migrate_hint(track_dataset_path, reference, tmp_pat
 
 
 def test_future_major_raises_upgrade_hint(track_dataset_path, reference):
-    _set_version(track_dataset_path, "3.0.0")
+    _set_version(track_dataset_path, "4.0.0")
     with pytest.raises(ValueError, match="[Uu]pgrade"):
         gvl.Dataset.open(track_dataset_path, reference=reference)
 
 
 def test_current_major_opens(track_dataset_path, reference):
-    # written fresh at 2.0.0 by the fixture
+    # written fresh at the current format version by the fixture
     ds = gvl.Dataset.open(track_dataset_path, reference=reference)
     assert ds is not None

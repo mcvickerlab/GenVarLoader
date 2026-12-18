@@ -427,15 +427,9 @@ def interleaved_sample_track_shards(tmp_path_factory, concat_case) -> list[Path]
 
 
 def _read_track(p: Path, name: str):
-    import numpy as np
+    from genvarloader._dataset._track_codec import load_track_arrays
 
-    d = p / "intervals" / name
-    return (
-        np.fromfile(d / "offsets.npy", dtype=np.int64),
-        np.fromfile(d / "starts.npy", dtype=np.int32),
-        np.fromfile(d / "ends.npy", dtype=np.int32),
-        np.fromfile(d / "values.npy", dtype=np.float32),
-    )
+    return load_track_arrays(p / "intervals" / name)
 
 
 def test_concat_samples_track_interleaved_self_consistent(
@@ -590,15 +584,9 @@ def _make_annot_df(bed, offset: float = 0.0):
 
 
 def _read_annot(p: Path, name: str):
-    import numpy as np
+    from genvarloader._dataset._track_codec import load_track_arrays
 
-    d = p / "annot_intervals" / name
-    return (
-        np.fromfile(d / "offsets.npy", dtype=np.int64),
-        np.fromfile(d / "starts.npy", dtype=np.int32),
-        np.fromfile(d / "ends.npy", dtype=np.int32),
-        np.fromfile(d / "values.npy", dtype=np.float32),
-    )
+    return load_track_arrays(p / "annot_intervals" / name)
 
 
 def _ds_of_sorted_from_output(out: Path, part_lens: list[int]) -> list[int]:

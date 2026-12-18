@@ -1,6 +1,6 @@
 [project]
 name = "genvarloader"
-version = "0.42.1"
+version = "0.44.0"
 description = "Pipeline for efficient genomic data processing."
 authors = [
     { name = "David Laub", email = "dlaub@ucsd.edu" },
@@ -10,13 +10,18 @@ readme = "README.md"
 license = { file = "LICENSE.txt" }
 requires-python = ">=3.10,<3.14" # >= 3.14 blocked by pyarrow/genoray
 dependencies = [
-    "seqpro>=0.22",
-    # >=3.4.0 carries SparseVar2._find_ranges_chunked, the memory-bounded chunked
-    # range API _write_from_svar2 consumes to avoid materializing a whole
-    # contig's ranges at once (gvl#333). 4.x is supported: its breaking changes
-    # (SparseVar2.from_vcf(tune=) removal, from_vcf_list(max_mem=) semantics)
-    # are on APIs GVL never calls.
-    "genoray>=3.4.0,<5",
+    "seqpro>=0.23",
+    # >=5 carries SparseVar2._find_ranges_chunked_sparse, the sparse chunked
+    # range API _write_from_svar2 consumes (gvl#405), and the keyword-only,
+    # struct-grouped _core pipeline entry points the test fixtures call
+    # (d-laub/genoray#153, #200). 5.0.0's breaking changes -- the GENORAY_*
+    # environment variables, SparseVar2.from_vcf(reader_workers=) and
+    # resolve_log_level -- are all on APIs GVL never calls. 6.0.0's only
+    # breaking change drops the dense find_ranges_chunk path GVL no longer
+    # uses; >=6.0.1 is the first genoray that allows seqpro 0.23. 6.2.0 adds
+    # SparseVar3 (+ site-id batch query) and fixes SVAR1 batch range lookup
+    # when >16 regions on a contig share a first variant (d-laub/genoray#233).
+    "genoray>=6.2.0,<7",
     "numpy",
     "loguru",
     "natsort",
@@ -43,6 +48,8 @@ dependencies = [
 cli = ["genvarloader-cli>=0.1.0"]
 tbb = ['tbb']
 pyomp = ['pyomp']
+gpu = ["torch>=2", "triton>=3"]
+figwig = ["figwig>=0.3.2,<0.4"]
 
 [project.urls]
 source = "https://github.com/mcvickerlab/GenVarLoader"

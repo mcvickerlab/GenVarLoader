@@ -230,6 +230,7 @@ pub fn windows_tok_bufs(
             reference,
             contig_ref_offsets,
             pad_char,
+            /* hap_flanks */ false,
         )
         .tok_bufs
         .into_iter()
@@ -252,6 +253,7 @@ pub fn windows_tok_bufs(
             reference,
             contig_ref_offsets,
             pad_char,
+            /* hap_flanks */ false,
         )
         .tok_bufs
         .into_iter()

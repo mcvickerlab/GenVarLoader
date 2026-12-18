@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copyreg
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -18,6 +19,32 @@ from typing_extensions import Self, assert_never
 
 from .._types import Idx, StrIdx
 from .._utils import idx_like_to_array, is_dtype, lengths_to_offsets
+
+
+def _rebuild_hash_table(
+    max: int, dtype: np.dtype, almost_full: Any, keys: NDArray
+) -> HashTable:
+    """Unpickle a :class:`hirola.HashTable`: re-add its keys in insertion order."""
+    table = HashTable(max, dtype, almost_full=almost_full)
+    table.add(keys)
+    return table
+
+
+def _reduce_hash_table(table: HashTable):
+    # hirola tables hold ctypes pointers, so they cannot be pickled as-is. Every
+    # dataset holds some (the indexer's name maps, the reference's contig
+    # normalizer), and a spawned DataLoader worker receives a pickled dataset.
+    # A table's indices are its keys' insertion order, so re-adding the keys
+    # rebuilds an identical table.
+    return (
+        _rebuild_hash_table,
+        (table.max, table.dtype, table.almost_full, np.array(table.keys)),
+    )
+
+
+# TODO: drop this registration once hirola (or genoray) HashTable pickles
+# natively upstream.
+copyreg.pickle(HashTable, _reduce_hash_table)
 
 
 def _global_input_idxs_to_subset_positions(

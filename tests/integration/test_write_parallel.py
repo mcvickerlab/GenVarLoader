@@ -69,19 +69,10 @@ def _load_intervals(ds_path: Path, subdir: str, name: str) -> dict[str, np.ndarr
     the parallel and sequential write paths are verified to be byte-identical
     across every SoA file.
     """
-    track_dir = ds_path / subdir / name
-    return {
-        "starts": np.array(
-            np.memmap(track_dir / "starts.npy", dtype=np.int32, mode="r")
-        ),
-        "ends": np.array(np.memmap(track_dir / "ends.npy", dtype=np.int32, mode="r")),
-        "values": np.array(
-            np.memmap(track_dir / "values.npy", dtype=np.float32, mode="r")
-        ),
-        "offsets": np.array(
-            np.memmap(track_dir / "offsets.npy", dtype=np.int64, mode="r")
-        ),
-    }
+    from genvarloader._dataset._track_codec import load_track_arrays
+
+    offsets, starts, ends, values = load_track_arrays(ds_path / subdir / name)
+    return {"starts": starts, "ends": ends, "values": values, "offsets": offsets}
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,7 @@
-"""In-place, streaming, idempotent migration of a 1.x AoS dataset to 2.0 SoA.
+"""In-place, streaming, idempotent migration of track intervals to format 3.
+
+A 1.x AoS dataset is first converted to the 2.0 SoA arrays as below, then every
+track (2.0 or freshly converted) is re-encoded with :func:`encode_track_dir`.
 
 Per track under ``intervals/<track>/`` and ``annot_intervals/<track>/``:
 stream ``intervals.npy`` (INTERVAL_DTYPE) in record chunks into three contiguous
@@ -22,6 +25,7 @@ from loguru import logger
 from pydantic_extra_types.semantic_version import SemanticVersion
 
 from .._ragged import INTERVAL_DTYPE
+from ._track_codec import encode_track_dir, is_encoded
 from ._write import DATASET_FORMAT_VERSION
 
 _CHUNK = 1_000_000  # records per streamed block
@@ -63,11 +67,15 @@ def _migrate_track(track_dir: Path) -> None:
 
 
 def migrate(path: str | Path) -> None:
-    """Migrate a GVL dataset's track intervals from format 1.x (array-of-structs) to format 2.0 (struct-of-arrays), in place.
+    """Migrate a GVL dataset's track intervals to the current format, in place.
+
+    Format 1.x (array-of-structs) is converted to struct-of-arrays, and every
+    track is then re-encoded in the compact format-3 layout. Format 2 datasets
+    open without migrating; migrating them only shrinks their tracks.
 
     Streaming and crash-safe: peak extra disk is one track's interval store.
     Genotypes, regions, and reference are untouched. Idempotent — a no-op (with
-    leftover-AoS cleanup) on a dataset that is already 2.0.
+    leftover cleanup) on a dataset that is already current.
 
     Args:
         path: Path to the GVL dataset directory.
@@ -78,23 +86,25 @@ def migrate(path: str | Path) -> None:
         raise FileNotFoundError(f"No metadata.json at {meta_path}")
     raw = json.loads(meta_path.read_text())
     fv = raw.get("format_version")
-    already_v2 = (
-        fv is not None
-        and SemanticVersion.parse(fv).major >= DATASET_FORMAT_VERSION.major
-    )
+    major = SemanticVersion.parse(fv).major if fv is not None else None
     track_dirs = list(_track_dirs(path))
 
-    if already_v2:
-        # Idempotent cleanup: remove leftover AoS from an interrupted delete.
+    if major is not None and major >= DATASET_FORMAT_VERSION.major:
+        # Idempotent cleanup: leftovers from an interrupted migration.
         for d in track_dirs:
             aos = d / "intervals.npy"
-            if aos.exists() and (d / "starts.npy").exists():
+            if aos.exists() and ((d / "starts.npy").exists() or is_encoded(d)):
                 aos.unlink()
+            encode_track_dir(d)
         return
 
-    # 1. Convert every track to SoA (AoS left in place).
+    # 1. Convert every 1.x track to SoA (AoS left in place), then encode it.
+    #    Readers of the old format never see an encoded track: metadata is
+    #    bumped only after every track is converted.
     for d in track_dirs:
-        _migrate_track(d)
+        if major is None or major < 2:
+            _migrate_track(d)
+        encode_track_dir(d)
 
     # 2. Durably bump metadata LAST (atomic replace).
     raw["format_version"] = str(DATASET_FORMAT_VERSION)

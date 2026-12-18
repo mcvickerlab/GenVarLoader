@@ -72,6 +72,7 @@ def test_variants_getitem_parity_and_kernels_invoked(phased_svar_gvl, reference)
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.filterwarnings("ignore:min_af/max_af are deprecated:DeprecationWarning")
 def test_variants_af_filter_parity(phased_svar_gvl, reference):
     """Same parity check with a mild AF filter to exercise compact_keep_i32.
 

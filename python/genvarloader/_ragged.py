@@ -10,10 +10,10 @@ from phantom import Phantom
 import seqpro.rag as spr
 from seqpro.rag import Ragged, is_rag_dtype
 from seqpro.rag import RDTYPE_co as RDTYPE
-from seqpro.rag import reverse_complement as _sp_reverse_complement
-from .genvarloader import ragged_to_padded
+from .genvarloader import ragged_reverse_complement, ragged_to_padded
 
 from ._flat import _Flat
+from ._threads import should_parallelize
 from ._torch import TORCH_AVAILABLE
 from ._types import AnnotatedHaps
 
@@ -306,7 +306,14 @@ def to_padded(rag: Ragged[RDTYPE], pad_value: Any) -> NDArray[RDTYPE]:
     if n_rows and out_len:
         data_u1 = np.ascontiguousarray(rag_data).reshape(-1).view(np.uint8)
         out_u1 = out.reshape(-1).view(np.uint8)
-        ragged_to_padded(data_u1, offsets, out_u1, dtype.itemsize, out_len)
+        ragged_to_padded(
+            data_u1,
+            offsets,
+            out_u1,
+            dtype.itemsize,
+            out_len,
+            parallel=should_parallelize(out_u1.nbytes),
+        )
 
     leading = rag.shape[:rag_dim]
     if leading:
@@ -347,4 +354,22 @@ def reverse_complement_masked(
                 "which is not an integer multiple."
             )
         mask = np.repeat(mask, inner_factor)
-    return _sp_reverse_complement(rag, _COMP, mask=mask, copy=False)
+    if not is_rag_dtype(rag, np.bytes_):
+        raise ValueError("reverse_complement requires an S1 (bytes) Ragged array.")
+    rag_dim = rag.rag_dim
+    if any(d is not None for d in rag.shape[rag_dim + 1 :]):
+        raise ValueError(
+            "reverse_complement requires the ragged axis to be last, "
+            f"got shape {rag.shape}."
+        )
+    if not rag.is_contiguous:
+        rag = spr.to_packed(rag)
+    # Same seqpro-core kernel as seqpro.rag.reverse_complement, but through GVL's
+    # bridge so it honours should_parallelize: seqpro's own entry point always
+    # uses rayon's global pool, which hangs in a forked DataLoader worker.
+    offsets = np.ascontiguousarray(rag.offsets, dtype=np.int64)
+    u1 = np.ascontiguousarray(rag.data).view(np.uint8)
+    ragged_reverse_complement(
+        u1, offsets, _COMP, mask, parallel=should_parallelize(u1.nbytes)
+    )
+    return Ragged.from_offsets(u1.view("S1"), rag.shape, offsets)

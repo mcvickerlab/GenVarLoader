@@ -649,6 +649,7 @@ impl WindowFiller for PgenWindowFiller {
             /* skip_out_of_scope */ true,
             CheckRef::Exclude,
             &[],
+            /* track_missing */ false,
         )?;
 
         match asm.read_next_chunk(self.chunk_size, 0, None)? {
@@ -674,6 +675,7 @@ impl WindowFiller for PgenWindowFiller {
                     alt: Vec::new(),
                     alt_offsets: vec![0],
                     genos: BitGrid3::zeros(0, n_local_samples, PGEN_PLOIDY),
+                    missing: BitGrid3::zeros(0, 0, 0),
                     info_staged: Vec::new(),
                     format_staged: Vec::new(),
                     carriers: None,

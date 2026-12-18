@@ -99,6 +99,16 @@ pub fn apply_insertion_fill(
 ) {
     let track_len = track.len() as i64;
 
+    // An insertion past the painted track window has no reference signal to
+    // fill from (the window covers every stored interval): fill 0.0, the same
+    // no-data value as the kernel's trailing fill.
+    if v_rel_pos < 0 || v_rel_pos >= track_len {
+        for i in 0..writable_length {
+            out[out_idx + i] = 0.0;
+        }
+        return;
+    }
+
     if strategy_id == REPEAT_5P {
         // Numba comment: "unreachable from outer kernel (which short-circuits this
         // strategy before calling). Kept for completeness and direct-helper-call safety."
@@ -189,6 +199,16 @@ pub fn apply_insertion_fill(
     }
 }
 
+/// `track[i]`, or 0.0 (no data) outside the painted window.
+#[inline]
+fn track_at(track: ndarray::ArrayView1<f32>, i: i64) -> f32 {
+    if i >= 0 && (i as usize) < track.len() {
+        track[i as usize]
+    } else {
+        0.0
+    }
+}
+
 /// Shift and realign a single track to correspond to one haplotype, generic over the
 /// variant source.
 ///
@@ -221,7 +241,7 @@ pub fn apply_insertion_fill(
 /// - `strategy_id`: insertion-fill strategy
 /// - `base_seed`, `query`, `hap`: seed components for FlankSample strategy
 #[allow(clippy::too_many_arguments)]
-fn shift_and_realign_track_core(
+pub(crate) fn shift_and_realign_track_core(
     n_variants: usize,
     provide: impl Fn(usize) -> (i64, i64), // (v_start_abs, v_diff)
     shift: i64,
@@ -320,8 +340,10 @@ fn shift_and_realign_track_core(
             break;
         }
         // Numba: out[out_idx:out_idx+track_len] = track[track_idx:track_idx+track_len]
+        // Reads past the painted window (a fixed-length output that walks past
+        // every stored interval) are 0.0, as in the trailing fill.
         for i in 0..track_len as usize {
-            out[out_idx as usize + i] = track[track_idx as usize + i];
+            out[out_idx as usize + i] = track_at(track, track_idx + i as i64);
         }
         out_idx += track_len;
 
@@ -347,7 +369,7 @@ fn shift_and_realign_track_core(
         } else {
             // Numba: for i in range(writable_length): out[out_idx + i] = track[v_rel_pos]
             // Deletions AND Repeat5p insertions: repeat track[v_rel_pos]
-            let val = track[v_rel_pos as usize];
+            let val = track_at(track, v_rel_pos);
             for i in 0..writable_length {
                 out[out_idx as usize + i] = val;
             }
@@ -487,10 +509,12 @@ pub fn shift_and_realign_track_sparse(
 /// - `v_starts`: variant start positions
 /// - `ilens`: variant ilen differences
 /// - `tracks`: flat reference track buffer (f32), ragged by track_offsets
-/// - `track_offsets`: (n_q + 1,) offsets into tracks (one track per query)
+/// - `track_offsets`: (n_q + 1,) offsets into tracks (one track per query), or
+///   (n_q * ploidy + 1,) (one track per (query, hap) row) when `per_hap`
 /// - `params`: per-strategy parameter (f64), shape (1,)
 /// - `keep`, `keep_offsets`: optional keep mask + 1-D offsets
 /// - `strategy_id`, `base_seed`: insertion-fill strategy parameters
+/// - `per_hap`: row `k = query * ploidy + hap` reads track window `k` instead of `query`
 #[allow(clippy::too_many_arguments)]
 pub fn shift_and_realign_tracks_sparse(
     mut out: ndarray::ArrayViewMut1<f32>,
@@ -510,6 +534,7 @@ pub fn shift_and_realign_tracks_sparse(
     keep_offsets: Option<ndarray::ArrayView1<i64>>,
     strategy_id: i64,
     base_seed: u64,
+    per_hap: bool,
     parallel: bool,
 ) {
     // Numba: n_regions, ploidy = geno_offset_idx.shape
@@ -564,8 +589,11 @@ pub fn shift_and_realign_tracks_sparse(
                 let query = k / ploidy;
                 let hap = k % ploidy;
 
-                let t_s = track_offsets[query] as usize;
-                let t_e = track_offsets[query + 1] as usize;
+                // Track window: one per (query, hap) row when `per_hap`, else
+                // one per query shared by its haplotypes.
+                let t = if per_hap { k } else { query };
+                let t_s = track_offsets[t] as usize;
+                let t_e = track_offsets[t + 1] as usize;
                 let q_track = ndarray::ArrayView1::from(&tracks_flat[t_s..t_e]);
                 let q_start = regions[[query, 1]] as i64;
                 let o_idx = geno_offset_idx[[query, hap]] as usize;
@@ -603,13 +631,6 @@ pub fn shift_and_realign_tracks_sparse(
     } else {
         // Serial path: Numba: for query in nb.prange(n_regions):  (serial equivalent)
         for query in 0..n_regions {
-            // Numba: t_s, t_e = track_offsets[query], track_offsets[query + 1]
-            let t_s = track_offsets[query] as usize;
-            let t_e = track_offsets[query + 1] as usize;
-            // Numba: q_track = tracks[t_s:t_e]
-            // ArrayView1::from(&slice) is cheaper than tracks.slice(s![..]) — no do_slice call.
-            let q_track = ndarray::ArrayView1::from(&tracks_flat[t_s..t_e]);
-
             // Numba: q_start = regions[query, 1]
             let q_start = regions[[query, 1]] as i64;
 
@@ -620,6 +641,16 @@ pub fn shift_and_realign_tracks_sparse(
 
                 // Numba: k_idx = query * ploidy + hap
                 let k_idx = query * ploidy + hap;
+
+                // Numba: t_s, t_e = track_offsets[query], track_offsets[query + 1]
+                // Track window: one per (query, hap) row when `per_hap`, else one
+                // per query shared by its haplotypes.
+                let t = if per_hap { k_idx } else { query };
+                let t_s = track_offsets[t] as usize;
+                let t_e = track_offsets[t + 1] as usize;
+                // Numba: q_track = tracks[t_s:t_e]
+                // ArrayView1::from(&slice) is cheaper than tracks.slice(s![..]) — no do_slice call.
+                let q_track = ndarray::ArrayView1::from(&tracks_flat[t_s..t_e]);
 
                 // Numba: if keep is not None and keep_offsets is not None:
                 //            qh_keep = keep[keep_offsets[k_idx]:keep_offsets[k_idx+1]]
@@ -690,7 +721,8 @@ pub fn shift_and_realign_tracks_sparse(
 ///   flat work index `k`
 /// - `lut_bytes` / `lut_off`: long-allele-bank bytes + CSR offsets, for `Lookup` keys
 /// - `tracks`: flat reference track buffer (f32), ragged by track_offsets
-/// - `track_offsets`: (n_q + 1,) offsets into tracks (one track per query)
+/// - `track_offsets`: (n_q + 1,) offsets into tracks (one track per query), or
+///   (n_q * ploidy + 1,) (one track per (query, hap) row) when `per_hap`
 /// - `params`: per-strategy parameter (f64), shape (1,)
 /// - `strategy_id`, `base_seed`: insertion-fill strategy parameters
 /// - `query_seed`: optional (n_q,) map from the LOCAL query index (`k / ploidy`)
@@ -700,6 +732,7 @@ pub fn shift_and_realign_tracks_sparse(
 ///   several kernel invocations (e.g. the SVAR2 read-bound path's per-contig-group
 ///   loop) MUST pass the group's global row indices so seed-dependent fills match
 ///   the single fused SVAR1 call. See GenVarLoader issue #267.
+/// - `per_hap`: row `k = query * ploidy + hap` reads track window `k` instead of `query`
 /// - `parallel`: if true, use rayon to process work items concurrently
 #[allow(clippy::too_many_arguments)]
 pub fn shift_and_realign_tracks_from_svar2(
@@ -723,6 +756,7 @@ pub fn shift_and_realign_tracks_from_svar2(
     strategy_id: i64,
     base_seed: u64,
     query_seed: Option<ndarray::ArrayView1<i64>>,
+    per_hap: bool,
     parallel: bool,
 ) {
     let ploidy = shifts.ncols();
@@ -756,8 +790,11 @@ pub fn shift_and_realign_tracks_from_svar2(
             None => query as u64,
         };
 
-        let t_s = track_offsets[query] as usize;
-        let t_e = track_offsets[query + 1] as usize;
+        // Track window: one per (query, hap) row when `per_hap`, else one per
+        // query shared by its haplotypes.
+        let t = if per_hap { k } else { query };
+        let t_s = track_offsets[t] as usize;
+        let t_e = track_offsets[t + 1] as usize;
         let q_track = ndarray::ArrayView1::from(&tracks_flat[t_s..t_e]);
         let q_start = regions[[query, 1]] as i64;
         let qh_shift = shifts[[query, hap]] as i64;
@@ -2248,6 +2285,7 @@ mod tests {
             keep_off_arr_opt.as_ref().map(|a| a.view()),
             strategy_id,
             base_seed,
+            false, // per_hap
             parallel,
         );
 
@@ -2558,10 +2596,258 @@ mod tests {
             params.view(),
             REPEAT_5P,
             0,
-            None, // query_seed: single call, local index is the global row
+            None,  // query_seed: single call, local index is the global row
+            false, // per_hap
             false, // serial
         );
 
         assert_eq!(out.as_slice().unwrap(), &[10.0f32, 20.0, 50.0, 0.0]);
+    }
+
+    // ------------------------------------------------------------------ //
+    // per_hap window index                                               //
+    // ------------------------------------------------------------------ //
+
+    /// Run `shift_and_realign_tracks_sparse` on one query, ploidy 2, no
+    /// variants, region [0, 4), out_offsets [0, 4, 8].
+    fn run_sparse_per_hap(
+        tracks: &[f32],
+        track_offsets: &[i64],
+        per_hap: bool,
+        parallel: bool,
+    ) -> Vec<f32> {
+        let regions = ndarray::arr2(&[[0i32, 0, 4]]);
+        let shifts = ndarray::arr2(&[[0i32, 0]]);
+        let geno_offset_idx = ndarray::arr2(&[[0i64, 1]]);
+        let geno_v_idxs = arr1::<i32>(&[]);
+        let o_starts = arr1(&[0i64, 0]);
+        let o_stops = arr1(&[0i64, 0]);
+        let v_starts = arr1::<i32>(&[]);
+        let ilens = arr1::<i32>(&[]);
+        let tracks = arr1(tracks);
+        let track_offsets = arr1(track_offsets);
+        let out_offsets = arr1(&[0i64, 4, 8]);
+        let params = arr1(&[0.0f64]);
+        let mut out = Array1::<f32>::zeros(8);
+        shift_and_realign_tracks_sparse(
+            out.view_mut(),
+            out_offsets.view(),
+            regions.view(),
+            shifts.view(),
+            geno_offset_idx.view(),
+            geno_v_idxs.view(),
+            o_starts.view(),
+            o_stops.view(),
+            v_starts.view(),
+            ilens.view(),
+            tracks.view(),
+            track_offsets.view(),
+            params.view(),
+            None,
+            None,
+            REPEAT_5P,
+            0,
+            per_hap,
+            parallel,
+        );
+        out.to_vec()
+    }
+
+    /// `per_hap` makes hap `p` of query `q` read track window `q * P + p`;
+    /// without it both haps share the query's window.
+    #[test]
+    fn per_hap_reads_own_window() {
+        let tracks = [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        for parallel in [false, true] {
+            assert_eq!(
+                run_sparse_per_hap(&tracks, &[0, 4, 8], true, parallel),
+                [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
+                "per_hap=true, parallel={parallel}"
+            );
+            assert_eq!(
+                run_sparse_per_hap(&tracks, &[0, 4], false, parallel),
+                [1.0f32, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
+                "per_hap=false, parallel={parallel}"
+            );
+        }
+    }
+
+    /// Four distinct windows, one per `(query, hap)` row of two queries at ploidy 2:
+    /// window `w` holds `10 * (w + 1) + [0, 1, 2, 3]`.
+    const FOUR_WINDOWS: [f32; 16] = [
+        10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0, 30.0, 31.0, 32.0, 33.0, 40.0, 41.0, 42.0,
+        43.0,
+    ];
+
+    /// `shift_and_realign_tracks_sparse` with `per_hap` on two queries, ploidy 2,
+    /// no variants, regions [0, 4), out_offsets [0, 4, 8, 12, 16].
+    fn run_sparse_two_queries_per_hap(parallel: bool) -> Vec<f32> {
+        let regions = ndarray::arr2(&[[0i32, 0, 4], [0, 0, 4]]);
+        let shifts = ndarray::arr2(&[[0i32, 0], [0, 0]]);
+        let geno_offset_idx = ndarray::arr2(&[[0i64, 1], [2, 3]]);
+        let geno_v_idxs = arr1::<i32>(&[]);
+        let o_starts = arr1(&[0i64, 0, 0, 0]);
+        let o_stops = arr1(&[0i64, 0, 0, 0]);
+        let v_starts = arr1::<i32>(&[]);
+        let ilens = arr1::<i32>(&[]);
+        let tracks = arr1(&FOUR_WINDOWS);
+        let track_offsets = arr1(&[0i64, 4, 8, 12, 16]);
+        let out_offsets = arr1(&[0i64, 4, 8, 12, 16]);
+        let params = arr1(&[0.0f64]);
+        let mut out = Array1::<f32>::zeros(16);
+        shift_and_realign_tracks_sparse(
+            out.view_mut(),
+            out_offsets.view(),
+            regions.view(),
+            shifts.view(),
+            geno_offset_idx.view(),
+            geno_v_idxs.view(),
+            o_starts.view(),
+            o_stops.view(),
+            v_starts.view(),
+            ilens.view(),
+            tracks.view(),
+            track_offsets.view(),
+            params.view(),
+            None,
+            None,
+            REPEAT_5P,
+            0,
+            true,
+            parallel,
+        );
+        out.to_vec()
+    }
+
+    /// Row `k = q * P + p` reads window `k`. A `t = hap` regression would give
+    /// windows 0, 1, 0, 1 and a hap-major layout (`t = p * n_q + q`) 0, 2, 1, 3.
+    #[test]
+    fn per_hap_two_queries_four_windows() {
+        for parallel in [false, true] {
+            assert_eq!(
+                run_sparse_two_queries_per_hap(parallel),
+                FOUR_WINDOWS,
+                "parallel={parallel}"
+            );
+        }
+    }
+
+    /// Run `shift_and_realign_tracks_from_svar2` on one query, ploidy 2, empty
+    /// var_key and dense channels, region [0, 4), out_offsets [0, 4, 8].
+    fn run_svar2_per_hap(
+        tracks: &[f32],
+        track_offsets: &[i64],
+        per_hap: bool,
+        parallel: bool,
+    ) -> Vec<f32> {
+        let regions = ndarray::arr2(&[[0i32, 0, 4]]);
+        let shifts = ndarray::arr2(&[[0i32, 0]]);
+        let vk_pos = arr1::<i32>(&[]);
+        let vk_key = arr1::<i32>(&[]);
+        let vk_off = arr1(&[0i64, 0, 0]);
+        let dense_pos = arr1::<i32>(&[]);
+        let dense_key = arr1::<i32>(&[]);
+        let dense_range = ndarray::arr2(&[[0i32, 0]]);
+        let dense_present = arr1::<u8>(&[]);
+        let dense_present_off = arr1(&[0i64, 0, 0]);
+        let lut_bytes = arr1::<u8>(&[]);
+        let lut_off = arr1(&[0i64]);
+        let tracks = arr1(tracks);
+        let track_offsets = arr1(track_offsets);
+        let out_offsets = arr1(&[0i64, 4, 8]);
+        let params = arr1(&[0.0f64]);
+        let mut out = Array1::<f32>::zeros(8);
+        shift_and_realign_tracks_from_svar2(
+            out.view_mut(),
+            out_offsets.view(),
+            regions.view(),
+            shifts.view(),
+            vk_pos.view(),
+            vk_key.view(),
+            vk_off.view(),
+            dense_pos.view(),
+            dense_key.view(),
+            dense_range.view(),
+            dense_present.view(),
+            dense_present_off.view(),
+            lut_bytes.view(),
+            lut_off.view(),
+            tracks.view(),
+            track_offsets.view(),
+            params.view(),
+            REPEAT_5P,
+            0,
+            None,
+            per_hap,
+            parallel,
+        );
+        out.to_vec()
+    }
+
+    /// SVAR2 counterpart of [`per_hap_reads_own_window`].
+    #[test]
+    fn per_hap_reads_own_window_svar2() {
+        let tracks = [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        for parallel in [false, true] {
+            assert_eq!(
+                run_svar2_per_hap(&tracks, &[0, 4, 8], true, parallel),
+                [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
+                "per_hap=true, parallel={parallel}"
+            );
+            assert_eq!(
+                run_svar2_per_hap(&tracks, &[0, 4], false, parallel),
+                [1.0f32, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
+                "per_hap=false, parallel={parallel}"
+            );
+        }
+    }
+
+    /// SVAR2 counterpart of [`per_hap_two_queries_four_windows`].
+    #[test]
+    fn per_hap_two_queries_four_windows_svar2() {
+        for parallel in [false, true] {
+            let regions = ndarray::arr2(&[[0i32, 0, 4], [0, 0, 4]]);
+            let shifts = ndarray::arr2(&[[0i32, 0], [0, 0]]);
+            let vk_pos = arr1::<i32>(&[]);
+            let vk_key = arr1::<i32>(&[]);
+            let vk_off = arr1(&[0i64, 0, 0, 0, 0]);
+            let dense_pos = arr1::<i32>(&[]);
+            let dense_key = arr1::<i32>(&[]);
+            let dense_range = ndarray::arr2(&[[0i32, 0], [0, 0]]);
+            let dense_present = arr1::<u8>(&[]);
+            let dense_present_off = arr1(&[0i64, 0, 0, 0, 0]);
+            let lut_bytes = arr1::<u8>(&[]);
+            let lut_off = arr1(&[0i64]);
+            let tracks = arr1(&FOUR_WINDOWS);
+            let track_offsets = arr1(&[0i64, 4, 8, 12, 16]);
+            let out_offsets = arr1(&[0i64, 4, 8, 12, 16]);
+            let params = arr1(&[0.0f64]);
+            let mut out = Array1::<f32>::zeros(16);
+            shift_and_realign_tracks_from_svar2(
+                out.view_mut(),
+                out_offsets.view(),
+                regions.view(),
+                shifts.view(),
+                vk_pos.view(),
+                vk_key.view(),
+                vk_off.view(),
+                dense_pos.view(),
+                dense_key.view(),
+                dense_range.view(),
+                dense_present.view(),
+                dense_present_off.view(),
+                lut_bytes.view(),
+                lut_off.view(),
+                tracks.view(),
+                track_offsets.view(),
+                params.view(),
+                REPEAT_5P,
+                0,
+                None,
+                true,
+                parallel,
+            );
+            assert_eq!(out.to_vec(), FOUR_WINDOWS, "parallel={parallel}");
+        }
     }
 }

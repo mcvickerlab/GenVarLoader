@@ -423,7 +423,7 @@ def write_chunk(
     from ._dataset._rag_variants import RaggedVariants
     from ._ragged import RaggedAnnotatedHaps
     from ._flat import _Flat, _FlatAnnotatedHaps
-    from ._dataset._flat_variants import _FlatVariants, _FlatVariantWindows
+    from ._dataset._flat_variants import _FlatVariants, FlatVariantWindows
 
     if len(arrays) > 255:
         raise ValueError("at most 255 arrays per chunk")
@@ -433,7 +433,7 @@ def write_chunk(
 
     for a in arrays:
         try:
-            if isinstance(a, _FlatVariantWindows):
+            if isinstance(a, FlatVariantWindows):
                 desc, cursor = _write_flat_variant_windows(buf, a, cursor)
             elif isinstance(a, _FlatVariants):
                 desc, cursor = _write_flat_variants(buf, a, cursor)
@@ -880,7 +880,7 @@ def _write_flat_variants(buf: memoryview, fv, cursor: int) -> tuple[dict, int]:
 
 
 def _write_flat_variant_windows(buf: memoryview, fvw, cursor: int) -> tuple[dict, int]:
-    """Write a _FlatVariantWindows into buf as a kind=4 block.
+    """Write a FlatVariantWindows into buf as a kind=4 block.
 
     Reuses the kind=2 FieldDescriptor format: window slots (``ref_window``,
     ``alt_window``, ``ref``, ``alt``) serialize like kind=2 allele fields
@@ -889,7 +889,7 @@ def _write_flat_variant_windows(buf: memoryview, fvw, cursor: int) -> tuple[dict
 
     Args:
         buf: The memoryview of the shared-memory slot.
-        fvw: The _FlatVariantWindows to serialize.
+        fvw: The FlatVariantWindows to serialize.
         cursor: Byte offset at which to begin writing the payload.
 
     Returns:
@@ -1083,10 +1083,10 @@ def _read_flat_variants(buf: memoryview, d: dict, copy: bool = True):
 
 
 def _read_flat_variant_windows(buf: memoryview, d: dict, copy: bool = True):
-    """Reconstruct a _FlatVariantWindows from a kind=4 descriptor.
+    """Reconstruct a FlatVariantWindows from a kind=4 descriptor.
 
     Partitions the field descriptors by name: names in ``_WINDOW_FIELD_NAMES``
-    (``ref_window``, ``alt_window``, ``ref``, ``alt``) become ``_FlatWindow``
+    (``ref_window``, ``alt_window``, ``ref``, ``alt``) become ``FlatWindow``
     slots (two-level offsets); the rest become scalar ``_Flat`` fields.
 
     Args:
@@ -1095,12 +1095,12 @@ def _read_flat_variant_windows(buf: memoryview, d: dict, copy: bool = True):
         copy: If True, returned arrays own their data instead of viewing buf.
 
     Returns:
-        The reconstructed _FlatVariantWindows.
+        The reconstructed FlatVariantWindows.
     """
     from ._flat import _Flat
     from ._dataset._flat_variants import (
-        _FlatWindow,
-        _FlatVariantWindows,
+        FlatWindow,
+        FlatVariantWindows,
         _WINDOW_FIELD_NAMES,
     )
 
@@ -1124,10 +1124,10 @@ def _read_flat_variant_windows(buf: memoryview, d: dict, copy: bool = True):
             seq_off = np.frombuffer(buf, np.int64, n_inner, fd["inner_offsets_offset"])
             if copy:
                 seq_off = seq_off.copy()
-            windows[name] = _FlatWindow(leaf, seq_off, var_off, (b, rs, None, None))
+            windows[name] = FlatWindow(leaf, seq_off, var_off, (b, rs, None, None))
         else:
             fields[name] = _Flat(leaf, var_off, (b, rs, None))
-    return _FlatVariantWindows(fields, **windows)
+    return FlatVariantWindows(fields, **windows)
 
 
 def _read_flat_annotated(buf: memoryview, d: dict, copy: bool = True):
@@ -1164,13 +1164,13 @@ def read_chunk(
         flat: If True, kinds 1/2/3 reconstruct ``_Flat`` / ``_FlatVariants`` /
             ``_FlatAnnotatedHaps`` instead of the eagerly-materialized types
             (``Ragged`` / ``RaggedVariants`` / ``RaggedAnnotatedHaps``). Kind=4
-            (``_FlatVariantWindows``) has no eagerly-materialized counterpart, so
+            (``FlatVariantWindows``) has no eagerly-materialized counterpart, so
             it always reconstructs flat regardless of this flag.
 
     Returns:
         (n_instances, [arrays...]) where arrays may be np.ndarray,
         seqpro.rag.Ragged, RaggedVariants, _Flat, _FlatVariants,
-        _FlatAnnotatedHaps, or _FlatVariantWindows depending on the ``flat``
+        _FlatAnnotatedHaps, or FlatVariantWindows depending on the ``flat``
         flag and the array's kind.
     """
     n_inst, payload_bytes, n_arrays = _PREAMBLE.unpack_from(buf, 0)

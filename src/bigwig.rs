@@ -20,9 +20,57 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// Decoded intervals for one region across all samples: per-sample Vec<Value>.
+/// Decoded intervals for one cluster across all samples: per-sample Vec<Value>.
 type RegionDecoded = Vec<Vec<Value>>;
 
+/// Max span (bp) of a cluster of overlapping regions that share one query.
+/// Larger clusters share more but hold more intervals in memory at once.
+const CLUSTER_SPAN: i64 = 1 << 20;
+
+/// Overlapping regions on one contig, queried once per sample.
+struct Cluster {
+    contig: String,
+    start: i64,
+    end: i64,
+    /// Region indices, sorted by start.
+    regions: Vec<usize>,
+}
+
+/// Group regions into clusters: regions (sorted by contig, start) join the
+/// current cluster while they overlap it and the cluster span stays within
+/// [`CLUSTER_SPAN`] (a single longer region is its own cluster).
+fn cluster_regions(contigs: &[String], starts: &[i32], ends: &[i32]) -> Vec<Cluster> {
+    let mut order: Vec<usize> = (0..starts.len()).collect();
+    order.sort_by(|&a, &b| contigs[a].cmp(&contigs[b]).then(starts[a].cmp(&starts[b])));
+    let mut clusters: Vec<Cluster> = Vec::new();
+    for r in order {
+        let (s, e) = (starts[r] as i64, ends[r] as i64);
+        if let Some(c) = clusters.last_mut() {
+            if c.contig == contigs[r] && s < c.end && e.max(c.end) - c.start <= CLUSTER_SPAN {
+                c.end = c.end.max(e);
+                c.regions.push(r);
+                continue;
+            }
+        }
+        clusters.push(Cluster {
+            contig: contigs[r].clone(),
+            start: s,
+            end: e,
+            regions: vec![r],
+        });
+    }
+    clusters
+}
+
+/// Write a BigWig track as shared interval streams (dataset format 3).
+///
+/// Each cluster of overlapping regions is queried once per sample; the
+/// coalesced intervals are appended to `starts/ends/values.npy` and every
+/// `(region, sample)` row is a `[lo, hi)` slice of that stream, recorded in
+/// `rows.npy` (i64 `(n_rows, 2)`, row = region * n_samples + sample).
+/// `bounds.npy` (i32 `(n_regions, 2)`) holds each region's `[start, end)`;
+/// readers clip a row's intervals to it, which reproduces exactly what a
+/// per-region query would have returned.
 pub fn write_track(
     paths: &[PathBuf],
     contigs: &[String],
@@ -36,27 +84,21 @@ pub fn write_track(
     let n_samples = paths.len();
     let starts = starts.as_slice().expect("starts contiguous");
     let ends = ends.as_slice().expect("ends contiguous");
+    let clusters = cluster_regions(contigs, starts, ends);
 
     let mut starts_writer = BufWriter::new(File::create(out_dir.join("starts.npy"))?);
     let mut ends_writer = BufWriter::new(File::create(out_dir.join("ends.npy"))?);
     let mut values_writer = BufWriter::new(File::create(out_dir.join("values.npy"))?);
-    // offsets accumulated in memory; region-major, sample-minor; final total appended.
-    let mut offsets: Vec<i64> = Vec::with_capacity(n_regions * n_samples + 1);
-    offsets.push(0);
+    let mut rows: Vec<[i64; 2]> = vec![[0, 0]; n_regions * n_samples];
     let mut acc: i64 = 0;
 
-    let mut batch_start = 0usize;
-    while batch_start < n_regions {
-        let batch_end = (batch_start + REGION_BATCH).min(n_regions);
-        let batch: Vec<usize> = (batch_start..batch_end).collect();
-
-        // Parallel decode each region (all samples), preserving order via collect.
+    for batch in clusters.chunks(REGION_BATCH) {
+        // Parallel decode each cluster (all samples), preserving order via collect.
         let decoded: Vec<Result<RegionDecoded>> = batch
             .par_iter()
-            .map(|&r| {
+            .map(|c| {
                 READERS.with(|cell| {
                     let mut readers = cell.borrow_mut();
-                    let contig = &contigs[r];
                     let mut per_sample: RegionDecoded = Vec::with_capacity(n_samples);
                     for path in paths.iter() {
                         let bw = match readers.entry(path.clone()) {
@@ -67,34 +109,38 @@ pub fn write_track(
                                 e.insert(reader)
                             }
                         };
+                        let contig = &c.contig;
                         let (max_len, name) = bw
                             .chroms()
                             .iter()
-                            .filter_map(|c| {
-                                if &c.name == contig || c.name == format!("chr{contig}") {
-                                    Some((c.length, c.name.clone()))
+                            .filter_map(|ch| {
+                                if &ch.name == contig || ch.name == format!("chr{contig}") {
+                                    Some((ch.length, ch.name.clone()))
                                 } else {
                                     None
                                 }
                             })
                             .exactly_one()
                             .map_err(|_| anyhow::anyhow!("Contig {:?} not found or multiple contigs match in {}", contig, path.display()))?;
-                        let r_start = starts[r].max(0) as u32;
-                        let r_end = (ends[r] as u32).min(max_len);
-                        let vals: Vec<Value> = bw
-                            .get_interval(name.as_str(), r_start, r_end)
-                            .with_context(|| format!("Error reading intervals for contig {:?} in {}", contig, path.display()))?
-                            .into_iter()
-                            .map(|v| v.with_context(|| "Error reading interval value"))
-                            .collect::<Result<Vec<_>>>()?;
-                        per_sample.push(vals);
+                        let q_start = c.start.max(0) as u32;
+                        let q_end = c.end.clamp(0, max_len as i64) as u32;
+                        let vals: Vec<Value> = if q_start < q_end {
+                            bw.get_interval(name.as_str(), q_start, q_end)
+                                .with_context(|| format!("Error reading intervals for contig {:?} in {}", contig, path.display()))?
+                                .into_iter()
+                                .map(|v| v.with_context(|| "Error reading interval value"))
+                                .collect::<Result<Vec<_>>>()?
+                        } else {
+                            Vec::new()
+                        };
+                        per_sample.push(coalesce_values(vals));
                     }
-                    let region_bytes: usize =
+                    let cluster_bytes: usize =
                         per_sample.iter().map(|v| v.len()).sum::<usize>() * 12;
-                    if region_bytes > max_mem {
+                    if cluster_bytes > max_mem {
                         anyhow::bail!(
                             "Memory usage per region exceeds max_mem ({} > {}).",
-                            region_bytes,
+                            cluster_bytes,
                             max_mem
                         );
                     }
@@ -103,30 +149,61 @@ pub fn write_track(
             })
             .collect();
 
-        for region in decoded {
-            let per_sample = region?;
-            for sample_vals in per_sample {
-                for v in sample_vals {
+        for (c, per_sample) in batch.iter().zip(decoded) {
+            for (s, sample_vals) in per_sample?.into_iter().enumerate() {
+                let base = acc;
+                for v in &sample_vals {
                     starts_writer.write_all(&(v.start as i32).to_le_bytes())?;
                     ends_writer.write_all(&(v.end as i32).to_le_bytes())?;
                     values_writer.write_all(&v.value.to_le_bytes())?;
-                    acc += 1;
                 }
-                offsets.push(acc);
+                acc += sample_vals.len() as i64;
+                // Intervals are sorted and non-overlapping, so both ends are
+                // monotone and binary-searchable.
+                for &r in &c.regions {
+                    let (r_start, r_end) = (starts[r].max(0) as u32, ends[r].max(0) as u32);
+                    let lo = sample_vals.partition_point(|v| v.end <= r_start);
+                    let hi = sample_vals.partition_point(|v| v.start < r_end).max(lo);
+                    rows[r * n_samples + s] = [base + lo as i64, base + hi as i64];
+                }
             }
         }
-        batch_start = batch_end;
     }
     starts_writer.flush()?;
     ends_writer.flush()?;
     values_writer.flush()?;
 
-    let mut off_writer = BufWriter::new(File::create(out_dir.join("offsets.npy"))?);
-    for o in &offsets {
-        off_writer.write_all(&o.to_le_bytes())?;
+    let mut rows_writer = BufWriter::new(File::create(out_dir.join("rows.npy"))?);
+    for [lo, hi] in &rows {
+        rows_writer.write_all(&lo.to_le_bytes())?;
+        rows_writer.write_all(&hi.to_le_bytes())?;
     }
-    off_writer.flush()?;
+    rows_writer.flush()?;
+    let mut bounds_writer = BufWriter::new(File::create(out_dir.join("bounds.npy"))?);
+    for r in 0..n_regions {
+        bounds_writer.write_all(&starts[r].to_le_bytes())?;
+        bounds_writer.write_all(&ends[r].to_le_bytes())?;
+    }
+    bounds_writer.flush()?;
     Ok(())
+}
+
+/// Merge runs of touching intervals with bitwise-equal values (`[a, b) = v`
+/// followed by `[b, c) = v` becomes `[a, c) = v`).
+///
+/// Painting the result writes exactly the bases and values the input does, so
+/// every reader is unaffected; it only shrinks what is stored. BigWigs often
+/// store one interval per base even where the signal is a long run.
+pub fn coalesce_values(mut vals: Vec<Value>) -> Vec<Value> {
+    vals.dedup_by(|cur, prev| {
+        if cur.start == prev.end && cur.value.to_bits() == prev.value.to_bits() {
+            prev.end = cur.end;
+            true
+        } else {
+            false
+        }
+    });
+    vals
 }
 
 pub fn count_intervals(
@@ -320,26 +397,35 @@ mod tests {
         }
         .unwrap();
 
-        // Expected SoA bytes: separate i32 starts, i32 ends, f32 values.
-        let mut exp_starts = Vec::new();
-        let mut exp_ends = Vec::new();
-        let mut exp_values = Vec::new();
-        for i in 0..vals.len() {
-            exp_starts.extend_from_slice(&(coords[[i, 0]] as i32).to_le_bytes());
-            exp_ends.extend_from_slice(&(coords[[i, 1]] as i32).to_le_bytes());
-            exp_values.extend_from_slice(&vals[i].to_le_bytes());
+        // Expand the shared streams: each row is a [lo, hi) slice clipped to
+        // its region's bounds, which must equal the per-region oracle.
+        let rd_i32 = |f: &str| -> Vec<i32> {
+            fs::read(tmp.join(f)).unwrap().chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        let st = rd_i32("starts.npy");
+        let en = rd_i32("ends.npy");
+        let va: Vec<f32> = fs::read(tmp.join("values.npy")).unwrap().chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let rows: Vec<i64> = fs::read(tmp.join("rows.npy")).unwrap().chunks(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+        let bounds = rd_i32("bounds.npy");
+        assert_eq!(bounds, vec![0, 200, 50, 110]);
+        let n_samples = paths.len();
+        let mut got = Vec::new();
+        let mut got_off = vec![0i64];
+        for row in 0..rows.len() / 2 {
+            let r = row / n_samples;
+            let (bs, be) = (bounds[2 * r], bounds[2 * r + 1]);
+            for k in rows[2 * row] as usize..rows[2 * row + 1] as usize {
+                got.push((st[k].max(bs), en[k].min(be), va[k]));
+            }
+            got_off.push(got.len() as i64);
         }
-        assert_eq!(fs::read(tmp.join("starts.npy")).unwrap(), exp_starts, "starts mismatch");
-        assert_eq!(fs::read(tmp.join("ends.npy")).unwrap(), exp_ends, "ends mismatch");
-        assert_eq!(fs::read(tmp.join("values.npy")).unwrap(), exp_values, "values mismatch");
-
-        // Expected offsets.npy bytes: i64 little-endian, full offsets vec.
-        let mut expected_off = Vec::new();
-        for o in &offsets {
-            expected_off.extend_from_slice(&o.to_le_bytes());
-        }
-        let got_off = fs::read(tmp.join("offsets.npy")).unwrap();
-        assert_eq!(got_off, expected_off, "offsets.npy bytes mismatch");
+        let exp: Vec<(i32, i32, f32)> = (0..vals.len())
+            .map(|i| (coords[[i, 0]] as i32, coords[[i, 1]] as i32, vals[i]))
+            .collect();
+        assert_eq!(got_off, offsets, "row lengths mismatch");
+        assert_eq!(got, exp, "intervals mismatch");
+        // regions 0 and 1 overlap, so they share one stream per sample
+        assert!(st.len() < got.len(), "overlapping regions were not shared");
     }
 
     #[test]
@@ -354,5 +440,44 @@ mod tests {
         // max_mem = 1 byte -> any region with >=1 interval exceeds it
         let res = write_track(&paths, &contigs, starts.view(), ends.view(), 1, &tmp, false);
         assert!(res.is_err());
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+
+    fn v(start: u32, end: u32, value: f32) -> Value {
+        Value { start, end, value }
+    }
+
+    #[test]
+    fn merges_touching_equal_runs_only() {
+        let got = coalesce_values(vec![
+            v(0, 1, 1.0),
+            v(1, 2, 1.0),
+            v(2, 5, 1.0),
+            v(5, 6, 2.0), // value change
+            v(7, 8, 2.0), // gap
+            v(8, 9, 2.0),
+            v(9, 10, f32::NAN),
+            v(10, 11, f32::NAN), // NaN runs merge (bitwise equal)
+        ]);
+        let got: Vec<(u32, u32, u32)> = got.iter().map(|x| (x.start, x.end, x.value.to_bits())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 5, 1.0f32.to_bits()),
+                (5, 6, 2.0f32.to_bits()),
+                (7, 9, 2.0f32.to_bits()),
+                (9, 11, f32::NAN.to_bits()),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_and_single() {
+        assert!(coalesce_values(vec![]).is_empty());
+        assert_eq!(coalesce_values(vec![v(3, 4, 0.5)]).len(), 1);
     }
 }
