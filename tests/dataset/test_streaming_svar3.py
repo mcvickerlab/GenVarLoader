@@ -260,3 +260,80 @@ def test_cold_store_opens_or_reports_clearly(src, stores, tmp_path):
     ):
         assert np.array_equal(ra, rb) and np.array_equal(sa, sb)
         _assert_ragged_same(b, a)
+
+
+written_tracks = _parity.written_tracks
+
+
+def _bigwigs(written_tracks) -> gvl.BigWigs:
+    d = written_tracks[1].parent
+    return gvl.BigWigs("bw", {f"S{i}": str(d / f"S{i}.bw") for i in range(3)})
+
+
+def _assert_tracks_same(got, exp) -> None:
+    if isinstance(exp, np.ndarray):  # with_len(int): dense on both sides
+        assert np.array_equal(np.asarray(got), exp)
+        return
+    assert got.shape == exp.shape, (got.shape, exp.shape)
+    assert np.array_equal(np.asarray(got.lengths), np.asarray(exp.lengths))
+    assert np.array_equal(
+        np.asarray(got.to_packed().data), np.asarray(exp.to_packed().data)
+    )
+
+
+def _mixed_check(data, exp) -> None:
+    _assert_ragged_same(data[0], exp[0])
+    _assert_tracks_same(data[1], exp[1])
+
+
+@pytest.mark.parametrize("batch_size", [1, 5, 64])
+def test_realigned_tracks_match_written(src, stores, written_tracks, batch_size):
+    _, ref = src
+    sds = _stream(stores, ref, tracks=_bigwigs(written_tracks)).with_seqs("haplotypes")
+    oracle = gvl.Dataset.open(written_tracks[1], reference=ref, rc_neg=False)
+    oracle = oracle.with_tracks("bw")
+    seen, _ = _drive(sds, oracle, batch_size, _mixed_check)
+    assert seen == _all_cells(sds)
+
+
+def test_realigned_tracks_with_len(src, stores, written_tracks):
+    """Fixed length: haplotypes always match; tracks match wherever no deletion
+    shortens a haplotype below the region (the documented `with_len` parity gap:
+    streaming reads real signal past the region end where a written dataset
+    zero-pads)."""
+    _, ref = src
+    length = 50
+    sds = _stream(stores, ref, tracks=_bigwigs(written_tracks)).with_len(length)
+    oracle = gvl.Dataset.open(written_tracks[1], reference=ref, rc_neg=False)
+    oracle = oracle.with_tracks("bw").with_len(length)
+    region_len = (_BED["chromEnd"] - _BED["chromStart"]).to_numpy()
+    n_exact = 0
+    for data, r_idx, s_idx in sds.to_iter(batch_size=8, return_indices=True):
+        r, s = np.asarray(r_idx), np.asarray(s_idx)
+        exp_h, exp_t = oracle[r, s]
+        _assert_ragged_same(data[0], exp_h)
+        got_t = np.asarray(data[1])
+        assert got_t.shape == np.asarray(exp_t).shape
+        no_del = (oracle.haplotype_lengths(r, s) >= region_len[r, None]).all(1)
+        assert np.array_equal(got_t[no_del], np.asarray(exp_t)[no_del])
+        n_exact += int(no_del.sum())
+    assert n_exact > 0
+
+
+def test_unrealigned_tracks_and_unsupported_combos(src, stores, written_tracks):
+    _, ref = src
+    tracks = _bigwigs(written_tracks)
+    sds = _stream(stores, ref, tracks=tracks).with_settings(realign_tracks=False)
+    for data, _, _ in sds.to_iter(batch_size=8, return_indices=True):
+        assert data[1].shape[1] == 1
+    jit = _stream(stores, ref, tracks=tracks, jitter=2)
+    with pytest.raises(NotImplementedError, match="jitter"):
+        next(iter(jit.to_iter(4)))
+    with pytest.raises(NotImplementedError, match="tracks="):
+        next(iter(_stream(stores, ref, tracks=tracks).with_seqs("variants").to_iter(4)))
+    with pytest.raises(ValueError, match="realign_tracks"):
+        sds = _stream(stores, ref, tracks=tracks).with_seqs(
+            "variant-windows",
+            gvl.VarWindowOpt(flank_length=8, token_alphabet=b"ACGT", unknown_token=4),
+        )
+        next(iter(sds.to_iter(4)))
