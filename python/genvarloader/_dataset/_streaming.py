@@ -3179,7 +3179,8 @@ class StreamingDataset:
                 ``parallel=True`` instead), so a script's
                 parallelism can be determined by reading the script. This chooses
                 *whether* to parallelize, not how many threads to use -- the
-                worker count comes from :func:`~genvarloader.set_num_threads`.
+                worker count comes from the ``GVL_NUM_THREADS`` environment variable
+                (default: the cgroup cpuset size), read once per process.
             min_af: Inclusive lower allele-frequency bound for
                 ``with_seqs("variants")``. Requires an available AF (SVAR
                 ``cache_afs()``, or a VCF ``INFO/AF`` field); otherwise raises at

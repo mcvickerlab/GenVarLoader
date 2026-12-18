@@ -45,6 +45,7 @@ pytest-cov = "*"
 pytest-benchmark = "*"
 pytest-codspeed = "*"
 pytest = "*"
+pytest-xdist = "*"
 py-spy = "*"
 icecream = "*"
 hypothesis = "*"
@@ -154,17 +155,26 @@ gen = { cmd = "python tests/data/generate_ground_truth.py" }
 gen-1kg = { cmd = "python tests/data/generate_1kg_ground_truth.py", depends-on = [
     "gen",
 ] }
-test = { cmd = "pytest tests && cargo test --release", depends-on = [
+# `-n auto` is capped by tests/conftest.py to min(8, usable cores), so it neither
+# floods a 100+-core shared host nor oversubscribes a 4-vCPU CI runner; conftest
+# also caps each worker's rayon/numba/BLAS threads. Slow tests are deselected via
+# addopts; see `test-slow`.
+test = { cmd = "pytest tests -n auto --dist loadgroup && cargo test --release", depends-on = [
     "gen",
     "gen-1kg",
 ] }
-test-cov = { cmd = "pytest tests --cov --cov-report=term-missing --cov-report=html --cov-report=xml", depends-on = [
+# The slow tier only (``-m slow`` overrides addopts' ``-m 'not slow'``).
+test-slow = { cmd = "pytest tests -m slow -n auto --dist loadgroup", depends-on = [
+    "gen",
+    "gen-1kg",
+] }
+test-cov = { cmd = "pytest tests -m \"\" --cov --cov-report=term-missing --cov-report=html --cov-report=xml", depends-on = [
     "gen",
     "gen-1kg",
 ] }
 # Runs the suite with polars join row-order perturbed (see tests/_join_audit_plugin.py)
 # so any future order-unsafe polars join fails loudly. Opt-in; normal `test` is unaffected.
-test-join-audit = { cmd = "pytest tests -p tests._join_audit_plugin", depends-on = [
+test-join-audit = { cmd = "pytest tests -m \"\" -p tests._join_audit_plugin", depends-on = [
     "gen",
     "gen-1kg",
 ] }

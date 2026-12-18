@@ -72,7 +72,7 @@ def phased_svar3_store(synthetic_case, tmp_path_factory) -> Path:
     return out
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def ds3(phased_svar3_store, synthetic_case, reference):
     """The SVAR3 counterpart of the ``ds`` fixtures (flat output, same regions)."""
     import genvarloader as gvl
