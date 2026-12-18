@@ -412,7 +412,10 @@ def _tracks_from_intervals(
     tm_offsets = lengths_to_offsets(np.tile(np.asarray(lengths), n_tracks))
     k = np.arange(batch * n_tracks)
     perm = (k % n_tracks) * batch + (k // n_tracks)
-    data, out_offsets = _ragged_arange_gather(out, tm_offsets, perm)
+    if n_tracks == 1:
+        data, out_offsets = out, tm_offsets
+    else:
+        data, out_offsets = _ragged_arange_gather(out, tm_offsets, perm)
 
     result = Ragged.from_offsets(data, (batch, n_tracks, None), out_offsets)  # type: ignore[bad-argument-type, no-matching-overload]  # shape tuple carries an explicit None for the ragged axis
     return cast(RaggedTracks, result)
@@ -1042,7 +1045,12 @@ def _realigned_tracks_from_intervals(
         .transpose(1, 0, 2)
         .reshape(-1)
     )
-    data, out_offsets = _ragged_arange_gather(out, tm_offsets, perm)
+    # One track: `(t, b, p)` and `(b, t, p)` order coincide, so `perm` is the
+    # identity and the gather would only copy the whole buffer (#467).
+    if n_tracks == 1:
+        data, out_offsets = out, tm_offsets
+    else:
+        data, out_offsets = _ragged_arange_gather(out, tm_offsets, perm)
 
     result = Ragged.from_offsets(
         data,
