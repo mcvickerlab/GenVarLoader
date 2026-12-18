@@ -45,6 +45,7 @@ pytest-cov = "*"
 pytest-benchmark = "*"
 pytest-codspeed = "*"
 pytest = "*"
+pytest-xdist = "*"
 py-spy = "*"
 icecream = "*"
 hypothesis = "*"
@@ -154,17 +155,25 @@ gen = { cmd = "python tests/data/generate_ground_truth.py" }
 gen-1kg = { cmd = "python tests/data/generate_1kg_ground_truth.py", depends-on = [
     "gen",
 ] }
-test = { cmd = "pytest tests && cargo test --release", depends-on = [
+# Fixed -n 8 (never "auto": the host may have 100+ cores, and every worker sizes
+# rayon/numba/BLAS pools to the cores it sees; tests/conftest.py caps per-worker
+# threads). Slow tests are deselected via addopts; see `test-slow`.
+test = { cmd = "pytest tests -n 8 --dist loadgroup && cargo test --release", depends-on = [
     "gen",
     "gen-1kg",
 ] }
-test-cov = { cmd = "pytest tests --cov --cov-report=term-missing --cov-report=html --cov-report=xml", depends-on = [
+# The slow tier only (``-m slow`` overrides addopts' ``-m 'not slow'``).
+test-slow = { cmd = "pytest tests -m slow -n 8 --dist loadgroup", depends-on = [
+    "gen",
+    "gen-1kg",
+] }
+test-cov = { cmd = "pytest tests -m \"\" --cov --cov-report=term-missing --cov-report=html --cov-report=xml", depends-on = [
     "gen",
     "gen-1kg",
 ] }
 # Runs the suite with polars join row-order perturbed (see tests/_join_audit_plugin.py)
 # so any future order-unsafe polars join fails loudly. Opt-in; normal `test` is unaffected.
-test-join-audit = { cmd = "pytest tests -p tests._join_audit_plugin", depends-on = [
+test-join-audit = { cmd = "pytest tests -m \"\" -p tests._join_audit_plugin", depends-on = [
     "gen",
     "gen-1kg",
 ] }
