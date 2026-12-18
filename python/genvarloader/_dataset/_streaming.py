@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from ._flat_variants import VarWindowOpt
     from ._insertion_fill import InsertionFill
     from ._svar2_haps import _GatherInputs
-    from ._track_stream import _TrackBackend
+    from ._track_stream import AnnotSource, _TrackBackend
 
 # Wave B PR-B3a (#304): human-readable names for `with_seqs`' output kinds, used to
 # report a `with_seqs(...)` value back in error messages (`_iter_batches`'s
@@ -1089,6 +1089,14 @@ class StreamingDataset:
       ``variants`` is omitted, ``contigs``/``samples`` are derived from the
       tracks' own intersection instead of a variant source (mirroring
       :func:`gvl.write`'s sample-intersection rule).
+      ``annot_tracks`` (a mapping of track name to a bigWig path, BED-like
+      path, or BED-like ``chrom/chromStart/chromEnd/score`` frame, exactly like
+      :func:`gvl.write`'s ``annot_tracks``) adds sample-independent annotation
+      tracks next to ``variants`` and/or ``tracks``. They follow the per-sample
+      tracks on the track axis (name-sorted among themselves) and are
+      re-aligned to haplotypes like any other track. ``annot_tracks`` alone
+      raises :class:`NotImplementedError`: with no per-sample source the
+      sample axis is undefined.
     - Internal/test-oriented: ``StreamingDataset(regions, contigs=..., n_samples=...,
       ploidy=..., _reconstruct_window=...)`` injects a reconstruction callback
       directly, bypassing variant-source classification. Used by
@@ -1220,6 +1228,7 @@ class StreamingDataset:
         reference: str | Path | None = None,
         variants: str | Path | None = None,
         tracks: "IntervalTrack | Sequence[IntervalTrack] | None" = None,
+        annot_tracks: "Mapping[str, AnnotSource] | None" = None,
         *,
         jitter: int = 0,
         max_mem: str | int = "512MB",
@@ -1242,6 +1251,15 @@ class StreamingDataset:
             _track_list = list(tracks)
         else:
             _track_list = [tracks]
+
+        if annot_tracks and not _track_list and variants is None:
+            # Annotation tracks have no samples of their own, so with neither a
+            # variant source nor per-sample tracks the sample axis is undefined.
+            raise NotImplementedError(
+                "annot_tracks= alone is not supported: annotation tracks carry no"
+                " samples, so a StreamingDataset needs `variants=` or `tracks=`"
+                " to define the sample axis."
+            )
 
         # Every construction path must define this: the injected-callback (test) path
         # leaves it None; the real `.svar` branch below sets it to the `_Svar1Backend`
@@ -1372,11 +1390,15 @@ class StreamingDataset:
         object.__setattr__(self, "_samples", list(samples))
         object.__setattr__(self, "_backend", _backend_obj)
         _track_backend_obj = None
-        if _track_list:
+        if _track_list or annot_tracks:
             from ._track_stream import _TrackBackend
 
             _track_backend_obj = _TrackBackend(
-                _track_list, self._regions, list(self.contigs), list(self._samples)
+                _track_list,
+                self._regions,
+                list(self.contigs),
+                list(self._samples),
+                annot_tracks,
             )
         object.__setattr__(self, "_track_backend", _track_backend_obj)
         # See the field's comment: internal/experimental, flipped only by the

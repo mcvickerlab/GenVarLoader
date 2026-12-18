@@ -532,9 +532,20 @@ for tracks, region_idxs, sample_idxs in sds.to_iter(batch_size=32):
 ```
 
 The track axis is ordered by track **name** (lexicographic sort), never by `tracks=` argument
-order — this matches the written path's sorted `available_tracks`. The axis is **never
+order — this matches the written path's sorted `available_tracks`. Annotation tracks
+(`annot_tracks=`, below) come after all per-sample tracks, name-sorted among themselves. The axis is **never
 squeezed**: even a single track yields a length-1 axis, so shapes are always rank-4 (with a
 ploidy axis) or rank-3 (without one), never rank-3/rank-2 for the one-track case.
+
+**Annotation tracks (`annot_tracks=`).** `StreamingDataset(..., annot_tracks={name: source})`
+streams the sample-independent tracks `gvl.write(annot_tracks=...)` stores in `annot_intervals/`.
+`source` is a bigWig path, a BED-like path, or a BED-like frame
+(`chrom, chromStart, chromEnd, score`). Each region's annotation intervals are read once and
+shared by every sample, then re-aligned to haplotypes like any per-sample track; the output is
+byte-identical to a written dataset built with the same `annot_tracks`. It composes with
+`variants=` and/or `tracks=`; names must be unique across `tracks=` and `annot_tracks=`.
+`annot_tracks=` alone raises `NotImplementedError` — with no per-sample source there is no
+sample axis to stream over.
 
 Output shape depends on whether the tracks are re-aligned to haplotype coordinates
 (`realign_tracks`, default `True`, same meaning as `Dataset.with_settings(realign_tracks=)`):
