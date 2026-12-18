@@ -155,15 +155,16 @@ gen = { cmd = "python tests/data/generate_ground_truth.py" }
 gen-1kg = { cmd = "python tests/data/generate_1kg_ground_truth.py", depends-on = [
     "gen",
 ] }
-# Fixed -n 8 (never "auto": the host may have 100+ cores, and every worker sizes
-# rayon/numba/BLAS pools to the cores it sees; tests/conftest.py caps per-worker
-# threads). Slow tests are deselected via addopts; see `test-slow`.
-test = { cmd = "pytest tests -n 8 --dist loadgroup && cargo test --release", depends-on = [
+# `-n auto` is capped by tests/conftest.py to min(8, usable cores), so it neither
+# floods a 100+-core shared host nor oversubscribes a 4-vCPU CI runner; conftest
+# also caps each worker's rayon/numba/BLAS threads. Slow tests are deselected via
+# addopts; see `test-slow`.
+test = { cmd = "pytest tests -n auto --dist loadgroup && cargo test --release", depends-on = [
     "gen",
     "gen-1kg",
 ] }
 # The slow tier only (``-m slow`` overrides addopts' ``-m 'not slow'``).
-test-slow = { cmd = "pytest tests -m slow -n 8 --dist loadgroup", depends-on = [
+test-slow = { cmd = "pytest tests -m slow -n auto --dist loadgroup", depends-on = [
     "gen",
     "gen-1kg",
 ] }

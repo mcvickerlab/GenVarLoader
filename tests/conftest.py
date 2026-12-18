@@ -36,6 +36,16 @@ from pathlib import Path
 
 import pytest
 
+# Cap for ``-n auto``: one worker per usable core, at most 8. xdist's own
+# ``auto`` uses every core (100+ on shared hosts); a fixed ``-n 8`` oversubscribes
+# small CI runners (4 vCPUs), where cold ``spawn`` children then miss timeouts.
+_MAX_XDIST_WORKERS = 8
+
+
+def pytest_xdist_auto_num_workers(config: pytest.Config) -> int:
+    return max(1, min(_MAX_XDIST_WORKERS, len(os.sched_getaffinity(0))))
+
+
 # --- root paths --------------------------------------------------------------
 
 

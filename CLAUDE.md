@@ -150,7 +150,7 @@ All commands require the `pixi` package manager. Use `pixi run -e dev <task>` fo
 # Generate test data (required before first test run)
 pixi run -e dev gen
 
-# Run the default (fast) tier: pytest in parallel (-n 8, --dist loadgroup) + cargo.
+# Run the default (fast) tier: pytest in parallel (-n auto, capped at min(8, cores); --dist loadgroup) + cargo.
 # Covers the WHOLE tree (tests/dataset/, tests/unit/, etc.) but deselects `slow` tests.
 pixi run -e dev test
 
@@ -174,7 +174,7 @@ pixi run -e docs doc
 
 The build system uses Maturin (Rust + Python).
 
-**Test parallelism and the `slow` marker.** `pyproject.toml` sets `addopts = "-m 'not slow'"`, so every pytest invocation deselects `@pytest.mark.slow` tests. A `-m` on the command line replaces it (last wins): `pytest -m slow` runs only the slow tier, `pytest -m ""` runs everything. Parallelism is NOT in `addopts`; the pixi `test`/`test-slow` tasks pass a fixed `-n 8 --dist loadgroup`. Never use `-n auto`: every gvl process sizes its rayon/numba/BLAS pools to all visible cores, so many workers on a big (often shared) host thrash it. Under xdist, `tests/conftest.py` caps each worker's threads (`GVL_NUM_THREADS`, `NUMBA_NUM_THREADS`, `OMP_/OPENBLAS_/MKL_NUM_THREADS`) to `max(4, usable_cores // n_workers)` via `setdefault`, so a launch-line value wins. The floor of 4 is needed by `test_super_batch_engages_multiple_cores`. Use `@pytest.mark.xdist_group("name")` to pin tests that must share a worker.
+**Test parallelism and the `slow` marker.** `pyproject.toml` sets `addopts = "-m 'not slow'"`, so every pytest invocation deselects `@pytest.mark.slow` tests. A `-m` on the command line replaces it (last wins): `pytest -m slow` runs only the slow tier, `pytest -m ""` runs everything. Parallelism is NOT in `addopts`; the pixi `test`/`test-slow` tasks pass `-n auto --dist loadgroup`, and `tests/conftest.py`'s `pytest_xdist_auto_num_workers` caps `auto` at min(8, usable cores). Without that cap xdist's `auto` starts one worker per core, and every gvl process sizes its rayon/numba/BLAS pools to all visible cores, so a big (often shared) host thrashes; a fixed `-n 8` instead oversubscribes 4-vCPU CI runners. Don't pass a larger fixed `-n`. Under xdist, `tests/conftest.py` caps each worker's threads (`GVL_NUM_THREADS`, `NUMBA_NUM_THREADS`, `OMP_/OPENBLAS_/MKL_NUM_THREADS`) to `max(4, usable_cores // n_workers)` via `setdefault`, so a launch-line value wins. The floor of 4 is needed by `test_super_batch_engages_multiple_cores`. Use `@pytest.mark.xdist_group("name")` to pin tests that must share a worker.
 
 **IMPORTANT — rebuild Rust before testing Rust changes:** `pixi run -e dev pytest` (and `pixi run -e dev test`) do **not** rebuild the Rust extension. After editing anything in `src/`, run `pixi run -e dev maturin develop --release` first, or pytest silently imports the *stale* compiled extension — parity/integration tests then pass or fail against the old binary, not your change. (`cargo test`/`cargo-test` compile from source and are unaffected; this only bites the Python tests that import the extension.)
 
