@@ -56,6 +56,15 @@ class FlankSample(InsertionFill):
     Each inserted position samples independently.
     Out-of-bounds neighbors are clamped to in-bounds values.
 
+    Sampling is seeded from the dataset's ``base_seed`` mixed with the
+    batch-local query index, the haplotype and the output position. A fixed
+    ``base_seed`` therefore reproduces the same output for a fixed batching
+    configuration (same ``batch_size`` and index order), but **not** across
+    different ``batch_size`` values: the same (region, sample) row lands at a
+    different batch-local index and so draws different flank samples. This
+    applies to every batched path, written or streaming. Indexing a single
+    cell, ``dataset[r, s]``, always uses query index 0.
+
     Args:
         flank_width: Half-width of the flanking pool. Must be >= 0.
     """

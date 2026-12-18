@@ -1144,8 +1144,8 @@ pub fn svar1_prefetch_runs<'py>(
 /// `global_v_idxs` (see [`remap_annot_local_to_global`]): `annot_v[i]` becomes
 /// `global_v_idxs[annot_v[i]]`, preserving the `-1` no-variant sentinel — and, per
 /// variant, skipping the gather (leaving the local id as-is) if THAT variant's own
-/// global id is not yet known (`global_v_idxs[local] == -1`; today only VCF, whose
-/// genoray-level global id support is separate follow-on work, issue #305 Phase 3).
+/// global id is not yet known (`global_v_idxs[local] == -1`; VCF without
+/// `VcfWindowFiller::with_contig_bases`, i.e. non-annotated output, issue #305).
 /// A scalar offset is NOT sufficient here — the region-overlap filter can drop
 /// interior variants, so a window's kept variants are not necessarily a contiguous
 /// run of global ids. Callers whose `geno_v_idxs` is window-local (VCF/PGEN
@@ -1292,8 +1292,8 @@ pub(crate) fn generate_batch_core(
 ///
 /// `global_v_idxs[local] == -1` means THAT variant's dataset-global id is not (yet)
 /// known — today this is VCF's genoray-level default (`RawRecord::global_idx` is
-/// hard-coded `-1`; real VCF global ids are Phase 3 / issue #305 follow-on work, not
-/// yet landed), never PGEN's (its `.pvar`-row-derived ids are always `>= 0`) or
+/// hard-coded `-1` unless `VcfWindowFiller::with_contig_bases` stamps real ids, issue
+/// #305), never PGEN's (its `.pvar`-row-derived ids are always `>= 0`) or
 /// SVAR1's (which never calls this — its `geno_v_idxs` are already global, so callers
 /// pass `None`). Remapping through a `-1` entry would silently turn a real annotated
 /// variant into the no-variant sentinel, which is a worse regression than leaving the
@@ -1309,7 +1309,7 @@ pub(crate) fn remap_annot_local_to_global(
             let g = global_v_idxs[*x as usize]; // window-local col -> dataset-global id
             if g >= 0 {
                 *x = g;
-            } // else: global id not yet known for this variant (VCF Phase 3 gap) — leave local id as-is
+            } // else: global id not yet known for this variant (VCF without contig bases) — leave local id as-is
         }
     }
 }
@@ -3666,7 +3666,7 @@ mod tests {
 
     #[test]
     fn remap_annot_local_to_global_leaves_local_when_global_unknown() {
-        // global map all -1 (VCF's genoray default until Phase 3): every real
+        // global map all -1 (VCF's genoray default): every real
         // local annot id must be LEFT AS-IS (not corrupted to -1), sentinel preserved.
         let mut annot = ndarray::Array1::from(vec![0i32, 1, -1]);
         let gmap = ndarray::Array1::from(vec![-1i32, -1]);

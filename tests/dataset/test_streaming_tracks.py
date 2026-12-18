@@ -1040,6 +1040,6 @@ def test_iteration_order_reports_whether_it_is_active(streaming_tracks_fixture):
     assert sds._window_samples == len(f.samples)
     assert sds.iteration_order_is_active is False
 
-    small = gvl.StreamingDataset(f.bed, tracks=f.bigwigs, max_mem="1KB")
+    small = gvl.StreamingDataset(f.bed, tracks=f.bigwigs, max_mem="100B")
     assert small._window_samples < len(f.samples)
     assert small.iteration_order_is_active is True

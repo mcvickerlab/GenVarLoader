@@ -5,9 +5,9 @@ must be dataset-GLOBAL variant ids (see the streaming engines' per-variant
 global-id gather: genoray's ``DenseChunk.global_idx`` is copied verbatim into
 ``DecodedWindow.global_v_idxs`` by ``fill_decoded_window``, then gathered by
 ``generate_batch_core`` -- SVAR1 for free (already global), PGEN via the
-``.pvar`` row index (correct, issue #305 Phase 2), VCF still window-local
-until Phase 3 -- see ``_VcfBackend.build_engine``'s doc comment and GitHub
-issue #305 for the documented gap).
+``.pvar`` row index, and VCF via the ``.gvi`` per-contig row bases plus a
+per-contig record scan, issue #305 -- see ``_VcfBackend.build_engine``'s doc
+comment).
 
 ``streaming_case`` (``tests/dataset/conftest.py``) supplies
 ``(regions, reference, variants, written)``; ``written`` is a plain
@@ -31,12 +31,10 @@ import pytest
 
 import genvarloader as gvl
 
-# VCF is intentionally excluded: `with_seqs("annotated")` is a fail-fast
-# NotImplementedError for the VCF backend (its `var_idxs` are dataset-global ids
-# a VCF source cannot produce cheaply; issues #305, #311). See
-# `test_vcf_annotated_fails_fast` for the guard's coverage. SVAR1 (ids for free)
-# and PGEN (ids from the `.pvar` row index) exercise the local->global gather.
-BACKENDS = ["svar1", "pgen"]
+# All three record-style backends. SVAR1 carries global ids for free, PGEN reads
+# them from the `.pvar` row index, and VCF resolves them from the `.gvi` per-contig
+# row bases plus a per-contig record scan (issue #305).
+BACKENDS = ["svar1", "vcf", "pgen"]
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -80,19 +78,76 @@ def test_annotated_matches_written(streaming_case, backend):
     )
 
 
-def test_vcf_annotated_fails_fast(streaming_case):
-    """`with_seqs("annotated")` on a VCF-backed `StreamingDataset` must raise
-    `NotImplementedError` at materialization rather than emit silently-wrong
-    dataset-global `var_idxs` (issues #305, #311). VCF sources have no cheap
-    per-record global id; annotated output requires a PGEN or SVAR source.
+def _assert_var_idxs_match_written(written, sds, *, need_nonzero_base: bool):
+    """Compare every streamed cell's annotated haps/var_idxs/ref_coords to the oracle.
+
+    With ``need_nonzero_base`` the fixture must carry at least one variant whose
+    dataset-global id is > 0, so a window-local (0-based) numbering cannot pass.
     """
-    regions, reference, variants, _written = streaming_case("vcf")
+    ds = written.with_seqs("annotated")
+    n_cells = 0
+    max_id = -1
+    for data, r_idx, s_idx in sds.to_iter(batch_size=4):
+        for row in range(len(r_idx)):
+            exp = ds[int(r_idx[row]), int(s_idx[row])]
+            for h in range(sds.ploidy):
+                got = np.asarray(data.var_idxs[row][h])
+                want = np.asarray(exp.var_idxs[h])
+                np.testing.assert_array_equal(
+                    got,
+                    want,
+                    err_msg=f"row={row} hap={h}: var_idxs must be dataset-GLOBAL",
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(data.haps[row][h]), np.asarray(exp.haps[h])
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(data.ref_coords[row][h]), np.asarray(exp.ref_coords[h])
+                )
+                if want.size:
+                    max_id = max(max_id, int(want.max()))
+            n_cells += 1
+    assert n_cells > 0
+    if need_nonzero_base:
+        assert max_id > 0, "fixture never exercises a non-zero global variant id"
+
+
+@pytest.mark.parametrize("backend", ["vcf", "pgen"])
+def test_annotated_multi_contig_matches_written(request, tmp_path, backend):
+    """2nd contig's variants are not global-0-based, and chr1's second region
+    starts mid-contig (issue #305): record backends must still report global ids."""
+    mc = request.getfixturevalue(
+        "vcf_multi_contig" if backend == "vcf" else "pgen_multi_contig"
+    )
+    src = mc.vcf if backend == "vcf" else mc.pgen
+    out = tmp_path / "ds"
+    gvl.write(out, mc.regions, variants=str(src), overwrite=True)
+    written = gvl.Dataset.open(out, reference=mc.fasta)
     sds = gvl.StreamingDataset(
-        regions, reference=reference, variants=variants
+        mc.regions, reference=mc.fasta, variants=str(src)
     ).with_seqs("annotated")
-    with pytest.raises(NotImplementedError, match="annotated.*VCF backend"):
-        # Materialization (and thus the guard) fires when iteration begins.
-        next(iter(sds.to_iter(batch_size=4)))
+    _assert_var_idxs_match_written(written, sds, need_nonzero_base=True)
+
+
+@pytest.mark.parametrize("backend", ["vcf", "pgen"])
+def test_annotated_narrowed_window_matches_written(request, tmp_path, backend):
+    """Single region [71, 200) that starts past the contig's first variants."""
+    f = request.getfixturevalue(
+        "vcf_snp_ins_del_multi" if backend == "vcf" else "pgen_snp_ins_del_multi"
+    )
+    src = f.vcf if backend == "vcf" else f.pgen
+    out = tmp_path / "ds"
+    gvl.write(out, _NARROWED_REGIONS, variants=str(src), overwrite=True)
+    written = gvl.Dataset.open(out, reference=f.fasta)
+    sds = gvl.StreamingDataset(
+        _NARROWED_REGIONS, reference=f.fasta, variants=str(src)
+    ).with_seqs("annotated")
+    _assert_var_idxs_match_written(written, sds, need_nonzero_base=True)
+
+
+_NARROWED_REGIONS = pl.DataFrame(
+    {"chrom": ["chr1"], "chromStart": [71], "chromEnd": [200]}
+)
 
 
 _NARROWED_PGEN_REGIONS = pl.DataFrame(

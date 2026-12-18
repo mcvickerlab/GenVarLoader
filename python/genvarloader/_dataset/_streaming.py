@@ -1124,9 +1124,12 @@ class StreamingDataset:
             see :meth:`to_iter` for the cartesian sweep this controls. It is a
             no-op whenever the sample axis fits in one read-window chunk. At the
             default ``max_mem="512MB"`` the threshold depends on how many tracks
-            are attached, since each track adds 768 B per cell: about 8.4M
-            samples with no tracks, ~340k with one track, ~170k with two (see
-            ``TRACK_BYTES_PER_CELL``). Below the threshold the sample loop
+            are attached and on their interval density: each track adds
+            12 B per interval per cell, sized from a cheap deterministic sample
+            of the real tracks (fallback: 768 B per cell per track, see
+            ``TRACK_BYTES_PER_CELL``), so the threshold falls from about 8.4M
+            samples with no tracks, e.g. to ~340k with one track at the
+            fallback density. Below the threshold the sample loop
             runs exactly once and both orders emit the identical plan. Check
             :attr:`iteration_order_is_active` to see whether this setting is
             actually doing anything for a given dataset/``max_mem`` combination.
@@ -1457,13 +1460,17 @@ class StreamingDataset:
         cell_bytes = getattr(_backend_obj, "_cell_bytes", int(ploidy) * 16)
         if _track_backend_obj is not None:
             # Each (region, sample) cell also materializes intervals for every
-            # track: start+end (i32) + value (f32) = 12 B per interval. Budget a
-            # conservative constant per cell per track until a measured
-            # estimate is available (follow-up) -- this is what lets
-            # `_window_samples` actually shrink under a tight `max_mem` when
-            # tracks are present (spec Sections 2.5, 4.4).
-            TRACK_BYTES_PER_CELL = 12 * 64
-            cell_bytes += TRACK_BYTES_PER_CELL * len(_track_backend_obj.names)
+            # track (12 B each). Size from a cheap deterministic density sample
+            # of the real sources (#382); falls back to the fixed constant
+            # `TRACK_BYTES_PER_CELL` per track when sampling is not possible.
+            # This is what lets `_window_samples` shrink under a tight
+            # `max_mem` when tracks are present (spec Sections 2.5, 4.4).
+            track_cell_bytes, sampled = _track_backend_obj.estimate_bytes_per_cell()
+            logger.info(
+                f"Track window sizing: {track_cell_bytes} B/cell"
+                f" ({'sampled interval density' if sampled else 'fallback constant'})."
+            )
+            cell_bytes += track_cell_bytes
         max_cells = max(1, max_mem_bytes // (cell_bytes * n_slots))
         window_samples = max(1, min(int(n_samples), max_cells))
         region_target = 64  # measured read-amortization knee; see roadmap Plan 2.
@@ -1512,8 +1519,8 @@ class StreamingDataset:
         `iteration_order` only matters when the sample axis is chunked. The
         chunk size is derived from `max_mem`; at the default `max_mem="512MB"`
         the cohort size below which it holds the entire sample axis depends on
-        track count (768 B/cell/track) -- about 8.4M with no tracks, ~340k with
-        one, ~170k with two -- below which the sample loop runs once and both
+        track count and sampled interval density (fallback 768 B/cell/track,
+        e.g. ~340k with one track, ~170k with two) -- about 8.4M with no tracks -- below which the sample loop runs once and both
         orders emit the identical plan.
 
         Returns:
@@ -1612,8 +1619,8 @@ class StreamingDataset:
         `iteration_order` only changes the VISIT ORDER, never the window set.
         It is also a no-op whenever `_window_samples == n_samples` (the
         default at `max_mem="512MB"` for any cohort under ~8.4M with no
-        tracks, ~340k with one track, or ~170k with two -- each track adds
-        768 B/cell, see `TRACK_BYTES_PER_CELL`), because the sample loop
+        tracks; each track adds its sampled interval density x 12 B per cell,
+        768 B/cell fallback = ~340k with one track, see `TRACK_BYTES_PER_CELL`), because the sample loop
         then runs exactly once.
         """
         n_regions, n_samples = self.shape
@@ -2140,27 +2147,6 @@ class StreamingDataset:
                     "are not yet supported for the SVAR2 (.svar2) backend; they are "
                     "wired only through the SVAR1/VCF/PGEN engines (issues #277, #304). "
                     "Use ragged haplotype output with jitter=0 for .svar2 sources."
-                )
-            # `with_seqs("annotated")` emits per-position dataset-GLOBAL variant ids
-            # (`AnnotatedHaps.var_idxs`). SVAR1 carries these for free and PGEN derives
-            # them from the `.pvar` absolute row index, but a VCF source has no cheap
-            # per-record global id: genoray leaves `RawRecord.global_idx = -1` for VCF
-            # (`vcf_reader.rs`), so the local->global gather is skipped and the emitted
-            # ids are silently WRONG for any window that is multi-contig, mid-contig
-            # (narrowed), or drops an interior variant behind a spanning deletion --
-            # i.e. essentially every real training window (issues #305, #311). Rather
-            # than return silently-wrong ids, fail fast: annotated output requires a
-            # PGEN or SVAR source. Populating VCF global ids needs a one-time full-source
-            # record scan and is deferred until there is a concrete use case (#305).
-            if isinstance(self._backend, _VcfBackend) and _annotated:
-                raise NotImplementedError(
-                    'with_seqs("annotated") is not supported for the VCF backend: '
-                    "AnnotatedHaps.var_idxs are dataset-global variant ids, which a VCF "
-                    "source cannot produce without an expensive full-file scan (genoray "
-                    "leaves them unset, so they would be silently wrong for multi-contig, "
-                    "narrowed, or interior-exclusion windows; issues #305, #311). Use a "
-                    "PGEN (.pgen) or SVAR (.svar/.svar2) source for annotated output, or "
-                    'plain with_seqs("haplotypes") for the VCF backend.'
                 )
             if self._prefetch_strategy == "engine":
                 # "engine" drives the record-style backends (SVAR1, VCF, PGEN), which
@@ -2846,8 +2832,8 @@ class StreamingDataset:
         sample-major sweeps, but it only changes anything when the sample axis
         is chunked across more than one read window. At the default
         ``max_mem="512MB"`` the sample chunk holds the entire axis unless the
-        cohort is very large -- about 8.4M samples with no tracks, but only
-        ~340k with one track and ~170k with two, since each track adds 768 B
+        cohort is very large -- about 8.4M samples with no tracks, but fewer with
+        tracks (~340k with one track and ~170k with two at the 768 B fallback), since each track adds its sampled interval density x 12 B
         per cell (see ``TRACK_BYTES_PER_CELL``). Below that threshold the
         sample loop runs once and both orders emit the identical plan. Check
         :attr:`iteration_order_is_active` before relying on it to change
@@ -3005,11 +2991,10 @@ class StreamingDataset:
         supported for the SVAR1, VCF, and PGEN backends; none is yet wired for
         ``.svar2``. ``"reference"`` is a later follow-up.
 
-        ``"annotated"`` is **not supported for the VCF backend** (its
-        ``var_idxs`` are dataset-global variant ids a VCF source cannot produce
-        cheaply; issues #305, #311) -- materializing such a dataset raises
-        :class:`NotImplementedError`. Use a PGEN or SVAR source for annotated
-        output.
+        ``"annotated"`` is supported for the SVAR1, VCF, and PGEN backends with
+        dataset-global ``var_idxs``. For a VCF source the global ids come from the
+        ``.gvi`` index (built on first use, as ``gvl.write`` does) plus a one-time
+        scan of each contig the first time a window needs it (issue #305).
 
         Args:
             kind: The sequence output kind.
@@ -4873,6 +4858,33 @@ class _VcfBackend:
             self, r_idx, s_idx, t_starts, t_ends, row_starts, row_ends, engine
         )
 
+    def _contig_var_bases(self) -> dict[str, int]:
+        """Dataset-global id of each contig's first record (issue #305).
+
+        `gvl.write` numbers variants by their row in the VCF's `.gvi` index (the
+        written dataset's `variants.arrow`), which lists every record in file
+        order. Loading it builds it on first use (one pass over the file, as
+        `gvl.write` does) and is cached on disk afterwards.
+
+        Returns:
+            Contig name -> row of its first record in the `.gvi` index.
+        """
+        from genoray import VCF
+
+        vcf = VCF(self._vcf_path)
+        if vcf._index is None:
+            if not vcf._valid_index():
+                vcf._write_gvi_index()
+            vcf._load_index()
+        assert vcf._index is not None
+        first = (
+            vcf._index.select("CHROM")
+            .with_row_index("row")
+            .group_by("CHROM", maintain_order=True)
+            .agg(pl.col("row").min())
+        )
+        return dict(zip(first["CHROM"].to_list(), first["row"].to_list()))
+
     def build_engine(
         self,
         jobs: list[tuple[int, NDArray[np.uint32], NDArray[np.uint32], int, int]],
@@ -4901,10 +4913,12 @@ class _VcfBackend:
         (issue #277 Wave A Task 4) selects whether the engine computes
         `annot_v_idxs`/`annot_ref_pos`, remapped window-local -> dataset-global
         per-variant via `slot.global_v_idxs` (genoray `DenseChunk.global_idx`,
-        gathered by `generate_batch_core`). VCF's genoray ids are hard-coded
-        `-1` until Phase 3, so the gather is a no-op and emitted ids stay
-        window-local -- the known VCF gap (see `vcf.rs`'s `WindowFiller::fill`
-        doc comment and GitHub issue #305). `min_af`/`max_af` are forwarded
+        gathered by `generate_batch_core`). genoray hard-codes VCF ids to `-1`,
+        so for annotated output this backend passes `contig_var_bases` (each
+        contig's first-record row in the `.gvi` index, see
+        `_contig_var_bases`) and `VcfWindowFiller` stamps each record with
+        base + its ordinal in a lazily scanned per-contig record table (issue
+        #305). `min_af`/`max_af` are forwarded
         straight to the engine constructor's trailing bounds params; the Rust
         `#[new]` derives `want_af` from them (`min_af.is_some() ||
         max_af.is_some()`) so the `VcfWindowFiller` requests the AF
@@ -4992,6 +5006,7 @@ class _VcfBackend:
             max_af,
             info_fields=info_fields,
             want_ref=want_ref,
+            contig_var_bases=self._contig_var_bases() if annotated else None,
             **_win_mode_kwargs(var_window),
         )
 
@@ -5135,14 +5150,13 @@ class _PgenBackend:
         is `-1` for ragged or a fixed length >= 1 (issue #277 Wave A `with_len`).
         `annotated` (issue #277 Wave A Task 4) selects whether the engine
         computes `annot_v_idxs`/`annot_ref_pos`, remapped window-local ->
-        dataset-global per-variant via `slot.global_v_idxs`. Unlike VCF, PGEN's
+        dataset-global per-variant via `slot.global_v_idxs`. PGEN's
         genoray ids are sourced from the `.pvar` row index for each kept
         variant -- always known/correct, including across the region-overlap
         gap that made the earlier scalar `var_base` (derived from the padded
         `var_start` search bound, not the first KEPT variant) silently
-        undercount `annot_v_idxs` for narrowed windows. PGEN no longer shares
-        VCF's Phase-3 gap (see `pgen.rs`'s `PgenWindowFiller::fill` doc comment
-        and GitHub issue #305).
+        undercount `annot_v_idxs` for narrowed windows. (see `pgen.rs`'s
+        `PgenWindowFiller::fill` doc comment and GitHub issue #305).
 
         `var_fields` (Wave B PR-B3a, #304) selects `want_ref` (`"ref" in
         var_fields`, default `["alt", "ilen", "start"]` when `None`) -- PGEN has no

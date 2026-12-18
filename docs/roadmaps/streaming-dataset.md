@@ -854,6 +854,35 @@ Notes:
 - **#276 and #279 are the widest parallel slot** — different source families (htslib vs bigtools),
   no shared kernels.
 
+## Finalize follow-ups
+
+- ✅ **[#381](https://github.com/mcvickerlab/GenVarLoader/issues/381)** (docs): `FlankSample`'s
+  `base_seed` is reproducible for a fixed batching configuration but not across `batch_size`
+  values, because the RNG mixes in the batch-local query index (`src/tracks/mod.rs`). Documented
+  in the `FlankSample` docstring, `docs/source/dataset.md`, and the skill's gotchas. Not a
+  streaming defect; it affects every batched path.
+- ✅ **[#382](https://github.com/mcvickerlab/GenVarLoader/issues/382)**: window sizing no longer
+  hard-codes 768 B per cell per track. `_TrackBackend.estimate_bytes_per_cell` counts intervals
+  (`count_intervals`) over evenly spaced regions (16, doubling to a cap of 256 until the standard
+  error of the mean is <= 10%) and 4 evenly spaced samples, and budgets the mean + 2 SE x 12 B;
+  fully deterministic (no RNG). `TRACK_BYTES_PER_CELL` stays as the logged fallback when sampling
+  fails or there is nothing to sample. The documented 49x per-track cliff is therefore the
+  fallback figure only.
+- ✅ **[#305](https://github.com/mcvickerlab/GenVarLoader/issues/305)**: VCF annotated output now
+  reports dataset-global `var_idxs`, so `with_seqs("annotated")` no longer raises for the VCF
+  backend. (The scalar `var_base` the issue names was already retired for per-variant
+  `global_idx`; the real gap was genoray 6.2.0 hard-coding VCF `global_idx = -1` with no
+  per-contig index.) `_VcfBackend._contig_var_bases` takes each contig's first-record row from
+  the `.gvi` index (the table `gvl.write` numbers by; built on first use like the write path) and
+  `VcfWindowFiller::with_contig_bases` wraps the record source in `GlobalIdSource`, which stamps
+  base + the record's ordinal in a lazily scanned, cached per-contig record table (binary search
+  on POS + exact REF/ALT key, so same-POS records resolve). Cost: one sample-less pass per
+  touched contig, only when annotated output is requested. PGEN already derived ids from the
+  `.pvar` row index; its narrowed-window and interior-exclusion tests existed, and a PGEN
+  multi-contig parity test was added. Parity tests: VCF/PGEN multi-contig, VCF/PGEN narrowed
+  window, VCF same-POS (previously strict-xfail) and VCF composition. Assumes the VCF's contigs
+  are contiguous in file order (any indexed, sorted VCF).
+
 ## Pointers
 
 - **Parity contract & migration conventions:** the Rust-migration roadmap, retired in commit

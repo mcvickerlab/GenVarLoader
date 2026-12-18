@@ -661,6 +661,7 @@ impl RecordStreamEngine {
         variants=false, min_af=None, max_af=None, info_fields=Vec::new(), want_ref=false,
         win_ref_mode=None, win_alt_mode=None, win_flank_len=None,
         win_token_lut_u8=None, win_token_lut_i32=None,
+        contig_var_bases=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -703,6 +704,9 @@ impl RecordStreamEngine {
         win_flank_len: Option<i64>,
         win_token_lut_u8: Option<PyReadonlyArray1<u8>>,
         win_token_lut_i32: Option<PyReadonlyArray1<i32>>,
+        // Issue #305: `"vcf"` + annotated output only -- each contig's dataset-global
+        // id of its first record (`.gvi` row offset). `None` leaves VCF ids window-local.
+        contig_var_bases: Option<std::collections::HashMap<String, i32>>,
     ) -> PyResult<Self> {
         let win_mode = WindowModeConfig::from_python(
             win_ref_mode.as_deref(),
@@ -781,6 +785,10 @@ impl RecordStreamEngine {
                     &info_fields,
                 )
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                let filler = match contig_var_bases {
+                    Some(bases) => filler.with_contig_bases(bases),
+                    None => filler,
+                };
                 Ok(Self::new_rs(
                     Box::new(filler),
                     contigs,

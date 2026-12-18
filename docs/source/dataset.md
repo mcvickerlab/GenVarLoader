@@ -366,13 +366,12 @@ the `.svar2` backend does not yet support them (see the `.svar2` note below):
   currently has no observable effect.
 - **`with_seqs("haplotypes" | "annotated")`** — `"annotated"` returns `RaggedAnnotatedHaps`
   (haplotypes plus per-position `var_idxs`/`ref_coords`), byte-identical to
-  `Dataset.with_seqs("annotated")` at `jitter=0`. **Limitation (issue
-  [#305](https://github.com/mcvickerlab/GenVarLoader/issues/305)):** SVAR1 and PGEN `var_idxs`
-  are always dataset-global (including narrowed/partial-prefix windows and windows after the
-  first contig in a multi-contig sweep); for the VCF record backend, `var_idxs` are
-  dataset-global only for whole-contig or from-contig-start windows — a narrowed/partial-prefix
-  VCF window currently reports window-local `var_idxs` instead of the dataset-global index. Fix
-  deferred to Phase 3.
+  `Dataset.with_seqs("annotated")` at `jitter=0`. `var_idxs` are
+  dataset-global on every backend (SVAR1, PGEN, VCF), including narrowed/partial-prefix windows
+  and windows after the first contig in a multi-contig sweep (issue
+  [#305](https://github.com/mcvickerlab/GenVarLoader/issues/305)). For a VCF source the global
+  ids come from the `.gvi` index (built on first use, as `gvl.write` does) plus a one-time scan
+  of each contig the first time a window touches it.
 - **`with_seqs("variants")`** (Wave B PR-B1, issue
   [#304](https://github.com/mcvickerlab/GenVarLoader/issues/304)) — returns `RaggedVariants`
   with the default field set (`alt`, `start`, `ilen`), the same defaults as the written
@@ -605,6 +604,11 @@ Two new methods configure track output, both mirroring their `Dataset` namesakes
   track name). Raises `ValueError` if the dataset has no tracks, or if `realign_tracks=False` (the
   setting would have no effect) — same guard as `Dataset.with_insertion_fill`.
 
+  `FlankSample` caveat: its RNG mixes `base_seed` with the batch-local query index, so output is
+  reproducible for a fixed batching configuration but **not** across different `batch_size`
+  values (nor equal to single-cell `ds[r, s]`, which is always query index 0). This applies to
+  every batched path, written or streaming.
+
 **`iteration_order`** (`"auto" | "regions" | "samples"`, constructor arg) picks region-major vs
 sample-major sweeps. `"auto"` resolves at construction from the source mix:
 
@@ -620,7 +624,7 @@ explicitly — that is the intended escape hatch, not a workaround.
 
 Either way it is a **no-op unless `max_mem` forces the sample axis to chunk** —
 below that threshold both orders visit the identical plan. The threshold depends on how many
-tracks are attached (each track adds 768 B/cell to the `max_mem` budget), so don't compute it by
+tracks are attached and on their interval density (each track adds 12 B per interval per cell to the `max_mem` budget, with the density sampled from a small deterministic set of regions and samples at construction; if sampling is impossible a 768 B/cell/track fallback is used and logged), so don't compute it by
 hand — check the `iteration_order_is_active` property instead:
 
 ```python

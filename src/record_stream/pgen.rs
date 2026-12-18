@@ -624,8 +624,7 @@ impl WindowFiller for PgenWindowFiller {
         // leading padded-in candidates, so kept global ids are not necessarily
         // contiguous from `var_start` — a scalar offset would have silently
         // undercounted `annot_v_idxs` for narrowed/multi-contig windows. Per-variant
-        // ids are correct across that gap; PGEN no longer shares VCF's Phase-3
-        // limitation (see `src/ffi/mod.rs`'s `remap_annot_local_to_global` doc).
+        // ids are correct across that gap.
 
         let reader = Python::attach(|py| self.reader.clone_ref(py));
         let source = PgenRecordSource::new(

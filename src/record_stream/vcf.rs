@@ -52,13 +52,17 @@
 //! error (not a silent truncation) if it doesn't. This lets `fill` skip the
 //! `concat_dense`-across-chunks machinery the sketch anticipated.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::ensure;
 
 use genoray_core::chunk_assembler::ChunkAssembler;
+use genoray_core::error::ConversionError;
 use genoray_core::field::{FieldCategory, FieldSpec, HtslibType, StorageDtype};
 use genoray_core::normalize::CheckRef;
+use genoray_core::record_source::{RawRecord, RecordSource};
 use genoray_core::svar2_view::OverlapMode;
 use genoray_core::types::{BitGrid3, DenseChunk};
 use genoray_core::vcf_reader::VcfRecordSource;
@@ -89,6 +93,107 @@ pub fn vcf_sample_resolutions_reset() {
 /// Decodes one VCF window via genoray's record-stream pipeline. Holds only a
 /// path/strings/config (no file handles), so it is trivially `Send + Sync` —
 /// `fill` opens a fresh `VcfRecordSource` per call.
+/// One contig's records in file order: just enough to turn "the k-th record this
+/// window yields" back into its ordinal within the contig (issue #305).
+///
+/// genoray leaves `RawRecord::global_idx = -1` for VCF and its `VcfRecordSource` has
+/// no per-contig variant index, so `VcfWindowFiller` builds this itself, lazily and
+/// once per contig, by streaming the whole contig through a sample-less
+/// `VcfRecordSource` (no genotype decode). Records are position-sorted within a
+/// contig (an indexed VCF/BCF requires it), so a window record is located by binary
+/// search on `pos` plus an exact `(REF, ALTs)` match among the records sharing that
+/// POS -- robust to same-POS records, which a bare position search is not.
+struct ContigRecords {
+    pos: Vec<u32>,
+    /// FNV-1a over `(REF, ALT...)`, parallel to `pos`.
+    key: Vec<u64>,
+}
+
+fn record_key(reference: &[u8], alts: &[Vec<u8>]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut eat = |b: u8| {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    reference.iter().for_each(|&b| eat(b));
+    for a in alts {
+        eat(b','); // separator so (AB, C) != (A, BC)
+        a.iter().for_each(|&b| eat(b));
+    }
+    h
+}
+
+impl ContigRecords {
+    /// Stream every record of `contig` once.
+    fn scan(vcf_path: &str, contig: &str, ploidy: usize) -> anyhow::Result<Self> {
+        let mut src = VcfRecordSource::with_sample_indices(
+            vcf_path,
+            contig,
+            Vec::new(),
+            1,
+            ploidy,
+            &[],
+            vec![(0, i32::MAX as u32)],
+            OverlapMode::Variant,
+        )?;
+        let (mut pos, mut key) = (Vec::new(), Vec::new());
+        while let Some(rec) = src.next_record()? {
+            pos.push(rec.pos);
+            key.push(record_key(&rec.reference, &rec.alts));
+        }
+        Ok(Self { pos, key })
+    }
+
+    /// Ordinal of the record `(pos, key)`, preferring the first match strictly after
+    /// `after` (identical duplicate records then resolve in file order) and falling
+    /// back to the first match overall (a later region re-reading earlier records).
+    fn ordinal(&self, pos: u32, key: u64, after: Option<usize>) -> Option<usize> {
+        let lo = self.pos.partition_point(|&p| p < pos);
+        let hi = lo + self.pos[lo..].partition_point(|&p| p == pos);
+        let mut matches = (lo..hi).filter(|&i| self.key[i] == key);
+        let first = matches.next()?;
+        Some(match after {
+            Some(a) if first <= a => matches.find(|&i| i > a).unwrap_or(first),
+            _ => first,
+        })
+    }
+}
+
+/// Per-filler state behind annotated output's dataset-global variant ids: each
+/// contig's first-record row (from the `.gvi` the written path also indexes by) and
+/// the lazily scanned per-contig record tables.
+struct GlobalIds {
+    bases: HashMap<String, i32>,
+    tables: Mutex<HashMap<String, Arc<ContigRecords>>>,
+}
+
+/// Wraps a record source, stamping each record's `global_idx` = contig base + the
+/// record's ordinal within its contig.
+struct GlobalIdSource<S> {
+    inner: S,
+    records: Arc<ContigRecords>,
+    base: i32,
+    last: Option<usize>,
+}
+
+impl<S: RecordSource> RecordSource for GlobalIdSource<S> {
+    fn next_record(&mut self) -> Result<Option<RawRecord>, ConversionError> {
+        let Some(mut rec) = self.inner.next_record()? else {
+            return Ok(None);
+        };
+        // An unmatched record keeps genoray's `-1` ("unknown"), which the gather
+        // leaves window-local rather than corrupting to the no-variant sentinel.
+        if let Some(i) =
+            self.records
+                .ordinal(rec.pos, record_key(&rec.reference, &rec.alts), self.last)
+        {
+            self.last = Some(i);
+            rec.global_idx = self.base + i as i32;
+        }
+        Ok(Some(rec))
+    }
+}
+
 pub struct VcfWindowFiller {
     vcf_path: String,
     /// The full cohort's sample names, resolved ONCE at construction (via
@@ -116,6 +221,8 @@ pub struct VcfWindowFiller {
     info_names: Vec<String>,
     htslib_threads: usize,
     chunk_size: usize,
+    /// `Some` iff annotated output needs dataset-global variant ids (issue #305).
+    global_ids: Option<GlobalIds>,
 }
 
 impl VcfWindowFiller {
@@ -181,7 +288,35 @@ impl VcfWindowFiller {
             info_names,
             htslib_threads: 1,
             chunk_size: DEFAULT_CHUNK_SIZE,
+            global_ids: None,
         })
+    }
+
+    /// Enable dataset-global variant ids (annotated output, issue #305).
+    ///
+    /// `contig_bases` maps each contig to the dataset-global id of its first record
+    /// (its row offset in the `.gvi` variant index, which `gvl.write` numbers by).
+    pub fn with_contig_bases(mut self, contig_bases: HashMap<String, i32>) -> Self {
+        self.global_ids = Some(GlobalIds {
+            bases: contig_bases,
+            tables: Mutex::new(HashMap::new()),
+        });
+        self
+    }
+
+    /// The contig's record table, scanned on first use. Held under the lock so
+    /// concurrent producers scan a contig once.
+    fn contig_records(&self, g: &GlobalIds, contig: &str) -> anyhow::Result<Arc<ContigRecords>> {
+        let mut tables = g
+            .tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(t) = tables.get(contig) {
+            return Ok(Arc::clone(t));
+        }
+        let t = Arc::new(ContigRecords::scan(&self.vcf_path, contig, self.ploidy)?);
+        tables.insert(contig.to_string(), Arc::clone(&t));
+        Ok(t)
     }
 
     /// Override the single-chunk size bound (tests only need a handful of
@@ -204,12 +339,13 @@ impl WindowFiller for VcfWindowFiller {
         let sample_indices = self.sample_indices[job.s_lo..job.s_hi].to_vec();
         let n_local_samples = sample_indices.len();
 
-        // Window-local -> dataset-global annotation-id remap is now per-variant via
+        // Window-local -> dataset-global annotation-id remap is per-variant via
         // `slot.global_v_idxs`, filled below by `fill_decoded_window` from genoray's
-        // `DenseChunk.global_idx` (not a scalar base added to a local index). VCF's
-        // genoray ids are hard-coded `-1` until Phase 3 (issue #305 follow-on), so
-        // `remap_annot_local_to_global` skips them and emits window-local ids — the
-        // known VCF gap; see that function's doc comment in `src/ffi/mod.rs`.
+        // `DenseChunk.global_idx` (not a scalar base added to a local index). genoray
+        // hard-codes VCF ids to `-1`, so when annotated output asks for global ids
+        // (`with_contig_bases`) the record source is wrapped in `GlobalIdSource`,
+        // which stamps `global_idx` (issue #305). Without it
+        // `remap_annot_local_to_global` skips the `-1`s and ids stay window-local.
 
         let source = VcfRecordSource::with_sample_indices(
             &self.vcf_path,
@@ -221,8 +357,17 @@ impl WindowFiller for VcfWindowFiller {
             job.regions.clone(),
             self.overlap,
         )?;
+        let source: Box<dyn RecordSource + Send> = match &self.global_ids {
+            Some(g) => Box::new(GlobalIdSource {
+                inner: source,
+                records: self.contig_records(g, &contig.name)?,
+                base: g.bases.get(&contig.name).copied().unwrap_or(0),
+                last: None,
+            }),
+            None => Box::new(source),
+        };
         let mut asm = ChunkAssembler::new(
-            Box::new(source),
+            source,
             n_local_samples,
             self.ploidy,
             self.fasta_path.as_deref(),
@@ -313,7 +458,8 @@ mod tests {
         vcf_sample_resolutions_reset();
         assert_eq!(vcf_sample_resolutions(), 0);
 
-        let filler = VcfWindowFiller::new(&fixture_path(), &["s1", "s2"], 2, None, false, &[]).unwrap();
+        let filler =
+            VcfWindowFiller::new(&fixture_path(), &["s1", "s2"], 2, None, false, &[]).unwrap();
         assert_eq!(
             vcf_sample_resolutions(),
             1,
@@ -370,7 +516,8 @@ mod tests {
         let _guard = crate::record_stream::transpose::FILLER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let filler = VcfWindowFiller::new(&fixture_path(), &["s1", "s2"], 2, None, false, &[]).unwrap();
+        let filler =
+            VcfWindowFiller::new(&fixture_path(), &["s1", "s2"], 2, None, false, &[]).unwrap();
         let job = RecordJob {
             contig_idx: 0,
             regions: vec![(0, 100)],
@@ -395,11 +542,42 @@ mod tests {
     /// A region with no variants must decode to the empty-CSR state (all-zero
     /// offsets over `n_samples*ploidy` haps, no variants), not an error.
     #[test]
+    fn vcf_filler_stamps_global_ids_for_narrowed_windows() {
+        let _guard = crate::record_stream::transpose::FILLER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Contig base 100: the SNP (ordinal 0) is global 100, the DEL (ordinal 1) 101.
+        let filler = VcfWindowFiller::new(&fixture_path(), &["s1", "s2"], 2, None, false, &[])
+            .unwrap()
+            .with_contig_bases(HashMap::from([("chr1".to_string(), 100)]));
+        let contig = ContigRef {
+            name: "chr1".into(),
+            ref_bytes: vec![b'A'; 100],
+        };
+        for (regions, want) in [
+            (vec![(0, 100)], vec![100, 101]),
+            // Starts past the SNP: the window-local id 0 is the DEL, global 101.
+            (vec![(15, 100)], vec![101]),
+        ] {
+            let job = RecordJob {
+                contig_idx: 0,
+                regions,
+                s_lo: 0,
+                s_hi: 2,
+            };
+            let mut slot = DecodedWindow::default();
+            filler.fill(&job, &contig, &mut slot).unwrap();
+            assert_eq!(slot.global_v_idxs, want);
+        }
+    }
+
+    #[test]
     fn vcf_filler_empty_window_is_all_zero_csr() {
         let _guard = crate::record_stream::transpose::FILLER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let filler = VcfWindowFiller::new(&fixture_path(), &["s1", "s2"], 2, None, false, &[]).unwrap();
+        let filler =
+            VcfWindowFiller::new(&fixture_path(), &["s1", "s2"], 2, None, false, &[]).unwrap();
         let job = RecordJob {
             contig_idx: 0,
             regions: vec![(500, 600)],
@@ -430,7 +608,8 @@ mod tests {
         let _guard = crate::record_stream::transpose::FILLER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let filler = VcfWindowFiller::new(&fixture_path(), &["s1", "s2"], 2, None, false, &[]).unwrap();
+        let filler =
+            VcfWindowFiller::new(&fixture_path(), &["s1", "s2"], 2, None, false, &[]).unwrap();
         // s_lo=1,s_hi=2 selects only s2.
         let job = RecordJob {
             contig_idx: 0,
