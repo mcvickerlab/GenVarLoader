@@ -224,17 +224,17 @@ pub fn split_to_flat(br: &BatchResultSplit) -> FlatChannels {
     for q in 0..n_q {
         let base = dense_pos.len() as i32;
         let Range { start: ss, end: se } = br.dense_snp_range[q].clone();
-        for j in ss..se {
-            dense_pos.push(br.dense_snp[j].position as i32);
-            dense_key.push(br.dense_snp[j].key as i32);
+        for v in &br.dense_snp[ss..se] {
+            dense_pos.push(v.position as i32);
+            dense_key.push(v.key as i32);
         }
         let Range {
             start: is_,
             end: ie,
         } = br.dense_indel_range[q].clone();
-        for j in is_..ie {
-            dense_pos.push(br.dense_indel[j].position as i32);
-            dense_key.push(br.dense_indel[j].key as i32);
+        for v in &br.dense_indel[is_..ie] {
+            dense_pos.push(v.position as i32);
+            dense_key.push(v.key as i32);
         }
         dense_range.push(base);
         dense_range.push(dense_pos.len() as i32);
