@@ -494,12 +494,11 @@ class _MixedTracksBackend(Protocol):
         row_starts: NDArray[np.int32],
         row_ends: NDArray[np.int32],
         engine: object | None = None,
-    ) -> tuple[_MixedRealign, NDArray[np.int32]]:
-        """Per-window realign state + deletion-extended track ends.
+    ) -> _MixedRealign:
+        """Per-window realign state.
 
         See `_Svar1Backend.mixed_realign_window` for the full contract every
-        conforming backend must satisfy (index spaces, row ordering, shapes,
-        and the exact 2-tuple return order).
+        conforming backend must satisfy (index spaces, row ordering, shapes).
 
         The `engine` argument is the drive's engine, for backends whose window
         decode the engine owns (the record backends); SVAR1/SVAR2 ignore it.
@@ -745,7 +744,7 @@ def _record_mixed_realign_window(
     row_starts: NDArray[np.int32],
     row_ends: NDArray[np.int32],
     engine: object | None = None,
-) -> "tuple[_MixedRealign, NDArray[np.int32]]":
+) -> "_MixedRealign":
     """One record-stream window's fused-kernel realign state (issue #375, Track B).
 
     Shared by `_VcfBackend` and `_PgenBackend`: the two differ only in their
@@ -781,13 +780,8 @@ def _record_mixed_realign_window(
     to the haplotype engine. Re-deriving raw bounds here would silently
     disagree with the haplotypes by up to `jitter` bases.
 
-    The deletion-extension formula for `t_ends_ext` is `_Svar1Backend`'s,
-    verbatim -- see that method's docstring for why it exists and why it
-    deliberately does not match the written WRITER's `chromEnd`. On every path
-    this branch's tests reach, `t_ends_ext` is a no-op (the default ragged
-    output and every `with_len(L)` case exercised here stay within the
-    unextended `t_ends`); it becomes load-bearing only under the `with_len`
-    parity gap `_Svar1Backend.mixed_realign_window` documents.
+    Tracks are queried over the un-extended `t_ends` only; see
+    `_Svar1Backend.mixed_realign_window` for why (issue #398).
     """
     from ._genotypes import get_diffs_sparse
 
@@ -863,21 +857,13 @@ def _record_mixed_realign_window(
         q_ends=row_ends,
         v_starts=v_starts,
     )
-    max_del_row = -diffs_w.clip(max=0).min(1)
-    region_max_del = max_del_row.reshape(n_reg, n_s).max(1)
-    t_ends_ext = np.ascontiguousarray(
-        t_ends.astype(np.int64) + region_max_del, np.int32
-    )
-    return (
-        _RealignWindow(
-            diffs=diffs_w,
-            geno_offsets=geno_offsets_w,
-            geno_offset_idx=geno_offset_idx_w,
-            geno_v_idxs=geno_v_idxs,
-            v_starts=v_starts,
-            ilens=ilens,
-        ),
-        t_ends_ext,
+    return _RealignWindow(
+        diffs=diffs_w,
+        geno_offsets=geno_offsets_w,
+        geno_offset_idx=geno_offset_idx_w,
+        geno_v_idxs=geno_v_idxs,
+        v_starts=v_starts,
+        ilens=ilens,
     )
 
 
@@ -1780,7 +1766,7 @@ class StreamingDataset:
                 f"{type(backend).__name__} sets supports_mixed_tracks without a "
                 "conforming mixed_realign_window."
             )
-            realign_w, t_ends_ext = backend.mixed_realign_window(
+            realign_w = backend.mixed_realign_window(
                 r_idx,
                 s_idx_w,
                 np.ascontiguousarray(t_starts, np.int32),
@@ -1790,16 +1776,13 @@ class StreamingDataset:
                 engine,
             )
         else:
-            # Un-realigned tracks stay in reference coordinates -- no
-            # deletion-extension read-ahead needed.
             realign_w = None
-            t_ends_ext = t_ends
 
         per_track = tb.read_window(
             r_idx,
             s_idx_w,
             np.ascontiguousarray(t_starts, np.int32),
-            np.ascontiguousarray(t_ends_ext, np.int32),
+            np.ascontiguousarray(t_ends, np.int32),
         )
         return _TrackWindow(
             # Flattened AND FFI-coerced ONCE per window, not once per batch per
@@ -4057,36 +4040,28 @@ class _Svar1Backend:
         row_starts: NDArray[np.int32],
         row_ends: NDArray[np.int32],
         engine: object | None = None,
-    ) -> tuple[_MixedRealign, NDArray[np.int32]]:
-        """One window's fused-kernel realign state + deletion-extended track ends.
+    ) -> _MixedRealign:
+        """One window's fused-kernel realign state.
 
         Moved verbatim out of the `to_iter` drive (issue #375): the drive used
         to reach into `_Svar1Backend`-only attributes directly, which is what
         made the mixed path SVAR1-only. This is the backend HALF of the
         `_MixedRealign` seam: a conforming backend must produce a
-        correctly-shaped state object plus extended ends from exactly this
+        correctly-shaped state object from exactly this
         signature -- see `_MixedTracksBackend` for the checked contract. All
         coordinate arrays below are 0-based, half-open reference coordinates
         unless noted.
 
-        `t_ends` is extended per REGION by that region's max deletion length
-        across the window's samples, because `_regions` is the raw BED while
-        the written path's intervals were extracted over the post-widening
-        `gvl_bed`. The formula (`row_lengths - diffs.clip(max=0).min(1)`) is
-        the read path's own, verbatim, from `_realigned_tracks_from_intervals`
-        and the WRITTEN reader (`_reconstruct.py:191`, `:382`); taking the
-        per-region max over the window's samples makes the query a superset of
-        every row's buffer, so it can never under-read.
-
-        It deliberately does NOT match the written WRITER's `chromEnd`
-        extension (`_write.py:1084`), which stores less than its own reader
-        asks for. On the default ragged output that asymmetry is inert
-        (re-alignment never reads past reference index `region_len - 1`), but
-        it IS observable when `with_len(L)` exceeds a deletion-shrunk
-        haplotype's natural length: streaming then fills the track's tail with
-        real signal read past the region end, while a written `Dataset`
-        zero-pads it. See `docs/source/dataset.md`'s "Known parity gap"
-        warning for the user-facing writeup; tracked as a follow-up.
+        Tracks are queried over the UN-extended `t_ends` (issue #398). An
+        earlier version extended the query by each region's max deletion
+        length, but the written WRITER only stores intervals out to the last
+        overlapping variant's end (`_write.py`, never by `max_del`), so a
+        written `Dataset` zero-pads a deletion-shrunk haplotype's track tail
+        when `with_len(L)` exceeds its natural length. Reading real signal
+        past the region end there made streaming disagree with it. On the
+        default ragged output the extension was unreachable
+        (re-alignment never reads past reference index `region_len - 1`), so
+        dropping it changes nothing but that fixed-length tail.
 
         Args:
             r_idx: `(n_regions,)` indices into `self._regions` -- region SORT
@@ -4099,12 +4074,12 @@ class _Svar1Backend:
                 MUST translate internally -- the way this implementation's
                 `read_window`/`_phys_sample_idx` do -- the caller never
                 performs that translation itself.
-            t_starts: `(n_regions,)` int32, one un-extended track query start
-                per region. Present for contract symmetry with `t_ends` and
-                for a future backend that may need it; this implementation
-                does not read it (the extension below is end-only).
-            t_ends: `(n_regions,)` int32, one un-extended track query end per
-                region -- the value this method extends.
+            t_starts: `(n_regions,)` int32, one track query start per region.
+                Present for contract symmetry; this implementation does not
+                read it.
+            t_ends: `(n_regions,)` int32, one track query end per region.
+                Present for contract symmetry; this implementation does not
+                read it.
             row_starts: `(n_regions * n_samples,)` int32, one track-row start
                 per (region, sample) pair, REGION-MAJOR SAMPLE-MINOR: row
                 `i * n_samples + j` is `(region r_idx[i], sample s_idx[j])`.
@@ -4120,49 +4095,35 @@ class _Svar1Backend:
                 comes from its on-disk CSR, not from a stream engine.
 
         Returns:
-            A 2-tuple `(realign_window, t_ends_ext)`, in that exact order:
-
-            - `realign_window`: a `_MixedRealign` (here, a `_RealignWindow`)
-              bundling this window's re-align state. `diffs` and
-              `geno_offset_idx` are `(n_regions * n_samples, ploidy)`,
-              region-major/sample-minor like `row_starts` with ploidy as the
-              FAST axis (haplotype `h` of row `i` is `geno_offset_idx[i,
-              h]`, flat index `i * ploidy + h`). `geno_offset_idx` is the
-              WINDOW-LOCAL half of the pair: a plain `arange` over this
-              window's own rows, so it addresses `geno_offsets`' columns and
-              nothing else. `geno_offsets` itself is `(2, n_regions *
-              n_samples * ploidy)` -- CSR `[start, stop)` pairs whose values
-              index `geno_v_idxs`, and for this backend they come straight
-              out of `read_window`, so they are ABSOLUTE offsets into the
-              store's `variant_idxs` mmap, NOT window-relative. A record
-              backend hands back offsets into its own decoded window table
-              instead; both are correct because the kernel only ever reaches
-              them via `geno_offset_idx`.
-              `geno_v_idxs`/`v_starts`/`ilens` are the per-variant tables
-              the kernel indexes through `geno_offset_idx`; for this backend
-              they are the store's dataset-GLOBAL memmaps, but a record
-              backend (VCF/PGEN) would hand back a window-LOCAL decoded
-              table instead (see `_RealignWindow`'s docstring) -- either
-              way the caller only ever reaches them through
-              `geno_offset_idx`, never as absolute dataset-global variant
-              indices.
-            - `t_ends_ext`: `(n_regions,)` int32, `t_ends` extended by each
-              region's max deletion length over `s_idx` -- one value PER
-              REGION, not per row. Feed this (not `t_ends`) to the track
-              backend's `read_window` so the interval query covers every
-              sample's realigned tail.
-
-            This computation assumes jitter is OFF for `_realign_tracks=True`
-            streams (the caller's `jitter>0` guard just above raises before
-            this method would ever be called with jittered bounds): an
-            un-translated extension over jittered `t_starts`/`t_ends` would
-            under-size the query relative to what the haplotype engine used.
+            A `_MixedRealign` (here, a `_RealignWindow`) bundling this window's
+            re-align state. `diffs` and
+            `geno_offset_idx` are `(n_regions * n_samples, ploidy)`,
+            region-major/sample-minor like `row_starts` with ploidy as the
+            FAST axis (haplotype `h` of row `i` is `geno_offset_idx[i,
+            h]`, flat index `i * ploidy + h`). `geno_offset_idx` is the
+            WINDOW-LOCAL half of the pair: a plain `arange` over this
+            window's own rows, so it addresses `geno_offsets`' columns and
+            nothing else. `geno_offsets` itself is `(2, n_regions *
+            n_samples * ploidy)` -- CSR `[start, stop)` pairs whose values
+            index `geno_v_idxs`, and for this backend they come straight
+            out of `read_window`, so they are ABSOLUTE offsets into the
+            store's `variant_idxs` mmap, NOT window-relative. A record
+            backend hands back offsets into its own decoded window table
+            instead; both are correct because the kernel only ever reaches
+            them via `geno_offset_idx`.
+            `geno_v_idxs`/`v_starts`/`ilens` are the per-variant tables
+            the kernel indexes through `geno_offset_idx`; for this backend
+            they are the store's dataset-GLOBAL memmaps, but a record
+            backend (VCF/PGEN) would hand back a window-LOCAL decoded
+            table instead (see `_RealignWindow`'s docstring) -- either
+            way the caller only ever reaches them through
+            `geno_offset_idx`, never as absolute dataset-global variant
+            indices.
         """
         from ._genotypes import get_diffs_sparse
 
         n_rows = len(row_starts)
         P = self.ploidy
-        n_s = len(s_idx)
         o_starts, o_stops = self.read_window(r_idx, s_idx)
         geno_offsets_w = np.stack([o_starts, o_stops])
         geno_offset_idx_w = np.arange(n_rows * P, dtype=np.intp).reshape(n_rows, P)
@@ -4175,21 +4136,13 @@ class _Svar1Backend:
             q_ends=row_ends,
             v_starts=self._v_starts,
         )
-        max_del_row = -diffs_w.clip(max=0).min(1)
-        region_max_del = max_del_row.reshape(len(r_idx), n_s).max(1)
-        t_ends_ext = np.ascontiguousarray(
-            t_ends.astype(np.int64) + region_max_del, np.int32
-        )
-        return (
-            _RealignWindow(
-                diffs=diffs_w,
-                geno_offsets=geno_offsets_w,
-                geno_offset_idx=geno_offset_idx_w,
-                geno_v_idxs=self.geno_v_idxs,
-                v_starts=self._v_starts,
-                ilens=self._ilens,
-            ),
-            t_ends_ext,
+        return _RealignWindow(
+            diffs=diffs_w,
+            geno_offsets=geno_offsets_w,
+            geno_offset_idx=geno_offset_idx_w,
+            geno_v_idxs=self.geno_v_idxs,
+            v_starts=self._v_starts,
+            ilens=self._ilens,
         )
 
     def generate_batch(
@@ -4340,7 +4293,7 @@ class _Svar2Backend:
         # Issue #375 Track A perf: the "sync" drive calls `read_window` once per
         # window, then (when mixed tracks are on) `mixed_realign_window` calls
         # `read_window` again for the SAME `(r_idx, s_idx)` to compute
-        # `t_ends_ext` -- a second live `svar2_read_window`/`find_ranges` Rust
+        # its diffs -- a second live `svar2_read_window`/`find_ranges` Rust
         # query that would otherwise duplicate the first. Memoize the single
         # most recent window here so the second call is a cache hit instead of
         # a second round-trip. Keyed on the coerced arrays' bytes, not
@@ -4424,7 +4377,7 @@ class _Svar2Backend:
         # Issue #375 Track A perf: memoized so `mixed_realign_window`'s own
         # `read_window(r_idx, s_idx)` call for the SAME window (the "sync"
         # drive calls this once per window; the mixed seam calls it again to
-        # compute `t_ends_ext`) is a cache hit instead of a second live Rust
+        # compute its diffs) is a cache hit instead of a second live Rust
         # `find_ranges` query. See `__init__`'s `_window_cache` comment.
         cache_key = (r_idx.tobytes(), s_idx.tobytes())
         # Snapshot into a local rather than reading `self._window_cache`
@@ -4613,13 +4566,10 @@ class _Svar2Backend:
         row_starts: NDArray[np.int32],
         row_ends: NDArray[np.int32],
         engine: object | None = None,
-    ) -> tuple[_MixedRealign, NDArray[np.int32]]:
-        """One window's split-kernel realign state + deletion-extended track ends.
+    ) -> _MixedRealign:
+        """One window's split-kernel realign state.
 
-        Same contract and the same deletion-extension formula as
-        `_Svar1Backend.mixed_realign_window` -- see that docstring for why the
-        extension exists and why it deliberately does not match the written
-        WRITER's `chromEnd`. The source of `diffs` differs: SVAR1 walks a CSR
+        Same contract as `_Svar1Backend.mixed_realign_window`. The source of `diffs` differs: SVAR1 walks a CSR
         in numpy (`get_diffs_sparse`), SVAR2 asks the read-bound kernel
         (`hap_diffs_from_svar2_readbound`), which is the same call the written
         SVAR2 path makes (`Svar2Haps._haplotype_diffs`).
@@ -4674,21 +4624,13 @@ class _Svar2Backend:
             np.int32,
         ).reshape(n_rows, P)
 
-        max_del_row = -diffs.clip(max=0).min(1)
-        region_max_del = max_del_row.reshape(len(r_idx), n_s).max(1)
-        t_ends_ext = np.ascontiguousarray(
-            t_ends.astype(np.int64) + region_max_del, np.int32
-        )
-        return (
-            _Svar2Realign(
-                store=self._store,
-                contig=contig,
-                ploidy=P,
-                gi=gi,
-                diffs=diffs,
-                shifts=shifts,
-            ),
-            t_ends_ext,
+        return _Svar2Realign(
+            store=self._store,
+            contig=contig,
+            ploidy=P,
+            gi=gi,
+            diffs=diffs,
+            shifts=shifts,
         )
 
 
@@ -4858,7 +4800,7 @@ class _VcfBackend:
         row_starts: NDArray[np.int32],
         row_ends: NDArray[np.int32],
         engine: object | None = None,
-    ) -> tuple[_MixedRealign, NDArray[np.int32]]:
+    ) -> _MixedRealign:
         """See `_Svar1Backend.mixed_realign_window` for the full contract.
 
         Both record backends delegate to the shared
@@ -5096,7 +5038,7 @@ class _PgenBackend:
         row_starts: NDArray[np.int32],
         row_ends: NDArray[np.int32],
         engine: object | None = None,
-    ) -> tuple[_MixedRealign, NDArray[np.int32]]:
+    ) -> _MixedRealign:
         """See `_Svar1Backend.mixed_realign_window` for the full contract.
 
         Both record backends delegate to the shared

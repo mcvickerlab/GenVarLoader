@@ -784,8 +784,7 @@ def test_supports_mixed_tracks_flags_match_mixed_realign_window_protocol():
     # with exactly the checked protocol's signature -- parameter names AND
     # their annotations AND the return annotation, not just the names. The
     # names alone would not catch the failure this test exists for: a Track
-    # that returns `(t_ends_ext, realign_window)` instead of
-    # `(realign_window, t_ends_ext)` keeps every parameter name identical.
+    # whose return type drifts keeps every parameter name identical.
     #
     # NOTE: `pyrefly`, not this test, is the PRIMARY gate on shape -- it
     # reports `unsafe-overlap` at the `isinstance(backend,
@@ -814,8 +813,8 @@ def test_supports_mixed_tracks_flags_match_mixed_realign_window_protocol():
         assert list(actual_sig.parameters) == list(expected_sig.parameters)
         assert actual_sig.return_annotation == expected_sig.return_annotation, (
             f"{backend.__name__}.mixed_realign_window's RETURN type has "
-            "drifted from the _MixedTracksBackend protocol (a swapped "
-            "2-tuple keeps every parameter name identical, so only this "
+            "drifted from the _MixedTracksBackend protocol (a changed "
+            "return type keeps every parameter name identical, so only this "
             "assert would catch it):\n"
             f"  protocol: {expected_sig.return_annotation}\n"
             f"  backend:  {actual_sig.return_annotation}"
@@ -1075,3 +1074,32 @@ def test_iteration_order_reports_whether_it_is_active(streaming_tracks_fixture):
     small = gvl.StreamingDataset(f.bed, tracks=f.bigwigs, max_mem="1KB")
     assert small._window_samples < len(f.samples)
     assert small.iteration_order_is_active is True
+
+
+@pytest.mark.parametrize("L", [17, 18, 19, 20])
+def test_fixed_length_past_deletion_shrunk_hap_matches_written(
+    streaming_tracks_fixture, L
+):
+    """Issue #398: re-aligned tracks past a deletion-shrunk haplotype's end.
+
+    Region 1's haplotype has natural length 18 (of 20bp), so `L = 19, 20` asks
+    for output beyond where the haplotype's re-aligned track ends. The written
+    path zero-pads that tail; streaming must not fill it with signal read from
+    beyond the region end. `L = 18` is the boundary below the regime and `L = 17`
+    a sanity point.
+    """
+    f = streaming_tracks_fixture
+    sds = gvl.StreamingDataset(
+        f.bed, reference=f.reference_path, variants=f.svar_path, tracks=f.bigwigs
+    ).with_len(L)
+    written = (
+        gvl.Dataset.open(f.dataset_path, reference=f.reference_path)
+        .with_tracks("alpha")
+        .with_len(L)
+    )
+    for data, r_idx, s_idx in sds.to_iter(batch_size=4, return_indices=True):
+        _, tracks = data
+        for i in range(len(r_idx)):
+            r, s = int(r_idx[i]), int(s_idx[i])
+            _, exp_tracks = written[r, s]
+            _assert_cell_equal(tracks[i], exp_tracks, ctx=f"cell (r={r}, s={s}): ")
