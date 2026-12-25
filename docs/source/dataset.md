@@ -141,7 +141,7 @@ len(pairs)  # 3, the rows of pair_table
 haps, pos = pairs[:2]  # an int, slice, integer array or boolean mask
 ```
 
-The table is a DataFrame or a path to a csv, tsv, txt, parquet, arrow or ipc file, with the columns `chrom`, `chromStart`, `chromEnd` and `sample`, and optionally `strand`. Row order is kept, pairs may repeat, and the whole table is available as `pairs.table`. Only the samples named in the table are opened, and rows with the same coordinates, strand and landmarks share one region. A missing column, a null coordinate, strand or sample, or a sample the store lacks raises a `ValueError`. In csv, tsv and txt files, `chrom` and `sample` are read as strings, so IDs like `007` keep their zeros. `landmarks=` names a column of [landmark positions](#landmark-positions); lists of landmarks need a DataFrame, parquet or arrow.
+The table is a DataFrame or a path to a csv, tsv, txt, parquet, arrow or ipc file, with the columns `chrom`, `chromStart`, `chromEnd` and `sample`, and optionally `strand`. Row order is kept, pairs may repeat, and the whole table is available as `pairs.table`. Only the samples named in the table are opened, and rows with the same coordinates, strand and landmarks share one region. A missing column, a null or invalid coordinate or strand, a null sample, or a sample the store lacks raises a `ValueError`. In csv, tsv and txt files, `chrom` and `sample` are read as strings, so IDs like `007` keep their zeros. `landmarks=` names a column of [landmark positions](#landmark-positions); lists of landmarks need a DataFrame, parquet or arrow.
 
 To pick pairs from any other unspliced dataset, for example one with tracks, pass region and sample indices into it. Element `i` is `ds[r_idx[i], s_idx[i]]`:
 
@@ -177,6 +177,14 @@ loader = pairs.to_dataloader(
 ```
 
 `shuffle=True` draws a new order of the pairs on every `iter(loader)`, in every mode. A `sampler` yields positions in the pairs. The buffered modes compute output sizes for the listed pairs only, never for the grid.
+
+In the buffered modes, `buffer_bytes` (2 GiB by default) limits the size of a chunk's output, not peak memory. For a `PairDataset` and a plain `Dataset` alike, `.svar3` haplotypes of a chunk that spans several contigs need much more memory while they are assembled, and are slower to read. If you shuffle regions from several contigs, use a smaller buffer, such as 64 MiB:
+
+```python
+loader = pairs.to_dataloader(
+    batch_size=64, shuffle=True, mode="buffered", buffer_bytes=64 * 2**20
+)
+```
 
 ### Pairs or the full grid?
 
