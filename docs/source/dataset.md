@@ -92,7 +92,7 @@ ds = ds.with_landmarks(None)  # turn off
 
 `pos` is a dense int32 array of shape `(batch, ploidy, K)`, with the leading dimensions shaped like the haplotypes'. It is the last data output, `(haps, pos)` or `(haps, tracks, pos)`, and any indices from `to_dataloader(return_indices=True)` come after it. A `transform` receives it as one more argument. `K` is the longest row of the column or array, so it is the same for every batch; shorter rows and nulls are padded with `-1`. The order within a row is kept and duplicates are allowed.
 
-A column covers every region, even on a subset. An array covers the regions of `ds.regions` at the time of the call, so on a subset the other regions get all `-1`. [`with_region_columns()`](api.md#genvarloader.Dataset.with_region_columns) adds a column to a dataset you already have.
+A column covers every region, even on a subset. An array covers the regions of `ds.regions` at the time of the call, so on a subset the other regions get all `-1`. [`with_region_columns()`](api.md#genvarloader.Dataset.with_region_columns) adds a column to a dataset you already have; it needs one row per region of the full dataset, in the order of `ds.to_full_dataset().regions`, even on a subset. Landmarks survive `subset_to` and `to_full_dataset`.
 
 `pos[..., p, k]` indexes haplotype `p` exactly as returned:
 

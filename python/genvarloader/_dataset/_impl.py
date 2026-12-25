@@ -1422,9 +1422,11 @@ class Dataset:
         """Return a copy with columns added to (or replaced in) the regions table.
 
         The expressions are evaluated with :meth:`polars.DataFrame.with_columns` over
-        **all** regions of the full dataset in the order of :attr:`regions` (the input
-        order, not the on-disk order), ignoring any :meth:`subset_to`, so a row index
-        such as ``pl.int_range(pl.len())`` is a key that stays stable across subsets.
+        **all** regions of the full dataset, ignoring any :meth:`subset_to`. A Series or
+        expression therefore follows the full dataset's input order
+        (``ds.to_full_dataset().regions``, not the on-disk order), which is not the order
+        of :attr:`regions` when regions are subset. A row index such as
+        ``pl.int_range(pl.len())`` is a key that stays stable across subsets.
         The new columns then show up in :attr:`regions`.
         Region coordinates cannot change: the ``chrom``, ``chromStart``, ``chromEnd``
         and ``strand`` columns must come out identical.
