@@ -114,7 +114,7 @@ def test_seeded_jitter_and_shifts(): ...  # same rng, jitter, deterministic=Fals
 
 ### Task 3: `PairDataset.to_dataloader`
 
-**Files:** Modify `_pairs.py`, `python/genvarloader/_chunked.py` (`ChunkPlanner`), `_torch.py`, `_buffered_loader.py`, `_double_buffered_loader.py`, `_impl.py`. Test: `tests/unit/dataset/test_output_bytes_dummy_variant.py`, create `tests/dataset/test_pairs_loaders.py`.
+**Files:** Modify `_pairs.py`, `python/genvarloader/_chunked.py` (`ChunkPlanner`), `_torch.py`, `_buffered_loader.py`, `_double_buffered_loader.py`, `_impl.py`. Test: `tests/unit/test_chunk_planner.py`, create `tests/dataset/test_pairs_loaders.py`.
 
 **Interfaces:**
 - Consumes: the merged #481–#483 loader code. **Read it before Step 1**; it owns per-epoch reshuffling, consumer-side `return_indices`/`transform`, and sampler batching. Extend those helpers instead of adding a second copy.
@@ -139,7 +139,7 @@ def test_spawned_worker(): ...                  # mode=None, num_workers=1, spaw
 ```
   In `tests/gpu/test_hap_device_delivery.py`, add one `to_dataloader(device=...)` test comparing with CPU reads.
 
-- [ ] **Step 2: Run in parallel** `srun -c 4 --mem=16G pixi run -e dev pytest tests/unit/dataset/test_output_bytes_dummy_variant.py -q` and `srun -c 8 --mem=32G pixi run -e dev pytest tests/dataset/test_pairs_loaders.py -q`. Expected: the new tests FAIL.
+- [ ] **Step 2: Run in parallel** `srun -c 4 --mem=16G pixi run -e dev pytest tests/unit/test_chunk_planner.py -q` and `srun -c 8 --mem=32G pixi run -e dev pytest tests/dataset/test_pairs_loaders.py -q`. Expected: the new tests FAIL.
 - [ ] **Step 3: Implement the planner change.** The size of instance `i` is `bytes_per_instance[i]` for a 1-D array, else `bytes_per_instance[r_idx[i], s_idx[i]]`.
 - [ ] **Step 4: Implement `to_dataloader`.** The sampler yields pair indices in `range(len(self))`. For `mode=None`, use a torch dataset, module-level so it pickles, that returns `self[idx]` and appends the pair indices. For buffered modes, get sizes once with `dataset._output_bytes_per_instance(self.r_idx, self.s_idx, include_offsets=...)`, then index them, `r_idx` and `s_idx` by each epoch's pair order. Move `Dataset.to_dataloader`'s deferred/device check for buffered modes and its device wrapping into helpers that both classes call.
 - [ ] **Step 5: Run in parallel** the Step 2 commands and `srun -c 8 --mem=32G pixi run -e dev pytest tests/dataset/test_from_svar3_loaders.py tests/unit/test_buffered_loader.py tests/unit/test_double_buffered_loader.py tests/dataset/test_landmarks_loaders.py -q`. Run `tests/gpu` if a GPU is free, else report it as not run. Expected: PASS.
