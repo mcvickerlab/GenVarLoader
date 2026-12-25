@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 from unittest import mock
 
+import awkward as ak
 import numpy as np
 import polars as pl
 import pytest
@@ -252,33 +253,90 @@ def test_uneven_batch_sampler(written_tracks, src, mode):
     _run(_check_uneven_batch_sampler, mode, written_tracks[1], src[1])
 
 
+def _rows(haps, tracks, pos) -> list[str]:
+    """The contents of each instance of a batch.
+
+    Tracks are flattened because ``double_buffered`` drops the track axis of ragged
+    tracks, for a ``Dataset`` too: (batch, ploidy, length), not (batch, 1, ploidy, length).
+    """
+    tracks = [ak.flatten(t, axis=None).to_list() for t in tracks.to_ak()]
+    return [
+        repr(row)
+        for row in zip(haps.to_ak().to_list(), tracks, pos.tolist(), strict=True)
+    ]
+
+
 def _check_landmarks_and_tracks(mode, path, ref):
     r, s = _cells(_haps(path, ref))
     ds = gvl.Dataset.open(path, reference=ref).with_seqs("haplotypes")
-    pairs = gvl.PairDataset(ds.with_tracks("bw").with_landmarks(_LANDMARKS), r, s)
+    ds = ds.with_tracks("bw").with_landmarks(_LANDMARKS)
     # Ragged haplotypes and tracks, so sizes differ between pairs.
-    dl = pairs.to_dataloader(
+    dl = gvl.PairDataset(ds, r, s).to_dataloader(
         batch_size=_BATCH,
         shuffle=True,
         return_indices=True,
         mode=mode,
         buffer_bytes=20_000,
     )
-    seen = []
-    for *batch, idx in dl:
-        want = pairs[np.asarray(idx)]
-        assert len(batch) == len(want) == 3
-        for got, w in zip(batch[:2], want[:2], strict=True):
-            _assert_same(got, w)
-        assert (want[2] >= 0).any()
-        np.testing.assert_array_equal(np.asarray(batch[2]), want[2])
-        seen.extend(np.asarray(idx).tolist())
+    seen, rows = [], []
+    for haps, tracks, pos, idx in dl:
+        idx, pos = np.asarray(idx), np.asarray(pos)
+        want_haps, want_tracks, want_pos = ds[r[idx], s[idx]]
+        _assert_same(haps, want_haps)
+        _assert_same(tracks, want_tracks)
+        assert (want_pos >= 0).any()
+        np.testing.assert_array_equal(pos, want_pos)
+        seen.extend(idx.tolist())
+        rows.extend(_rows(haps, tracks, pos))
     assert sorted(seen) == list(range(_N)) != seen
+    # The contents cover every pair too, whatever the indices say.
+    want_rows = _rows(*ds[r, s])
+    assert len(set(want_rows)) == _N_UNIQUE
+    assert sorted(rows) == sorted(want_rows)
 
 
 @pytest.mark.parametrize("mode", _MODES)
 def test_landmarks_and_tracks(written_tracks, src, mode):
     _run(_check_landmarks_and_tracks, mode, written_tracks[1], src[1])
+
+
+def _check_variants(mode, path, ref):
+    r, s = _cells(_haps(path, ref))
+    fields = ["alt", "ilen", "start", "ref"]
+    ds = gvl.Dataset.open(path, reference=ref, var_fields=fields).with_tracks(False)
+    ds = ds.with_seqs("variants")
+    dl = gvl.PairDataset(ds, r, s).to_dataloader(
+        batch_size=_BATCH,
+        shuffle=True,
+        return_indices=True,
+        mode=mode,
+        buffer_bytes=4_000,
+    )
+
+    def contents(rv) -> list[str]:
+        """The variants of each instance of a batch, all fields together."""
+        assert set(rv.fields) == set(fields)
+        return [
+            repr([[[v[f] for f in fields] for v in hap] for hap in row])
+            for row in rv.to_ak().to_list()
+        ]
+
+    seen, rows = [], []
+    for rv, idx in dl:
+        idx = np.asarray(idx)
+        got = contents(rv)
+        assert got == contents(ds[r[idx], s[idx]])
+        seen.extend(idx.tolist())
+        rows.extend(got)
+    assert sorted(seen) == list(range(_N)) != seen
+    want_rows = contents(ds[r, s])
+    assert len(set(want_rows)) > _N_UNIQUE // 2
+    assert sorted(rows) == sorted(want_rows)
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_variants(written_tracks, src, mode):
+    _run(_check_variants, mode, written_tracks[1], src[1])
 
 
 def _check_never_sizes_the_grid(mode, path, ref):
