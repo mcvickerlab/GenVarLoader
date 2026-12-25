@@ -157,8 +157,8 @@ pairs = gvl.PairDataset(ds, r_idx, s_idx)   # from any unspliced Dataset
   `BatchSampler` with uneven batches (a short final batch is fine).
 - `return_indices=True` appends the pair indices, not region and sample indices. It and `transform` work in
   every mode, applied on the consumer side, because users need the indices to join labels.
-- As on `Dataset`, `shuffle=True` in buffered modes draws one order when the loader is built. Document this:
-  build a new loader each epoch to reshuffle.
+- As on `Dataset`, `shuffle=True` draws a new order on every `iter(loader)`, in every mode. Buffered modes
+  kept one order per loader until #481 was fixed.
 - Buffered modes compute byte sizes for the listed pairs only. The chunk planner therefore accepts sizes per
   instance as well as the current grid.
 

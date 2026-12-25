@@ -115,6 +115,73 @@ A column covers every region, even on a subset. An array covers the regions of `
 
 Landmarks need a `.svar3` dataset (written, or opened with `from_svar3`) with unspliced, untranslated `"haplotypes"` output. Anything else (`.svar`, `.svar2`, VCF/PGEN-written datasets, other `with_seqs` kinds, `splice_info`, `HapOpt(translate=True)`) raises a `ValueError` naming the setting, whichever order the settings were applied in. They work with every `to_dataloader()` mode that the dataset otherwise supports. With `HapOpt(deferred=True)` or `HapOpt(device=...)`, a read returns `(HapPayload, pos)` or `(DeviceHaps, pos)`.
 
+## Sparse pairs
+
+A `Dataset` is a grid: every region with every sample. When only some cells matter, such as one gene per measured sample or a sampled set of training examples, [`gvl.PairDataset`](api.md#genvarloader.PairDataset) is a one-dimensional dataset over a list of (region, sample) pairs. [`PairDataset.from_svar3()`](api.md#genvarloader.PairDataset.from_svar3) builds one from a table and a `.svar3` store, without writing anything:
+
+```python
+import genvarloader as gvl
+import polars as pl
+
+pair_table = pl.DataFrame(
+    {
+        "chrom": ["chr1", "chr1", "chr2"],
+        "chromStart": [0, 100, 20],
+        "chromEnd": [60, 160, 80],
+        "sample": ["NA12878", "HG00096", "NA12878"],
+        "strand": ["+", "-", "+"],  # optional
+        "sites": [[10, 40], [120], [50]],  # optional landmarks
+        "label": [0.3, 1.2, -0.5],  # any other columns are kept
+    }
+)
+pairs = gvl.PairDataset.from_svar3(
+    "cohort.svar3", pair_table, "ref.fa", landmarks="sites"
+)
+len(pairs)  # 3, the rows of pair_table
+haps, pos = pairs[:2]  # an int, slice, integer array or boolean mask
+```
+
+The table is a DataFrame or a path to a csv, tsv, txt, parquet, arrow or ipc file, with the columns `chrom`, `chromStart`, `chromEnd` and `sample`, and optionally `strand`. Row order is kept, pairs may repeat, and the whole table is available as `pairs.table`. Only the samples named in the table are opened, and rows with the same coordinates, strand and landmarks share one region. A missing column, a null coordinate, strand or sample, or a sample the store lacks raises a `ValueError`. In csv, tsv and txt files, `chrom` and `sample` are read as strings, so IDs like `007` keep their zeros. `landmarks=` names a column of [landmark positions](#landmark-positions); lists of landmarks need a DataFrame, parquet or arrow.
+
+To pick pairs from any other unspliced dataset, for example one with tracks, pass region and sample indices into it. Element `i` is `ds[r_idx[i], s_idx[i]]`:
+
+```python
+ds = gvl.Dataset.open("dataset.gvl", reference="ref.fa").with_seqs("haplotypes")
+pairs = gvl.PairDataset(ds, r_idx=[0, 0, 5], s_idx=[2, 7, 2])
+```
+
+Here `pairs.table` is `None`, unless you pass a DataFrame with one row per pair as `table=`.
+
+`with_len`, `with_seqs`, `with_tracks` and `with_settings` work as on `Dataset` and return a new `PairDataset`. There is no `PairDataset.with_landmarks`: use `landmarks=` in `from_svar3`, or call `with_landmarks` on the dataset before wrapping it, with values per region rather than per pair. Splicing is not supported.
+
+### Loading pairs with labels
+
+[`PairDataset.to_dataloader()`](api.md#genvarloader.PairDataset.to_dataloader) takes the arguments of `Dataset.to_dataloader()` and supports the same modes. With `return_indices=True` each batch ends with one array of positions in the pairs, rather than region and sample indices, so it selects the batch's rows of `pairs.table`:
+
+```python
+loader = pairs.to_dataloader(batch_size=64, shuffle=True, return_indices=True)
+for haps, pos, idx in loader:
+    labels = pairs.table["label"][idx.numpy()]
+```
+
+A `transform` receives the indices last, so it can do the join itself:
+
+```python
+labels = pairs.table["label"].to_numpy()
+loader = pairs.to_dataloader(
+    batch_size=64,
+    shuffle=True,
+    return_indices=True,
+    transform=lambda haps, pos, idx: (haps, pos, labels[idx]),
+)
+```
+
+`shuffle=True` draws a new order of the pairs on every `iter(loader)`, in every mode. A `sampler` yields positions in the pairs. The buffered modes compute output sizes for the listed pairs only, never for the grid.
+
+### Pairs or the full grid?
+
+Use a `Dataset` when you want all or most samples at every region, or need splicing. It addresses the grid without listing its cells, and [`subset_to()`](api.md#genvarloader.Dataset.subset_to) covers any selection that is itself a grid (some regions, each with the same samples). Use a `PairDataset` when the samples differ between regions, when pairs should repeat, or when each pair has its own label.
+
 ## Obtaining ragged, variable, or fixed length data
 
 The [`Dataset.output_length`](api.md#genvarloader.Dataset.output_length) setting changes whether it returns ragged, variable, or fixed length data. For the ragged case, the data is returned exactly as it exists in the dataset. For example, suppose we define the personalized dataset from above:

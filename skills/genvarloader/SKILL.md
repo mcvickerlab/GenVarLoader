@@ -1,6 +1,6 @@
 ---
 name: genvarloader
-description: Use when writing or reading GenVarLoader (gvl) datasets — preparing VCF/PGEN/SVAR variant sources with bcftools/plink2, calling gvl.write, configuring gvl.Dataset for haplotype/reference/annotated/variants output modes, attaching BigWig or Table tracks, setting up spliced haplotypes from a GTF, choosing track insertion-fill strategies for indels, or filtering variants by allele frequency.
+description: Use when writing or reading GenVarLoader (gvl) datasets — preparing VCF/PGEN/SVAR variant sources with bcftools/plink2, calling gvl.write, configuring gvl.Dataset for haplotype/reference/annotated/variants output modes, attaching BigWig or Table tracks, loading a sparse list of (region, sample) pairs, setting up spliced haplotypes from a GTF, choosing track insertion-fill strategies for indels, or filtering variants by allele frequency.
 ---
 
 # GenVarLoader Public API
@@ -139,6 +139,31 @@ haps, pos = ds[r_idx, s_idx]     # pos: int32, (batch, ploidy, K)
 - **`pos[..., p, k]`** is the index in haplotype `p` exactly as returned (after jitter, shifts, reverse-complement). A SNP or the anchor base of an indel maps to the ALT allele's first base. It indexes haplotype-realigned tracks too (not `realign_tracks=False` tracks).
 - **`-1`** means the haplotype does not have that base (deleted, outside the returned window, cut off by a shift or fixed length, or off the contig), or the row has no `k`-th landmark.
 - **Limits:** unspliced, untranslated `"haplotypes"` output only; anything else raises `ValueError` naming the setting, in either order of application.
+
+## Sparse (region, sample) pairs (`gvl.PairDataset`)
+
+A one-dimensional dataset over a list of pairs instead of the regions x samples grid. Element `i` is `dataset[r_idx[i], s_idx[i]]`.
+
+```python
+pairs = gvl.PairDataset.from_svar3(
+    "cohort.svar3",            # or a genoray.SparseVar3
+    "pairs.parquet",           # polars DataFrame, or csv/tsv/txt/parquet/arrow/ipc path
+    "ref.fa",
+    landmarks=None,            # a pairs column of integers or lists of integers
+    # max_jitter=0, jitter=0, rng=False, deterministic=True, rc_neg=True, var_fields=None as in Dataset.from_svar3
+)
+pairs = gvl.PairDataset(ds, r_idx, s_idx, table=None)  # over any unspliced Dataset; indices into ds
+
+pairs[0]                       # one instance, no batch dimension; also slices, integer arrays, boolean masks
+loader = pairs.to_dataloader(batch_size=64, shuffle=True, return_indices=True)
+for haps, idx in loader:       # (haps, pos, idx) with landmarks
+    labels = pairs.table["label"][idx.numpy()]
+```
+
+- **Table columns:** `chrom`, `chromStart`, `chromEnd`, `sample`, optional `strand` (no aliases). Row order is kept, pairs may repeat, and the whole table with any extra columns is `pairs.table`. csv/tsv/txt files read `chrom` and `sample` as strings; list landmarks need a DataFrame, parquet or arrow. Missing columns, nulls in the columns above, an empty table or a sample the store lacks raise `ValueError`.
+- **Regions:** rows with the same coordinates, strand and landmarks share one region of `pairs.dataset`; only the named samples are opened. `pairs.r_idx` / `pairs.s_idx` index into `pairs.dataset`.
+- **Pair indices:** `to_dataloader(return_indices=True)` appends *one* array of positions in the pairs (not `Dataset`'s `(r_idx, s_idx)`), and `transform` gets it last. A `sampler` yields positions in the pairs too. Otherwise `to_dataloader` has `Dataset.to_dataloader`'s arguments, modes and restrictions, including a fresh shuffle on every `iter(loader)`.
+- **Configuring:** `with_len`, `with_seqs`, `with_tracks` and `with_settings` return a new `PairDataset`. There is no `with_landmarks`: use `landmarks=`, or call `Dataset.with_landmarks` (values per region) before wrapping. Spliced datasets and `splice_info` raise `ValueError`.
 
 ## `.svar2` — the read-bound sparse variant format
 
@@ -723,6 +748,7 @@ See `docs/source/format.md` for the full schema, versioning, and SVAR-link detai
 | SVAR back-reference / migration       | `python/genvarloader/_dataset/_svar_link.py`           |
 | `.svar3` back-reference / haplotype reads | `python/genvarloader/_dataset/_svar3_link.py`, `_svar3_haps.py` |
 | Landmark positions (`with_landmarks`) | `python/genvarloader/_dataset/_landmarks.py`, `src/reconstruct/landmarks.rs`, `docs/source/dataset.md` ("Landmark positions") |
+| `PairDataset` (sparse pairs) | `python/genvarloader/_dataset/_pairs.py`, `docs/source/dataset.md` ("Sparse pairs") |
 | `Dataset.from_svar3` (write-free open, recipes) | `python/genvarloader/_dataset/_from_svar3.py`, `_recipe.py` |
 | `.svar2` back-reference / read-bound wiring | `python/genvarloader/_dataset/_svar2_link.py`, `_svar2_haps.py` |
 | `.svar2` sparse range-cache layout (write/read/concat) | `python/genvarloader/_dataset/_svar2_ranges.py` |

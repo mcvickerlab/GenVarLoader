@@ -33,7 +33,8 @@ only** (no map-style random access).
   data layout. `to_iter()` is the one entry point; `to_torch_dataset()`/`to_dataloader()` are thin
   wrappers. This is what makes the double buffer unconditionally safe — the next window is always
   known, so prefetch is never speculative. ("Pairwise" `(region, sample)` reads are a map-style
-  artifact of `gvl.Dataset` and have no place here.)
+  artifact of `gvl.Dataset` and have no place here; sparse pairs are served by `gvl.PairDataset`,
+  not `StreamingDataset`.)
 - **Window ≫ batch; the window is the read granularity.** One backend read per *window*
   (R regions × all samples × ploidy, cartesian); a batch is a *slice* of the reconstructed window,
   never its own read.

@@ -105,13 +105,13 @@ Open a written dataset with [`Dataset.open()`](#genvarloader.Dataset.open), or a
 
 ### Sparse (region, sample) pairs
 
-[`PairDataset`](#genvarloader.PairDataset) reads a list of (region, sample) pairs of a dataset rather than every combination.
+[`PairDataset`](#genvarloader.PairDataset) reads a list of (region, sample) pairs of a dataset rather than every combination. Build one from a table of pairs and an SVAR3 store with [`PairDataset.from_svar3()`](#genvarloader.PairDataset.from_svar3), or from any unspliced [`Dataset`](#genvarloader.Dataset).
 
 ```{eval-rst}
 .. currentmodule:: genvarloader
 
 .. autoclass:: PairDataset
-    :members: dataset, r_idx, s_idx, table, __len__, __getitem__, with_len, with_seqs, with_tracks, with_settings
+    :members: from_svar3, dataset, r_idx, s_idx, table, __len__, __getitem__, with_len, with_seqs, with_tracks, with_settings, to_dataloader
 ```
 
 ### Streaming (write-free)
