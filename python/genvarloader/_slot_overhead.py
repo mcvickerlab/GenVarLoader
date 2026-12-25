@@ -65,7 +65,7 @@ def slot_overhead_bytes(dataset) -> int:
             structure serialized per chunk.
 
     Returns:
-        Bytes to add to peak_chunk_bytes when sizing a double_buffered shm slot,
+        Bytes to add to slot_bytes when sizing a double_buffered shm slot,
         floored at 4096 (covers the header-adjacent slack the format has always
         assumed).
     """

@@ -159,3 +159,40 @@ def test_reference_plus_tracks_exact():
     got = ds._output_bytes_per_instance(r, s)
     expected = _materialized_nbytes_per_instance(ds, r, s)
     np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("output_length", [5, "variable"])
+@pytest.mark.parametrize("tracks", [False, True])
+@pytest.mark.parametrize("kind", ["reference", "haplotypes", "annotated", None])
+def test_dense_output_counts_padding(kind, tracks, output_length):
+    """Dense rows are charged at their padded length, not their ragged length."""
+    ds = gvl.get_dummy_dataset().with_settings(deterministic=True).with_seqs(kind)
+    if not tracks:
+        if kind is None:
+            pytest.skip("no output")
+        ds = ds.with_tracks(False)
+    ds = ds.with_len(output_length)
+    r, s = (i.ravel() for i in np.indices(ds.shape))
+    out = ds[r, s]
+    out = out if isinstance(out, tuple) else (out,)
+    arrays = []
+    for o in out:
+        is_haps = isinstance(o, gvl.AnnotatedHaps)
+        arrays += [o.haps, o.var_idxs, o.ref_coords] if is_haps else [o]
+    got = ds._output_bytes_per_instance(r, s)
+    np.testing.assert_array_equal(got, sum(a.nbytes for a in arrays) // len(r))
+
+
+def test_variable_flat_output_is_not_padded():
+    """Flat output stays ragged on the wire, whatever the output length."""
+    ds = (
+        gvl.get_dummy_dataset()
+        .with_settings(deterministic=True)
+        .with_seqs("haplotypes")
+        .with_tracks(False)
+        .with_output_format("flat")
+    )
+    np.testing.assert_array_equal(
+        ds.with_len("variable")._output_bytes_per_instance(),
+        ds._output_bytes_per_instance(),
+    )
