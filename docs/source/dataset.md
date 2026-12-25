@@ -82,7 +82,7 @@ ds = gvl.Dataset.from_svar3("cohort.svar3", bed, reference="ref.fa").with_seqs(
     "haplotypes"
 )
 
-ds = ds.with_landmarks("sites")  # integer or list-of-integer column of ds.regions
+ds = ds.with_landmarks("sites")  # integer, list or array of integers column of ds.regions
 haps, pos = ds[0, 0]  # pos: int32, (ploidy, K=2)
 haps, pos = ds[:, :]  # pos: int32, (regions, samples, ploidy, 2); region 1 has pos[..., 1] == -1
 
@@ -90,17 +90,17 @@ ds = ds.with_landmarks([[10, 40], [120, 130]])  # (n_regions, K) integers, in ds
 ds = ds.with_landmarks(None)  # turn off
 ```
 
-`pos` is a dense int32 array of shape `(batch, ploidy, K)`, with the leading dimensions shaped like the haplotypes'. It is the last data output, `(haps, pos)` or `(haps, tracks, pos)`, and any indices from `to_dataloader(return_indices=True)` come after it. A `transform` receives it as one more argument. `K` is the longest row of the column or array, so it is the same for every batch; shorter rows and nulls are padded with `-1`. The order within a row is kept and duplicates are allowed.
+`pos` is a dense int32 array of shape `(batch, ploidy, K)`, with the leading dimensions shaped like the haplotypes'. It is the last data output, `(haps, pos)` or `(haps, tracks, pos)`, and any indices from `to_dataloader(return_indices=True)` come after it. A `transform` receives it as one more argument. `K` is the longest row of the column or array, so it is the same for every batch; shorter rows and nulls are padded with `-1`, and masked entries of a NumPy masked array give `-1`. The order within a row is kept and duplicates are allowed.
 
 A column covers every region, even on a subset. An array covers the regions of `ds.regions` at the time of the call, so on a subset the other regions get all `-1`. [`with_region_columns()`](api.md#genvarloader.Dataset.with_region_columns) adds a column to a dataset you already have; it needs one row per region of the full dataset, in the order of `ds.to_full_dataset().regions`, even on a subset. Landmarks survive `subset_to` and `to_full_dataset`.
 
-`pos[..., p, k]` indexes haplotype `p` exactly as returned:
+`pos[..., p, k]` indexes haplotype `p` exactly as returned. `-1` is also a valid NumPy index that reads the last base, so mask with `pos >= 0` before indexing.
 
 | Landmark base | Result |
 |---|---|
 | Copied from the reference | Index of that base |
 | Replaced by a SNP | Index of the ALT base |
-| Anchor base of an insertion or deletion | Index of the allele's first base |
+| Anchor base of an insertion or deletion | Index of the allele's first base in reference orientation (its last, as returned, on a reverse-complemented row) |
 | Removed by a deletion, including one starting before the window | `-1` |
 | Outside the returned window, including cut off by a shift or a fixed length | `-1` |
 | Outside the contig (padding) | `-1` |
@@ -111,7 +111,7 @@ A column covers every region, even on a subset. An array covers the regions of `
 - On reverse-complemented (negative strand) rows, `pos` indexes the reverse-complemented haplotype.
 - Jitter moves the window, not the landmark: a landmark outside the BED region but inside the jittered window has a valid index.
 - `var_filter="exonic"` applies to positions as it does to bases.
-- Haplotype-realigned tracks share the haplotype's indices, so `pos` indexes them too. With `realign_tracks=False`, tracks stay in reference coordinates and `pos` does not index them.
+- Haplotype-realigned tracks share the haplotype's indices, so `pos` indexes them too, with one exception (a known bug): with `deterministic=False` and a fixed length, tracks of haplotypes without variants currently ignore the random shift. Use `deterministic=True` when indexing tracks with `pos`. With `realign_tracks=False`, tracks stay in reference coordinates and `pos` does not index them.
 
 Landmarks need a `.svar3` dataset (written, or opened with `from_svar3`) with unspliced, untranslated `"haplotypes"` output. Anything else (`.svar`, `.svar2`, VCF/PGEN-written datasets, other `with_seqs` kinds, `splice_info`, `HapOpt(translate=True)`) raises a `ValueError` naming the setting, whichever order the settings were applied in. They work with every `to_dataloader()` mode that the dataset otherwise supports. With `HapOpt(deferred=True)` or `HapOpt(device=...)`, a read returns `(HapPayload, pos)` or `(DeviceHaps, pos)`.
 

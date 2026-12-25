@@ -128,15 +128,15 @@ ds = gvl.Dataset.from_svar3(
 Where genomic coordinates (splice sites, TSSs, polyA sites, QTL positions) fall in each haplotype, returned by the same read as the haplotype.
 
 ```python
-ds = ds.with_landmarks("sites")  # integer or list-of-integer column of ds.regions
+ds = ds.with_landmarks("sites")  # integer, list or array of integers column of ds.regions
 ds = ds.with_landmarks(array)    # (n_regions, K) integers, rows in ds.regions order
 ds = ds.with_landmarks(None)     # off
 haps, pos = ds[r_idx, s_idx]     # pos: int32, (batch, ploidy, K)
 ```
 
-- **Input:** 0-based coordinates on the region's contig. A column covers every region (even on a subset); an array covers the current `ds.regions`, and regions outside it get `-1`. Values are read at call time. Add a column with `ds.with_region_columns(sites=pl.Series(...))`: one row per region of the full dataset, in `ds.to_full_dataset().regions` order.
+- **Input:** 0-based coordinates on the region's contig. A column covers every region (even on a subset); an array covers the current `ds.regions`, and regions outside it get `-1`, as do masked entries of a NumPy masked array. Values are read at call time. Add a column with `ds.with_region_columns(sites=pl.Series(...))`: one row per region of the full dataset, in `ds.to_full_dataset().regions` order.
 - **Output order:** `pos` is the last data output, `(haps, pos)` or `(haps, tracks, pos)`; `to_dataloader(return_indices=True)` indices come after it, and `transform` receives it as an extra argument. `HapOpt(deferred=True / device=...)` gives `(HapPayload, pos)` / `(DeviceHaps, pos)`. Works in every `to_dataloader` mode the dataset otherwise supports.
-- **`pos[..., p, k]`** is the index in haplotype `p` exactly as returned (after jitter, shifts, reverse-complement). A SNP or the anchor base of an indel maps to the ALT allele's first base. It indexes haplotype-realigned tracks too (not `realign_tracks=False` tracks).
+- **`pos[..., p, k]`** is the index in haplotype `p` exactly as returned (after jitter, shifts, reverse-complement). A SNP or the anchor base of an indel maps to the ALT allele's first base. It indexes haplotype-realigned tracks too (not `realign_tracks=False` tracks), except that with `deterministic=False` and a fixed length, tracks of haplotypes without variants currently ignore the random shift (known bug): use `deterministic=True` when indexing tracks with `pos`.
 - **`-1`** means the haplotype does not have that base (deleted, outside the returned window, cut off by a shift or fixed length, or off the contig), or the row has no `k`-th landmark.
 - **Limits:** unspliced, untranslated `"haplotypes"` output only; anything else raises `ValueError` naming the setting, in either order of application.
 
