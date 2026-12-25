@@ -256,6 +256,29 @@ def test_dataloader_device(written, src, device, output_length):
     assert res.returncode == 0, res.stderr[-4000:]
 
 
+def test_pair_dataloader_device(written, src, device):
+    _, ref = src
+    _, p3 = written
+    ds = _open(p3, ref)
+    rng = np.random.default_rng(0)
+    r, s = rng.integers(0, ds.shape[0], 20), rng.integers(0, ds.shape[1], 20)
+    r[7], s[7] = r[0], s[0]  # a repeated pair
+    pairs = gvl.PairDataset(ds, r, s)
+    dl = pairs.to_dataloader(
+        batch_size=6, shuffle=True, device=device, return_indices=True
+    )
+    assert isinstance(dl, DeviceDataLoader)
+    seen = []
+    for haps, idx in dl:
+        idx = np.asarray(idx)
+        _assert_dev_equal(haps, ds[r[idx], s[idx]])
+        seen.extend(idx.tolist())
+    assert sorted(seen) == list(range(20)) != seen
+    for mode in ("buffered", "double_buffered"):
+        with pytest.raises(ValueError, match="mode="):
+            pairs.to_dataloader(mode=mode, device=device)
+
+
 class _Wrap(td.Dataset):
     def __init__(self, ds):
         self.ds = ds

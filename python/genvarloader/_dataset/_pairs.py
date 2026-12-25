@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -16,6 +17,10 @@ from ._reference import Reference
 
 if TYPE_CHECKING:
     import genoray
+    import torch
+    import torch.utils.data as td
+
+    from .._gpu._loader import DeviceDataLoader
 
 
 def _indices(idx: ArrayLike, n: int, name: str) -> NDArray[np.intp]:
@@ -302,3 +307,103 @@ class PairDataset:
         if kwargs.get("splice_info"):
             raise ValueError("PairDataset does not support splicing.")
         return self._wrap(self.dataset.with_settings(**kwargs))
+
+    def to_dataloader(
+        self,
+        batch_size: int = 1,
+        shuffle: bool = False,
+        sampler: td.Sampler | Iterable | None = None,
+        num_workers: int = 0,
+        collate_fn: Callable | None = None,
+        pin_memory: bool = False,
+        drop_last: bool = False,
+        timeout: float = 0,
+        worker_init_fn: Callable | None = None,
+        multiprocessing_context: Callable | None = None,
+        generator: torch.Generator | None = None,
+        *,
+        prefetch_factor: int | None = None,
+        persistent_workers: bool = False,
+        pin_memory_device: str = "",
+        return_indices: bool = False,
+        transform: Callable | None = None,
+        mode: Literal["buffered", "double_buffered"] | None = None,
+        buffer_bytes: int = 2 * 1024**3,
+        copy: bool = True,
+        heartbeat_seconds: float = 60.0,
+        device: str | torch.device | None = None,
+    ) -> td.DataLoader | DeviceDataLoader:
+        """Convert the pairs to a PyTorch :class:`DataLoader <torch.utils.data.DataLoader>`.
+
+        Works like
+        :meth:`Dataset.to_dataloader <genvarloader.Dataset.to_dataloader>`, with the same
+        arguments, defaults and supported combinations, except that it loads the
+        listed pairs, and ``sampler`` and ``return_indices`` use positions in them.
+        Requires PyTorch to be installed.
+
+        Args:
+            batch_size: How many pairs per batch to load.
+            shuffle: Whether to draw a new order of the pairs every epoch.
+            sampler: Yields positions in the pairs, or lists of them as batches.
+            num_workers: As ``Dataset.to_dataloader``'s.
+            collate_fn: As ``Dataset.to_dataloader``'s.
+            pin_memory: As ``Dataset.to_dataloader``'s.
+            drop_last: As ``Dataset.to_dataloader``'s.
+            timeout: As ``Dataset.to_dataloader``'s.
+            worker_init_fn: As ``Dataset.to_dataloader``'s.
+            multiprocessing_context: As ``Dataset.to_dataloader``'s.
+            generator: As ``Dataset.to_dataloader``'s.
+            prefetch_factor: As ``Dataset.to_dataloader``'s.
+            persistent_workers: As ``Dataset.to_dataloader``'s.
+            pin_memory_device: As ``Dataset.to_dataloader``'s.
+            return_indices: Whether to append one array with the position in the pairs
+                of each instance to each batch, such that ``pairs.table[idx]`` has the
+                batch's rows of :attr:`table`.
+            transform: Called on each batch as ``transform(*data)``, or
+                ``transform(*data, idx)`` with ``return_indices=True``.
+            mode: As ``Dataset.to_dataloader``'s.
+            buffer_bytes: As ``Dataset.to_dataloader``'s.
+            copy: As ``Dataset.to_dataloader``'s.
+            heartbeat_seconds: As ``Dataset.to_dataloader``'s.
+            device: As ``Dataset.to_dataloader``'s.
+
+        Returns:
+            As ``Dataset.to_dataloader``.
+
+        Raises:
+            ImportError: As ``Dataset.to_dataloader``.
+            ValueError: As ``Dataset.to_dataloader``.
+
+        Examples:
+            .. code-block:: python
+
+                loader = pairs.to_dataloader(
+                    batch_size=64, shuffle=True, return_indices=True
+                )
+                for haps, idx in loader:
+                    labels = pairs.table["label"][idx.numpy()]
+        """
+        return self.dataset._make_dataloader(
+            pairs=(self.r_idx, self.s_idx),
+            batch_size=batch_size,
+            shuffle=shuffle,
+            sampler=sampler,
+            num_workers=num_workers,
+            collate_fn=collate_fn,
+            pin_memory=pin_memory,
+            drop_last=drop_last,
+            timeout=timeout,
+            worker_init_fn=worker_init_fn,
+            multiprocessing_context=multiprocessing_context,
+            generator=generator,
+            prefetch_factor=prefetch_factor,
+            persistent_workers=persistent_workers,
+            pin_memory_device=pin_memory_device,
+            return_indices=return_indices,
+            transform=transform,
+            mode=mode,
+            buffer_bytes=buffer_bytes,
+            copy=copy,
+            heartbeat_seconds=heartbeat_seconds,
+            device=device,
+        )
