@@ -224,6 +224,8 @@ Returned in place of the ragged containers when a Dataset uses [`with_output_for
 .. currentmodule:: genvarloader
 
 .. autofunction:: to_nested_tensor
+
+.. autoclass:: StratifiedSampler
 ```
 
 ### GPU variant windows and haplotypes

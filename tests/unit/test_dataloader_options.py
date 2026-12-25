@@ -4,10 +4,12 @@ Covers fresh epoch orders (#481), ``return_indices``/``transform`` (#482) and
 ``sampler`` batching (#483).
 """
 
+from dataclasses import replace
+
 import genvarloader as gvl  # eagerly loads numpy in the order torch expects
 import numpy as np
+import polars as pl
 import pytest
-from genvarloader._torch import StratifiedSampler
 
 from tests._fast_producers import forkserver_producers  # noqa: F401
 
@@ -179,7 +181,7 @@ def test_transform(ds, mode, return_indices):
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("drop_last", [False, True])
 def test_index_sampler_is_batched(ds, mode, drop_last):
-    sampler = StratifiedSampler(*ds.shape, shuffle=True, seed=0)
+    sampler = gvl.StratifiedSampler(*ds.shape, shuffle=True, seed=0)
     dl = ds.to_dataloader(sampler=sampler, batch_size=4, drop_last=drop_last, mode=mode)
     expected = _cut(list(sampler), 4)
     if drop_last:

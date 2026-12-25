@@ -441,13 +441,12 @@ if TORCH_AVAILABLE:
         Args:
             n_regions (int): Number of regions.
             n_samples (int): Number of samples.
-            shuffle (bool, optional): Whether to shuffle the dataset, by default False.
+            shuffle (bool, optional): Whether to shuffle the regions and samples, by default False.
+                The order is drawn once, when the sampler is created, and repeats every epoch.
             seed (int, optional): Random seed, by default None.
 
         Examples:
-            >>> n_regions = 10
-            >>> n_samples = 100
-            >>> sampler = StratifiedSampler(n_regions, n_samples)
+            >>> sampler = gvl.StratifiedSampler(*ds.shape)
             >>> dl = ds.to_dataloader(batch_size=7, sampler=sampler, drop_last=True)
         """
 

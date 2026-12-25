@@ -509,7 +509,7 @@ Modes:
 
 **`sampler=`** (every mode) is iterated once per epoch and yields either:
 
-- single indices (e.g. `RandomSampler`): grouped by `batch_size` / `drop_last`. Even the default `batch_size=1` gives a leading batch dimension.
+- single indices (e.g. `RandomSampler`, or `gvl.StratifiedSampler(*ds.shape)`, which walks all samples of one region before the next, so batches span many samples): grouped by `batch_size` / `drop_last`. Even the default `batch_size=1` gives a leading batch dimension.
 - index lists (e.g. `BatchSampler`): each list is one batch and `batch_size` is ignored. `drop_last` is ignored too with `mode=None`; the buffered modes use it to drop a short final batch. The buffered modes raise `ValueError` if batches differ in size, except a shorter final one; use `mode=None` for uneven batches.
 
 Preconditions (all raise `ValueError` at construction unless noted):
@@ -657,6 +657,7 @@ Source: `python/genvarloader/_dataset/_streaming.py`.
 - `gvl.DummyVariant` — frozen dataclass used with `with_settings(dummy_variant=...)`. Fields and defaults: `start: int = -1`, `ilen: int = 0`, `dosage: float = 0.0`, `ref: bytes = b"N"`, `alt: bytes = b"N"`, `info: dict = {}`. Unspecified `info` keys default to `0` for integer columns and `NaN` for float columns. Source: `python/genvarloader/_dataset/_flat_variants.py`.
 - `gvl.migrate(path)` — upgrade a dataset's track intervals to format 3.0 **in place**: pre-2.0 array-of-structs are first converted to arrays, then every track under `intervals/<track>/` and `annot_intervals/<track>/` is re-encoded compactly and `metadata.json` is bumped. Streaming, idempotent, crash-safe. A no-op (with leftover cleanup) on an already-3.0 dataset. Source: `python/genvarloader/_dataset/_migrate.py`, `_track_codec.py`. (Distinct from `gvl.migrate_svar_link`, which upgrades legacy SVAR symlink layouts.)
 - `gvl.to_nested_tensor(ragged)` — convert to a PyTorch nested tensor (requires `torch`).
+- `gvl.StratifiedSampler(n_regions, n_samples, shuffle=False, seed=None)` — sampler for `to_dataloader(sampler=...)` that puts as many different samples as possible in each batch (requires `torch`). With `shuffle=True` the order is drawn once at construction and repeats every epoch.
 - `gvl.get_dummy_dataset()` — small in-memory dataset for examples/tests.
 - `gvl.RefDataset` — reference-only dataset (no genotypes).
 - `gvl.Table` — core interval-track source backed by a Rust COITrees overlap engine. Zero-based half-open coordinates; positive-width intervals assumed. Usable directly as a `tracks=` or `annot_tracks=` source in `gvl.write` and `gvl.update`. No extra install required — ships as part of the core package. CI-covered via a brute-force numpy oracle + property tests.

@@ -38,7 +38,7 @@ from ._flat import _Flat as FlatRagged
 from ._flat import _FlatAnnotatedHaps as FlatAnnotatedHaps
 from ._ragged import FlatIntervals, RaggedAnnotatedHaps, RaggedIntervals
 from ._table import Table
-from ._torch import to_nested_tensor
+from ._torch import StratifiedSampler, to_nested_tensor
 from ._types import AnnotatedHaps, StrIdx
 from ._variants._sitesonly import DatasetWithSites, SitesSchema, sites_vcf_to_table
 
@@ -104,6 +104,7 @@ __all__ = [
     "Repeat5p",
     "Repeat5pNormalized",
     "SitesSchema",
+    "StratifiedSampler",
     "StreamingDataset",
     "StrIdx",
     "Table",
