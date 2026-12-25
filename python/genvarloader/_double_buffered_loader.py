@@ -195,8 +195,9 @@ def _build_producer_schema(ds: "Dataset") -> dict:
             schema["reference_in_memory"] = not isinstance(ref_data, np.memmap)
 
     if ds._landmarks is not None:
-        # On-disk region order over the full dataset: valid as is in the producer.
-        schema["landmarks"] = ds._landmarks.coords
+        # In input order over the full dataset. The producer applies its own map to
+        # its sorted order, which may break ties between equal regions differently.
+        schema["landmarks"] = ds._landmarks.coords[ds._idxer.full_region_idxs]
 
     return schema
 
@@ -388,7 +389,8 @@ class _DoubleBufferedIterable:
         free.set()
 
     def __iter__(self):
-        plan = self._epochs.draw()
+        idx, plan = self._epochs.draw()
+        batch_idxs = slice_chunk(idx, plan.batch_size)
         self._epoch += 1
         epoch = self._epoch
 
@@ -409,7 +411,7 @@ class _DoubleBufferedIterable:
         for i, chunk in enumerate(chunks[:2]):
             self._request(i, chunk)
 
-        for i, (chunk_r, chunk_s, _nb) in enumerate(chunks):
+        for i in range(len(chunks)):
             slot_idx = self._wait_oldest()
 
             _n_inst, views = read_chunk(
@@ -418,11 +420,12 @@ class _DoubleBufferedIterable:
             views = _reshape_ragged_for_chunk(views, int(_n_inst))
             chunk_output: object = tuple(views) if len(views) > 1 else views[0]
 
-            for batch, (r_idx, s_idx) in zip(
-                slice_chunk(chunk_output, plan.batch_size),
-                slice_chunk((chunk_r, chunk_s), plan.batch_size),
+            # A chunk is whole batches. Its batches come first in the zip, so that none
+            # of the epoch's indices are lost when it ends.
+            for batch, batch_idx in zip(
+                slice_chunk(chunk_output, plan.batch_size), batch_idxs
             ):
-                yield self._finish_batch(batch, r_idx, s_idx)
+                yield self._finish_batch(batch, batch_idx)
                 if self._epoch != epoch:
                     raise RuntimeError(
                         "This mode='double_buffered' iterator was replaced by a newer"
@@ -489,8 +492,9 @@ def make_double_buffered_dataset(
             or :meth:`Dataset.from_svar3`; the producer rebuilds it from its recipe).
         epochs: Draws the order and chunks of each epoch. Its ``slot_bytes`` sizes
             each of the two shared-memory slots.
-        finish_batch: Called as ``finish_batch(batch, r_idx, s_idx)`` on every
-            mini-batch in the consuming process; its return value is yielded.
+        finish_batch: Called as ``finish_batch(batch, idx)`` on every mini-batch,
+            with its indices from the sampler, in the consuming process; its return
+            value is yielded.
         copy: If True (default), batches own their data. If False, zero-copy views
             are returned — valid only until the next batch is yielded.
         heartbeat_seconds: Seconds to wait per slot before checking producer liveness.

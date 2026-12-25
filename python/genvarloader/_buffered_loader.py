@@ -24,21 +24,23 @@ def make_buffered_dataset(
     Args:
         dataset: The gvl Dataset to read from.
         epochs: Draws the order and chunks of each epoch.
-        finish_batch: Called as ``finish_batch(batch, r_idx, s_idx)`` on every
-            mini-batch; its return value is yielded.
+        finish_batch: Called as ``finish_batch(batch, idx)`` on every mini-batch,
+            with its indices from the sampler; its return value is yielded.
     """
     import torch.utils.data as td
 
     class BufferedTorchDataset(td.IterableDataset):
         def __iter__(self):
-            plan = epochs.draw()
+            idx, plan = epochs.draw()
+            batch_idxs = slice_chunk(idx, plan.batch_size)
             for chunk_r, chunk_s, _n in plan:
                 chunk = dataset[chunk_r, chunk_s]
-                for batch, (r_idx, s_idx) in zip(
-                    slice_chunk(chunk, plan.batch_size),
-                    slice_chunk((chunk_r, chunk_s), plan.batch_size),
+                # A chunk is whole batches. Its batches come first in the zip, so that
+                # none of the epoch's indices are lost when it ends.
+                for batch, batch_idx in zip(
+                    slice_chunk(chunk, plan.batch_size), batch_idxs
                 ):
-                    yield finish_batch(batch, r_idx, s_idx)
+                    yield finish_batch(batch, batch_idx)
 
         def __len__(self) -> int:
             return len(epochs)

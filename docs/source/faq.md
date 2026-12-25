@@ -126,6 +126,10 @@ A pure deletion's ALT is its anchor base on both backends (e.g. `b"G"` for `GTA>
 
 Indels upstream of a site move it to a different index on each haplotype. On a `.svar3` dataset, [`Dataset.with_landmarks()`](api.md#genvarloader.Dataset.with_landmarks) takes the genomic coordinates of splice sites, TSSs or any other bases of interest, and each haplotype read also returns their indices (`-1` where the haplotype lacks the base). This needs unspliced `"haplotypes"` output, so use windows around the sites as regions rather than `splice_info`. See [Landmark positions](dataset.md#landmark-positions).
 
+## How do I load only some (region, sample) pairs?
+
+Use [`gvl.PairDataset`](api.md#genvarloader.PairDataset). `gvl.PairDataset.from_svar3("cohort.svar3", "pairs.parquet", "ref.fa")` reads a table with one row per pair (`chrom`, `chromStart`, `chromEnd`, `sample` and optionally `strand`) and opens only the regions and samples it names. `gvl.PairDataset(ds, r_idx, s_idx)` does the same over any unspliced `Dataset`, with labels in an optional `table=`. Both are indexed by pair and have a `to_dataloader()`; with `return_indices=True`, `pairs.table` gives the labels of each batch. If every region uses the same samples, `Dataset.subset_to()` is enough. See [Sparse pairs](dataset.md#sparse-pairs).
+
 ## Can variant flanks show the sample's haplotype instead of the reference?
 
 Yes. By default the ride-along `FlatVariants.flank_tokens` and the `ref_window`/`alt_window` of `"variant-windows"` take their flanking bases from the reference genome. Set `flank_source="haplotype"` to take them from the haplotype that carries the variant instead, so neighbouring SNPs and indels on the same haplotype show up in the flanks:

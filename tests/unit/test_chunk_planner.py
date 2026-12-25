@@ -81,6 +81,31 @@ def test_peak_chunk_bytes_reported():
     assert planner.peak_chunk_bytes == 100
 
 
+def test_plan_accepts_per_instance_sizes():
+    rng = np.random.default_rng(0)
+    grid = rng.integers(1, 100, (6, 5))
+    # In epoch order, with repeats.
+    r, s = rng.integers(0, 6, 43), rng.integers(0, 5, 43)
+    kwargs = dict(r_idx=r, s_idx=s, batch_size=4, slot_bytes=700)
+    by_cell = ChunkPlanner(bytes_per_instance=grid, **kwargs)
+    by_instance = ChunkPlanner(bytes_per_instance=grid[r, s], **kwargs)
+    assert by_instance.peak_chunk_bytes == by_cell.peak_chunk_bytes
+    got, want = list(by_instance), list(by_cell)
+    assert len(got) == len(want) > 2
+    assert len({len(chunk_r) for chunk_r, _, _ in want}) > 1
+    for (got_r, got_s, got_n), (want_r, want_s, want_n) in zip(got, want):
+        np.testing.assert_array_equal(got_r, want_r)
+        np.testing.assert_array_equal(got_s, want_s)
+        assert got_n == want_n
+
+
+@pytest.mark.parametrize("n_sizes", [3, 5])
+def test_plan_wrong_number_of_sizes_raises(n_sizes):
+    idx = np.zeros(4, dtype=np.int64)
+    with pytest.raises(ValueError, match="one size per instance"):
+        ChunkPlanner(idx, idx, 2, np.ones(n_sizes, dtype=np.int64), slot_bytes=100)
+
+
 # ---------------------------------------------------------------------------
 # Task 7: slice_chunk parity tests against real dataset outputs
 # ---------------------------------------------------------------------------

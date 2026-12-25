@@ -14,7 +14,8 @@ class ChunkPlanner:
     Walks the (r_idx, s_idx) sequence in order; accumulates
     bytes_per_instance[r, s] in mini-batch increments. When the next mini-batch
     would push the running sum above slot_bytes, closes the chunk on the
-    nearest mini-batch boundary.
+    nearest mini-batch boundary. ``bytes_per_instance`` is either the (R, S) grid
+    or 1-D with one size per instance, in the order of r_idx and s_idx.
 
     Iteration yields (chunk_r_idx, chunk_s_idx, n_batches_in_chunk).
 
@@ -45,7 +46,15 @@ class ChunkPlanner:
         # final batch may be partial (drop_last=False); its bytes are summed into
         # a trailing batch_totals entry so chunk packing and peak-byte sizing
         # account for it like any other batch.
-        per_inst = bytes_per_instance[self.r_idx, self.s_idx].astype(np.int64)
+        if bytes_per_instance.ndim == 1:
+            if len(bytes_per_instance) != n:
+                raise ValueError(
+                    "1-D bytes_per_instance must have one size per instance, but has"
+                    f" {len(bytes_per_instance)} for {n} instances."
+                )
+            per_inst = bytes_per_instance.astype(np.int64)
+        else:
+            per_inst = bytes_per_instance[self.r_idx, self.s_idx].astype(np.int64)
         n_full = n // batch_size
         full_totals = (
             per_inst[: n_full * batch_size].reshape(n_full, batch_size).sum(-1)

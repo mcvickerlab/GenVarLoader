@@ -19,7 +19,7 @@ from .._ragged import (
     RaggedSeqs,
     RaggedTracks,
 )
-from .._torch import TORCH_AVAILABLE, TorchDataset, get_dataloader
+from .._torch import TORCH_AVAILABLE, Pairs, TorchDataset, get_dataloader
 from .._types import AnnotatedHaps, Idx, StrIdx
 from .._utils import warn_deprecated
 from ._track_codec import row_lengths
@@ -1494,11 +1494,15 @@ class Dataset:
 
     @property
     def samples(self) -> list[str]:
-        """The samples in the dataset, sorted lexicographically.
+        """The samples in the dataset, in the order that sample indices refer to.
 
-        Lexicographic order is not the numeric order a phenotype table usually
-        carries (``"1000"`` sorts before ``"999"``), so align external tables to
-        this list by name rather than by position.
+        Datasets written by :func:`gvl.write <genvarloader.write>` sort them
+        lexicographically, and :meth:`from_svar3` keeps the order of its
+        ``samples`` argument (by default the store's). A subset has the order given
+        to :meth:`subset_to`. Neither is necessarily the order of an external
+        table such as phenotypes (lexicographically, ``"1000"`` sorts before
+        ``"999"``), so align such tables to this list by name rather than by
+        position.
         """
         return self._idxer.samples
 
@@ -2586,11 +2590,20 @@ class Dataset:
                     Depending on how transforms are implemented, they can easily introduce a dataloading bottleneck. If you find
                     dataloading is slow, it's often a good idea to try disabling your transform to see if it's impacting throughput.
         """
+        return self._torch_dataset(return_indices, transform)
+
+    def _torch_dataset(
+        self,
+        return_indices: bool,
+        transform: Callable | None,
+        pairs: Pairs | None = None,
+    ) -> TorchDataset:
+        """:meth:`to_torch_dataset`, over the whole grid or only over ``pairs``."""
         if self.output_length == "ragged":
             logger.warning(
                 '`output_length` is currently set to "ragged" and ragged output cannot be converted to PyTorch Tensors.'
             )
-        return TorchDataset(self, return_indices, transform)
+        return TorchDataset(self, return_indices, transform, pairs)
 
     def to_dataloader(
         self,
@@ -2695,6 +2708,52 @@ class Dataset:
                 when a batch does not fit in the buffer or the :code:`sampler` yields batches of uneven size. This
                 happens before the first batch of the affected epoch or, for the default sequential order, right away.
         """
+        return self._make_dataloader(
+            batch_size=batch_size,
+            shuffle=shuffle,
+            sampler=sampler,
+            num_workers=num_workers,
+            collate_fn=collate_fn,
+            pin_memory=pin_memory,
+            drop_last=drop_last,
+            timeout=timeout,
+            worker_init_fn=worker_init_fn,
+            multiprocessing_context=multiprocessing_context,
+            generator=generator,
+            prefetch_factor=prefetch_factor,
+            persistent_workers=persistent_workers,
+            pin_memory_device=pin_memory_device,
+            return_indices=return_indices,
+            transform=transform,
+            mode=mode,
+            buffer_bytes=buffer_bytes,
+            copy=copy,
+            heartbeat_seconds=heartbeat_seconds,
+            device=device,
+        )
+
+    def _make_dataloader(
+        self,
+        *,
+        return_indices: bool,
+        transform: Callable | None,
+        mode: Literal["buffered", "double_buffered"] | None,
+        device: str | torch.device | None,
+        pairs: Pairs | None = None,
+        **kwargs: Any,
+    ) -> td.DataLoader | DeviceDataLoader:
+        """:meth:`to_dataloader`, over the whole grid or only over ``pairs``.
+
+        Args:
+            return_indices: As :meth:`to_dataloader`'s, but with ``pairs`` one array of
+                positions in them is appended.
+            transform: As :meth:`to_dataloader`'s.
+            mode: As :meth:`to_dataloader`'s.
+            device: As :meth:`to_dataloader`'s.
+            pairs: Region and sample indices to load. The sampler then yields positions
+                in them.
+            **kwargs: The other arguments of :meth:`to_dataloader`.
+        """
         if self._landmarks is not None:
             self._check_landmarks()
         if device is not None:
@@ -2725,21 +2784,11 @@ class Dataset:
             # because they need access to _output_bytes_per_instance and raw indexing.
             return get_dataloader(
                 dataset=self,
-                batch_size=batch_size,
-                shuffle=shuffle,
-                sampler=sampler,
-                num_workers=num_workers,
-                collate_fn=collate_fn,
-                pin_memory=pin_memory,
-                drop_last=drop_last,
-                generator=generator,
-                pin_memory_device=pin_memory_device,
                 mode=mode,
-                buffer_bytes=buffer_bytes,
-                copy=copy,
-                heartbeat_seconds=heartbeat_seconds,
                 return_indices=return_indices,
                 transform=transform,
+                pairs=pairs,
+                **kwargs,
             )
         dataset = self
         gpu_ref = None
@@ -2750,21 +2799,7 @@ class Dataset:
             dataset = self._as_deferred()
             gpu_ref = get_gpu_reference(self._require_reference(), eff_device)
         loader = get_dataloader(
-            dataset=dataset.to_torch_dataset(return_indices, transform),
-            batch_size=batch_size,
-            shuffle=shuffle,
-            sampler=sampler,
-            num_workers=num_workers,
-            collate_fn=collate_fn,
-            pin_memory=pin_memory,
-            drop_last=drop_last,
-            timeout=timeout,
-            worker_init_fn=worker_init_fn,
-            multiprocessing_context=multiprocessing_context,
-            generator=generator,
-            prefetch_factor=prefetch_factor,
-            persistent_workers=persistent_workers,
-            pin_memory_device=pin_memory_device,
+            dataset._torch_dataset(return_indices, transform, pairs), **kwargs
         )
         if gpu_ref is None:
             return loader

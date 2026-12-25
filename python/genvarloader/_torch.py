@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 from loguru import logger
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 from seqpro.rag import Ragged, is_rag_dtype
 
 from ._chunked import ChunkPlanner
@@ -28,6 +28,10 @@ if TYPE_CHECKING:
     import torch.utils.data as td
 
     from ._dataset._impl import Dataset
+
+
+Pairs = tuple[NDArray[np.intp], NDArray[np.intp]]
+"""Region and sample indices of the pairs of a ``PairDataset``."""
 
 
 def no_torch_error(*args, **kwargs):
@@ -101,14 +105,28 @@ def _as_batch_sampler(
     return _AutoBatchSampler(sampler, batch_size, drop_last)
 
 
+def _cells(
+    dataset: Dataset, pairs: Pairs | None, idx: ArrayLike
+) -> tuple[NDArray[np.integer], NDArray[np.integer]]:
+    """Region and sample indices of the loader indices ``idx``.
+
+    These are positions in ``pairs`` if given, else flat indices into ``dataset``.
+    """
+    if pairs is None:
+        return np.unravel_index(idx, dataset.shape)  # type: ignore[return-value]
+    r_idx, s_idx = pairs
+    return r_idx[idx], s_idx[idx]
+
+
 class EpochPlanner:
     """Plan the chunks of one epoch at a time for the buffered loaders.
 
     Args:
         dataset: A raw gvl Dataset (not a TorchDataset wrapper), so that
             ``_output_bytes_per_instance`` and ``.shape`` are available.
-        batch_sampler: Yields the batches of flat dataset indices of one epoch
-            each time it is iterated.
+        batch_sampler: Yields the batches of indices of one epoch each time it is
+            iterated. They are positions in ``pairs`` if given, else flat dataset
+            indices.
         drop_last: Whether to drop a short final batch.
         slot_bytes: Byte budget of a chunk.
         include_offsets: Whether to add the serialized offset/lengths overhead to
@@ -116,6 +134,8 @@ class EpochPlanner:
             slots must hold the full serialized chunk (payload + offsets);
             ``buffered`` packs by payload alone since it never serializes into a
             fixed slot.
+        pairs: Region and sample indices of the pairs to load. Only these are
+            sized, not the whole grid.
     """
 
     def __init__(
@@ -125,22 +145,26 @@ class EpochPlanner:
         drop_last: bool,
         slot_bytes: int,
         include_offsets: bool = False,
+        pairs: Pairs | None = None,
     ):
+        self.dataset = dataset
+        self.pairs = pairs
         self.batch_sampler = batch_sampler
         self.drop_last = drop_last
         self.slot_bytes = slot_bytes
-        self.shape = dataset.shape
-        # Exact bytes per instance for the entire (n_regions, n_samples) grid.
-        # Pass None, None so parse_idx uses slice(None), slice(None) → "basic" indexing →
-        # out_reshape=(n_regions, n_samples), and _output_bytes_per_instance returns a 2-D array.
+        # Without pairs, the entire (n_regions, n_samples) grid.
+        regions, samples = (None, None) if pairs is None else pairs
         bpi = dataset._output_bytes_per_instance(
-            None, None, include_offsets=include_offsets
+            regions, samples, include_offsets=include_offsets
         )
-        # Ensure exactly (n_regions, n_samples) 2-D regardless of squeeze/reshape behavior.
-        self.bytes_per_instance = np.asarray(bpi, dtype=np.int64).reshape(self.shape)
+        # 1-D, so that the sampler's indices index it with or without pairs.
+        self.bytes_per_instance = np.asarray(bpi, dtype=np.int64).reshape(-1)
 
-    def draw(self) -> ChunkPlanner:
+    def draw(self) -> tuple[NDArray[np.int64], ChunkPlanner]:
         """Draw a fresh epoch order from the sampler and plan its chunks.
+
+        Returns:
+            The sampler's indices in epoch order, and the plan of their chunks.
 
         Raises:
             ValueError: If the batches other than a shorter final one differ in
@@ -167,18 +191,19 @@ class EpochPlanner:
         if self.drop_last and sizes and sizes[-1] < batch_size:
             del flat[-sizes[-1] :]
 
-        r_idx, s_idx = np.unravel_index(np.asarray(flat, dtype=np.int64), self.shape)
-        return ChunkPlanner(
+        idx = np.asarray(flat, dtype=np.int64)
+        r_idx, s_idx = _cells(self.dataset, self.pairs, idx)
+        return idx, ChunkPlanner(
             r_idx=r_idx,
             s_idx=s_idx,
             batch_size=batch_size,
-            bytes_per_instance=self.bytes_per_instance,
+            bytes_per_instance=self.bytes_per_instance[idx],
             slot_bytes=self.slot_bytes,
         )
 
     def warn_if_batch_may_not_fit(self) -> None:
         """Warn if an unlucky order could put more than ``slot_bytes`` in a batch."""
-        costs = self.bytes_per_instance.ravel()
+        costs = self.bytes_per_instance
         k = min(self.batch_sampler.batch_size, costs.size)
         if k == 0:
             return
@@ -202,22 +227,26 @@ class EpochPlanner:
 
 def _finish_batch(
     dataset: Dataset,
+    pairs: Pairs | None,
     batch: Any,
-    r_idx: NDArray[np.integer],
-    s_idx: NDArray[np.integer],
+    idx: ArrayLike,
     include_indices: bool,
     transform: Callable | None,
 ) -> Any:
     """Apply ``return_indices`` and ``transform`` to one batch of dataset output.
 
-    ``r_idx`` and ``s_idx`` are positions in ``dataset``, which may be a subset; the
-    batch gets the matching indices of the full dataset.
+    ``idx`` has the loader indices of the batch. With ``pairs``, the batch gets them as
+    they are, since pairs may repeat. Otherwise it gets the matching region and sample
+    indices of the full dataset, of which ``dataset`` may be a subset.
     """
     if not isinstance(batch, tuple):
         batch = (batch,)
 
     if include_indices:
-        batch = (*batch, *dataset._to_full_idx(r_idx, s_idx))
+        if pairs is None:
+            batch = (*batch, *dataset._to_full_idx(*_cells(dataset, None, idx)))
+        else:
+            batch = (*batch, np.asarray(idx))
 
     if transform is not None:
         batch = transform(*batch)
@@ -251,9 +280,10 @@ def get_dataloader(
     heartbeat_seconds: float = 60.0,
     return_indices: bool = False,
     transform: Callable | None = None,
+    pairs: Pairs | None = None,
 ):
-    # ``return_indices`` and ``transform`` are for the buffered modes only; with
-    # mode=None the TorchDataset passed as ``dataset`` applies them.
+    # ``return_indices``, ``transform`` and ``pairs`` are for the buffered modes only;
+    # with mode=None the TorchDataset passed as ``dataset`` applies them.
     if mode is None:
         if num_workers > 1:
             logger.warning(
@@ -307,8 +337,9 @@ def get_dataloader(
             )
 
     if sampler is None:
+        n_instances = len(dataset) if pairs is None else len(pairs[0])
         batch_sampler = get_sampler(
-            len(dataset), batch_size, shuffle, drop_last, generator=generator
+            n_instances, batch_size, shuffle, drop_last, generator=generator
         )
     else:
         batch_sampler = _as_batch_sampler(sampler, batch_size, drop_last)
@@ -320,6 +351,7 @@ def get_dataloader(
         drop_last,
         slot_bytes=buffer_bytes // n_slots,
         include_offsets=(mode == "double_buffered"),
+        pairs=pairs,
     )
     if sampler is None and not shuffle:
         epochs.draw()  # every epoch has this order, so an oversized batch raises now
@@ -329,6 +361,7 @@ def get_dataloader(
     finish_batch = partial(
         _finish_batch,
         dataset,
+        pairs,
         include_indices=return_indices,
         transform=transform,
     )
@@ -420,30 +453,32 @@ if TORCH_AVAILABLE:
         dataset: Dataset
         include_indices: bool
         transform: Callable | None
+        pairs: Pairs | None
 
         def __init__(
             self,
             dataset: Dataset,
             include_indices: bool,
             transform: Callable | None,
+            pairs: Pairs | None = None,
         ):
             self.dataset = dataset
             self.include_indices = include_indices
             self.transform = transform
+            self.pairs = pairs
 
         def __len__(self) -> int:
-            return len(self.dataset)
+            return len(self.dataset) if self.pairs is None else len(self.pairs[0])
 
         def __getitem__(
             self, idx: int | list[int]
         ) -> torch.Tensor | tuple[torch.Tensor, ...] | Any:
-            r_idx, s_idx = np.unravel_index(idx, self.dataset.shape)
-            batch = self.dataset[r_idx, s_idx]
+            batch = self.dataset[_cells(self.dataset, self.pairs, idx)]
             return _finish_batch(
                 self.dataset,
+                self.pairs,
                 batch,
-                r_idx,
-                s_idx,
+                idx,
                 self.include_indices,
                 self.transform,
             )

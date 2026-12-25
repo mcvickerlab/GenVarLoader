@@ -10,6 +10,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -200,3 +201,40 @@ def test_unsupported_raises_at_construction(written, src, mode):
     ds = _open(written[1], src[1]).with_landmarks(_coords(3)).with_seqs("annotated")
     with pytest.raises(ValueError, match="'annotated'"):
         ds.to_dataloader(mode=mode)
+
+
+@pytest.mark.parametrize("subset", [None, [3, 1, 0]])
+def test_producer_breaks_sort_ties_differently(stores, src, subset):
+    """Landmarks stay with their region if the producer orders equal regions otherwise.
+
+    An SVAR3 recipe sorts the regions again in the producer, with an unstable sort.
+    """
+    from genvarloader._dataset import _from_svar3
+    from genvarloader._double_buffered_loader import _build_producer_schema
+    from genvarloader._producer import _apply_schema
+
+    bed = _BED[[4, 0, 2, 4]]  # rows 0 and 3 are equal
+    coords = _coords(3, bed)
+    coords[3] += 10
+    ds = gvl.Dataset.from_svar3(stores[1], bed, src[1]).with_landmarks(coords)
+    if subset is not None:
+        ds = ds.subset_to(regions=subset)
+
+    prep_bed = _from_svar3._prep_bed
+
+    def swap_ties(*args):
+        sorted_bed, contigs, input_to_sorted = prep_bed(*args)
+        input_to_sorted = np.array(input_to_sorted)
+        input_to_sorted[[0, 3]] = input_to_sorted[[3, 0]]
+        return sorted_bed, contigs, input_to_sorted
+
+    with mock.patch.object(_from_svar3, "_prep_bed", swap_ties):
+        rebuilt = ds._recipe.open(ds._seqs.reference)
+    assert not np.array_equal(
+        rebuilt._idxer.full_region_idxs, ds._idxer.full_region_idxs
+    )
+    again = _apply_schema(rebuilt, _build_producer_schema(ds))
+    haps, pos = ds[:, :]
+    got_haps, got_pos = again[:, :]
+    _assert_same(got_haps, haps)
+    np.testing.assert_array_equal(got_pos, pos)

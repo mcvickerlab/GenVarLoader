@@ -97,9 +97,9 @@ def _apply_schema(ds, schema: dict):
     if schema.get("landmarks") is not None:
         from ._dataset._landmarks import Landmarks
 
-        ds = replace(
-            ds, _landmarks=Landmarks(schema["landmarks"], ds._seqs.stored_ploidy)
-        )
+        coords = np.empty_like(schema["landmarks"])
+        coords[ds._idxer.full_region_idxs] = schema["landmarks"]
+        ds = replace(ds, _landmarks=Landmarks(coords, ds._seqs.stored_ploidy))
     return ds
 
 
