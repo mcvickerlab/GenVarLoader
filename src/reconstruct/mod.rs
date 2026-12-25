@@ -5,6 +5,8 @@
 use ndarray::{s, Array2, ArrayView1, ArrayView2, ArrayViewMut1};
 use rayon::prelude::*;
 
+pub(crate) mod landmarks;
+
 /// One ALT allele as the core hands it to a [`HapSink`].
 pub(crate) struct Allele<'s> {
     /// The full ALT allele bytes (a pure DEL's anchor base, as the caller's
