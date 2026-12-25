@@ -623,13 +623,12 @@ class RefDataset(Generic[T]):
         Args:
             batch_size: How many samples per batch to load.
             shuffle: Set to True to have the data reshuffled at every epoch.
-            sampler: Defines the strategy to draw samples from the dataset. Can be any :py:class:`Iterable <typing.Iterable>` with :code:`__len__` implemented. If specified, shuffle must not be specified.
+            sampler: Defines the strategy to draw samples from the dataset. Can be any :py:class:`Iterable <typing.Iterable>` with :code:`__len__` implemented. If specified, shuffle must not be specified. It is iterated once per epoch and may yield either:
 
-                .. important::
-                    Do not provide a :class:`BatchSampler <torch.utils.data.BatchSampler>` here. GVL Datasets use multithreading when indexed with batches of indices to avoid the overhead of multi-processing.
-                    To leverage this, GVL will automatically wrap the :code:`sampler` with a :class:`BatchSampler <torch.utils.data.BatchSampler>`
-                    so that lists of indices are given to the GVL Dataset instead of one index at a time. See `this post <https://discuss.pytorch.org/t/dataloader-sample-by-slices-from-dataset/113005>`_
-                    for more information.
+                * Single indices, e.g. a :class:`RandomSampler <torch.utils.data.RandomSampler>`. They are grouped into batches according to :code:`batch_size` and :code:`drop_last`.
+                * Lists of indices, e.g. a :class:`BatchSampler <torch.utils.data.BatchSampler>`. Each list is one batch and :code:`batch_size` is ignored. :code:`drop_last` is ignored too.
+
+                Either way the dataset is indexed with a whole batch at once, which lets GVL use multithreading and avoid the overhead of multi-processing.
             num_workers: How many subprocesses to use for dataloading. :code:`0` means that the data will be loaded in the main process.
 
                 .. tip::

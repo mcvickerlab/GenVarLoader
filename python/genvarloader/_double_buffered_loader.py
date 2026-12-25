@@ -6,12 +6,14 @@ import multiprocessing as mp
 import os
 import uuid
 import weakref
+from collections import deque
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import numpy as np
 from multiprocessing.shared_memory import SharedMemory
 
-from ._chunked import ChunkPlanner, slice_chunk
+from ._chunked import slice_chunk
 from ._shm_layout import read_chunk, HEADER_RESERVED
 from ._slot_overhead import slot_overhead_bytes
 
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
     import torch.utils.data as td
 
     from ._dataset._impl import Dataset
+    from ._torch import EpochPlanner
 
 
 def _cleanup(shms: list, producer_ref) -> None:
@@ -276,30 +279,25 @@ class _DoubleBufferedIterable:
     def __init__(
         self,
         dataset: "Dataset",
-        batch_size: int,
-        slot_bytes: int,
-        bytes_per_instance: np.ndarray,
-        flat_r: np.ndarray,
-        flat_s: np.ndarray,
+        epochs: "EpochPlanner",
+        finish_batch: Callable,
         copy: bool,
         heartbeat_seconds: float,
     ) -> None:
         self._dataset = dataset
-        self._batch_size = batch_size
+        self._epochs = epochs
+        self._finish_batch = finish_batch
         self._copy = copy
         self._heartbeat = heartbeat_seconds
+        # Identifies the newest iterator; older ones must stop using the slots.
+        self._epoch = 0
+        # Slots whose chunk was requested but not released yet, oldest first.
+        self._in_flight: deque[int] = deque()
 
-        planner = ChunkPlanner(
-            r_idx=flat_r,
-            s_idx=flat_s,
-            batch_size=batch_size,
-            bytes_per_instance=bytes_per_instance,
-            slot_bytes=slot_bytes,
-        )
-        self._chunks: list[tuple[np.ndarray, np.ndarray, int]] = list(planner)
-        peak = planner.peak_chunk_bytes
-
-        capacity = HEADER_RESERVED + peak + slot_overhead_bytes(dataset)
+        # Each epoch has its own order, hence its own peak chunk size, but no chunk
+        # exceeds slot_bytes. Untouched shm pages take no memory, so slots larger
+        # than the chunks they end up holding cost nothing.
+        capacity = HEADER_RESERVED + epochs.slot_bytes + slot_overhead_bytes(dataset)
         suffix = uuid.uuid4().hex[:8]
         self._shm_names = [f"gvl-{os.getpid()}-{suffix}-{i}" for i in range(2)]
         self._shms = [
@@ -362,33 +360,53 @@ class _DoubleBufferedIterable:
         self._producer = proc
         self._producer_holder[0] = proc
 
+    def _request(self, slot_idx: int, chunk: tuple) -> None:
+        """Ask the producer to write ``chunk`` into a free slot."""
+        self._index_queue.put((slot_idx, *chunk))
+        self._in_flight.append(slot_idx)
+
+    def _wait_oldest(self) -> int:
+        """Wait until the oldest requested chunk is written and return its slot."""
+        assert self._producer is not None
+        slot_idx = self._in_flight[0]
+        _free, ready = self._events[slot_idx]
+        while not ready.wait(timeout=self._heartbeat):
+            if not self._producer.is_alive():
+                raise self._reraise_or_die()
+        if not self._exc_q.empty():
+            raise self._reraise_or_die()
+        return slot_idx
+
+    def _release_oldest(self) -> None:
+        """Hand the oldest requested chunk's slot back to the producer."""
+        free, ready = self._events[self._in_flight.popleft()]
+        ready.clear()
+        free.set()
+
     def __iter__(self):
+        plan = self._epochs.draw()
+        self._epoch += 1
+        epoch = self._epoch
+
         if self._producer is None:
             self._spawn_producer()
 
-        for free, ready in self._events:
-            free.set()
-            ready.clear()
-
-        # Enqueue all chunk work items upfront.
-        for i, (cr, cs, nb) in enumerate(self._chunks):
-            # slot_idx = i % 2 works because the producer drains the queue in
-            # order, so slot ownership rotates deterministically between the two
-            # sides and is never double-assigned.
-            self._index_queue.put((i % 2, cr, cs, nb))
+        # An epoch that was stopped early leaves requested chunks behind.
+        while self._in_flight:
+            self._wait_oldest()
+            self._release_oldest()
 
         flat = self._dataset.output_format == "flat"
+        chunks = list(plan)
 
-        for i, (_cr, _cs, _nb) in enumerate(self._chunks):
-            slot_idx = i % 2
-            _free, ready = self._events[slot_idx]
+        # At most one request per slot is outstanding, so there is little to drain
+        # if this epoch is stopped early. The producer handles requests in order,
+        # so chunk i always lands in slot i % 2.
+        for i, chunk in enumerate(chunks[:2]):
+            self._request(i, chunk)
 
-            while not ready.wait(timeout=self._heartbeat):
-                if not self._producer.is_alive():
-                    raise self._reraise_or_die()
-
-            if not self._exc_q.empty():
-                raise self._reraise_or_die()
+        for i, (chunk_r, chunk_s, _nb) in enumerate(chunks):
+            slot_idx = self._wait_oldest()
 
             _n_inst, views = read_chunk(
                 self._shms[slot_idx].buf, copy=self._copy, flat=flat
@@ -396,10 +414,21 @@ class _DoubleBufferedIterable:
             views = _reshape_ragged_for_chunk(views, int(_n_inst))
             chunk_output: object = tuple(views) if len(views) > 1 else views[0]
 
-            yield from slice_chunk(chunk_output, self._batch_size)
+            for batch, (r_idx, s_idx) in zip(
+                slice_chunk(chunk_output, plan.batch_size),
+                slice_chunk((chunk_r, chunk_s), plan.batch_size),
+            ):
+                yield self._finish_batch(batch, r_idx, s_idx)
+                if self._epoch != epoch:
+                    raise RuntimeError(
+                        "This mode='double_buffered' iterator was replaced by a newer"
+                        " iterator over the same loader. Use one loader per"
+                        " concurrent iterator."
+                    )
 
-            ready.clear()
-            _free.set()
+            self._release_oldest()
+            if i + 2 < len(chunks):
+                self._request(slot_idx, chunks[i + 2])
 
     def _reraise_or_die(self) -> RuntimeError:
         """Build a RuntimeError from exc_q contents or a generic ProducerDied."""
@@ -414,7 +443,7 @@ class _DoubleBufferedIterable:
         )
 
     def __len__(self) -> int:
-        return sum(nb for _r, _s, nb in self._chunks)
+        return len(self._epochs)
 
     def close(self) -> None:
         """Shut down the producer and release shared-memory resources."""
@@ -444,11 +473,8 @@ class _DoubleBufferedIterable:
 
 def make_double_buffered_dataset(
     dataset: "Dataset",
-    batch_size: int,
-    slot_bytes: int,
-    bytes_per_instance: np.ndarray,
-    flat_r: np.ndarray,
-    flat_s: np.ndarray,
+    epochs: "EpochPlanner",
+    finish_batch: Callable,
     copy: bool = True,
     heartbeat_seconds: float = 60.0,
 ) -> "td.IterableDataset":
@@ -457,12 +483,10 @@ def make_double_buffered_dataset(
     Args:
         dataset: The gvl Dataset to read from (opened with :meth:`Dataset.open`
             or :meth:`Dataset.from_svar3`; the producer rebuilds it from its recipe).
-        batch_size: Mini-batch size.
-        slot_bytes: Byte budget per shared-memory slot (= buffer_bytes / 2).
-        bytes_per_instance: 2-D array of shape (n_regions, n_samples) with per-instance byte
-            costs.
-        flat_r: Flattened region indices for the epoch.
-        flat_s: Flattened sample indices for the epoch.
+        epochs: Draws the order and chunks of each epoch. Its ``slot_bytes`` sizes
+            each of the two shared-memory slots.
+        finish_batch: Called as ``finish_batch(batch, r_idx, s_idx)`` on every
+            mini-batch in the consuming process; its return value is yielded.
         copy: If True (default), batches own their data. If False, zero-copy views
             are returned — valid only until the next batch is yielded.
         heartbeat_seconds: Seconds to wait per slot before checking producer liveness.
@@ -473,11 +497,8 @@ def make_double_buffered_dataset(
         def __init__(self_inner) -> None:
             self_inner._impl = _DoubleBufferedIterable(
                 dataset,
-                batch_size,
-                slot_bytes,
-                bytes_per_instance,
-                flat_r,
-                flat_s,
+                epochs,
+                finish_batch,
                 copy,
                 heartbeat_seconds,
             )

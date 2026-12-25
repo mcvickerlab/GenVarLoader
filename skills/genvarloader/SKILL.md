@@ -505,12 +505,19 @@ Modes:
 
 **Flat output composes with buffered modes.** `ds.with_output_format("flat").to_dataloader(mode="buffered" | "double_buffered")` yields `Flat*` mini-batches (`FlatRagged` / `FlatVariants` / `FlatAnnotatedHaps` / `FlatVariantWindows`) instead of `Ragged` / `RaggedVariants`, with zero awkward on the transport path — the `double_buffered` producer writes flat buffers and the consumer reads them back without re-wrapping. Densify each batch with `.to_fixed(length)` / `.to_padded(pad)`, or wrap `batch.data` / `batch.offsets` with `torch.from_numpy` (offsets are int64; cast to int32 for a torch `Nested` tensor). Re-wrap to the `_core.Ragged`-backed types with `.to_ragged()` (element-identical to ragged mode). The mode's preconditions are unchanged: `double_buffered` works on any `Dataset.open` / `Dataset.from_svar3` dataset (not the in-memory dummy), still rejects spliced datasets and non-default `insertion_fill`, and haplotype/annotated output still needs `deterministic=True`. `"variant-windows"` output (`with_seqs("variant-windows", VarWindowOpt(...))`) and flat `"variants"` output carrying ride-along flank tokens (`with_settings(flank_length=...)`) are supported over **both** `mode="buffered"` and `mode="double_buffered"`, byte-identical to `mode=None` — including with `dummy_variant` set (the producer subprocess replays it, and the empty-group dummy fill is counted in the double_buffered slot sizing).
 
-Preconditions (all raise `ValueError` at construction):
+**Epochs, indices and transforms work the same in every mode.** Each `iter(loader)` draws a fresh order from the sampler, so `shuffle=True` reshuffles every epoch and `generator=` makes the sequence of epochs reproducible. `return_indices=True` appends `(r_idx, s_idx)` to each batch, then `transform(*batch)` is applied (in the main process for the buffered modes). A `"double_buffered"` loader supports one active iterator at a time: a newer `iter(loader)` makes the older one raise `RuntimeError`.
+
+**`sampler=`** (every mode) is iterated once per epoch and yields either:
+
+- single indices (e.g. `RandomSampler`): grouped by `batch_size` / `drop_last`. Even the default `batch_size=1` gives a leading batch dimension.
+- index lists (e.g. `BatchSampler`): each list is one batch and `batch_size` is ignored. `drop_last` is ignored too with `mode=None`; the buffered modes use it to drop a short final batch. The buffered modes raise `ValueError` if batches differ in size, except a shorter final one; use `mode=None` for uneven batches.
+
+Preconditions (all raise `ValueError` at construction unless noted):
 
 - `with_seqs in {"haplotypes", "annotated"}` requires `deterministic=True` (set via `with_settings(deterministic=True)`). `reference` and `variants` modes have no determinism requirement.
 - Spliced datasets are not supported.
 - `num_workers > 0` is rejected — the new loader IS the concurrency strategy.
-- A single mini-batch whose exact footprint exceeds the per-slot capacity raises with the offending size and remediation knobs (`batch_size↓`, `buffer_bytes↑`).
+- A single mini-batch whose exact footprint exceeds the per-slot capacity raises with the offending size and remediation knobs (`batch_size↓`, `buffer_bytes↑`). This is checked at construction for the sequential order; with `shuffle=True` or a `sampler` it is checked at the start of each epoch, before any batch is yielded. A warning at construction says when an unlucky order could exceed the capacity.
 
 Footprint is computed exactly via `Dataset._output_bytes_per_instance(...)` (uses `haplotype_lengths`, `n_variants`, and allele offset tables) — no Zipf-style worst-case slack.
 

@@ -699,7 +699,7 @@ def test_svar2_output_bytes_per_instance_with_store_field(
     tmp_path, svar2_fields_store, _src
 ):
     """``_output_bytes_per_instance`` (the buffered/double_buffered dataloader
-    sizing path, ``_torch.py``'s ``_resolve_buffered_inputs`` ->
+    sizing path, ``_torch.py``'s ``EpochPlanner`` ->
     ``get_dataloader(mode=...)``) must not crash when an INFO/FORMAT store
     field is requested. Before the fix, its ``else`` branch always did
     ``haps_obj.variants.info[f].dtype`` -- an SVAR1-only lookup that ``Svar2Haps``

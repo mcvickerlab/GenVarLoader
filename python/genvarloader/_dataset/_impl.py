@@ -2460,13 +2460,12 @@ class Dataset:
         Args:
             batch_size: How many samples per batch to load.
             shuffle: Set to True to have the data reshuffled at every epoch.
-            sampler: Defines the strategy to draw samples from the dataset. Can be any :py:class:`Iterable <typing.Iterable>` with :code:`__len__` implemented. If specified, shuffle must not be specified.
+            sampler: Defines the strategy to draw samples from the dataset. Can be any :py:class:`Iterable <typing.Iterable>` with :code:`__len__` implemented. If specified, shuffle must not be specified. It is iterated once per epoch and may yield either:
 
-                .. important::
-                    Do not provide a :class:`BatchSampler <torch.utils.data.BatchSampler>` here. GVL Datasets use multithreading when indexed with batches of indices to avoid the overhead of multi-processing.
-                    To leverage this, GVL will automatically wrap the :code:`sampler` with a :class:`BatchSampler <torch.utils.data.BatchSampler>`
-                    so that lists of indices are given to the GVL Dataset instead of one index at a time. See `this post <https://discuss.pytorch.org/t/dataloader-sample-by-slices-from-dataset/113005>`_
-                    for more information.
+                * Single indices, e.g. a :class:`RandomSampler <torch.utils.data.RandomSampler>`. They are grouped into batches according to :code:`batch_size` and :code:`drop_last`.
+                * Lists of indices, e.g. a :class:`BatchSampler <torch.utils.data.BatchSampler>`. Each list is one batch and :code:`batch_size` is ignored. :code:`drop_last` is ignored too when :code:`mode=None`. The buffered modes need lists of equal size, except a shorter final one, which :code:`drop_last` drops.
+
+                Either way the dataset is indexed with a whole batch at once, which lets GVL use multithreading and avoid the overhead of multi-processing.
             num_workers: How many subprocesses to use for dataloading. :code:`0` means that the data will be loaded in the main process.
 
                 .. tip::
@@ -2495,7 +2494,8 @@ class Dataset:
                 over a map-style dataset. :code:`"buffered"` and :code:`"double_buffered"` use a prefetching producer that fills an
                 in-memory buffer ahead of consumption to hide read latency; both are incompatible with :code:`num_workers > 0` since
                 the loader is itself the concurrency strategy. :code:`"double_buffered"` serializes chunks into two fixed-size
-                shared-memory slots, allowing a producer thread to fill one slot while the consumer drains the other.
+                shared-memory slots, allowing a producer thread to fill one slot while the consumer drains the other. Only one iterator
+                over a :code:`"double_buffered"` loader can be active at a time: starting a new one invalidates the previous one.
             buffer_bytes: Total byte budget for the prefetch buffer when :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"`.
                 For :code:`"double_buffered"` this is split across two shared-memory slots (:code:`buffer_bytes / 2` each). Defaults to 2 GiB.
             copy: Only used when :code:`mode="double_buffered"`. If :code:`True` (default), each batch owns its data. If :code:`False`,
@@ -2523,7 +2523,9 @@ class Dataset:
                 tokens, nor SVAR3 haplotypes; or :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"`
                 and a device or a deferred build (:class:`HapOpt <genvarloader.HapOpt>`,
                 :class:`VariantsOpt <genvarloader.VariantsOpt>` or :class:`VarWindowOpt <genvarloader.VarWindowOpt>`)
-                is in effect; or SVAR3 haplotypes with tracks are built on a device.
+                is in effect; or SVAR3 haplotypes with tracks are built on a device. The buffered modes also raise it
+                when a batch does not fit in the buffer or the :code:`sampler` yields batches of uneven size. This
+                happens before the first batch of the affected epoch or, for the default sequential order, right away.
         """
         if device is not None:
             from .._gpu._deps import _require_gpu_extra
@@ -2566,6 +2568,8 @@ class Dataset:
                 buffer_bytes=buffer_bytes,
                 copy=copy,
                 heartbeat_seconds=heartbeat_seconds,
+                return_indices=return_indices,
+                transform=transform,
             )
         dataset = self
         gpu_ref = None

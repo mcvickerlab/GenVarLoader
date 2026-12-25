@@ -2,46 +2,45 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-import numpy as np
-
-from ._chunked import ChunkPlanner, slice_chunk
+from ._chunked import slice_chunk
 
 if TYPE_CHECKING:
     import torch.utils.data as td
 
     from ._dataset._impl import Dataset
+    from ._torch import EpochPlanner
 
 
 def make_buffered_dataset(
     dataset: "Dataset",
-    batch_size: int,
-    slot_bytes: int,
-    bytes_per_instance: np.ndarray,
-    flat_r: np.ndarray,
-    flat_s: np.ndarray,
+    epochs: "EpochPlanner",
+    finish_batch: Callable,
 ) -> "td.IterableDataset":
+    """Create a PyTorch IterableDataset that fetches one chunk at a time.
+
+    Args:
+        dataset: The gvl Dataset to read from.
+        epochs: Draws the order and chunks of each epoch.
+        finish_batch: Called as ``finish_batch(batch, r_idx, s_idx)`` on every
+            mini-batch; its return value is yielded.
+    """
     import torch.utils.data as td
 
     class BufferedTorchDataset(td.IterableDataset):
-        def __init__(self) -> None:
-            self._dataset = dataset
-            self._batch_size = batch_size
-            self._planner = ChunkPlanner(
-                r_idx=flat_r,
-                s_idx=flat_s,
-                batch_size=batch_size,
-                bytes_per_instance=bytes_per_instance,
-                slot_bytes=slot_bytes,
-            )
-
         def __iter__(self):
-            for chunk_r, chunk_s, _n in self._planner:
-                chunk = self._dataset[chunk_r, chunk_s]
-                yield from slice_chunk(chunk, self._batch_size)
+            plan = epochs.draw()
+            for chunk_r, chunk_s, _n in plan:
+                chunk = dataset[chunk_r, chunk_s]
+                for batch, (r_idx, s_idx) in zip(
+                    slice_chunk(chunk, plan.batch_size),
+                    slice_chunk((chunk_r, chunk_s), plan.batch_size),
+                ):
+                    yield finish_batch(batch, r_idx, s_idx)
 
         def __len__(self) -> int:
-            return (len(flat_r) + batch_size - 1) // batch_size
+            return len(epochs)
 
     return BufferedTorchDataset()
