@@ -232,11 +232,20 @@ def test_with_landmarks_absent(written, src):
 
 
 def test_batched_rows_match_single_reads(written, src):
-    ds = _open(written, src).with_seqs("reference")
-    pairs = gvl.PairDataset(ds, _R, _S)
-    batch = pairs[[5, 0, 5]]
-    for k, i in enumerate((5, 0, 5)):
-        np.testing.assert_array_equal(batch[k], pairs[i].data)
+    # A different offset in each region, so that the positions differ too.
+    coords = _COORDS + np.arange(_BED.height)[:, None]
+    ds = _open(written, src).with_seqs("haplotypes").with_landmarks(coords)
+    # Distinct regions and distinct samples.
+    pairs = gvl.PairDataset(ds, [0, 4, 10], [0, 1, 2])
+    order = [2, 0, 1, 2]
+    singles = [pairs[i] for i in range(len(pairs))]
+    reads = [(haps.to_ak().to_list(), pos.tolist()) for haps, pos in singles]
+    for x, y in ((0, 1), (0, 2), (1, 2)):
+        assert reads[x][0] != reads[y][0]
+        assert reads[x][1] != reads[y][1]
+    haps, pos = pairs[order]
+    for k, i in enumerate(order):
+        assert (haps[k].to_ak().to_list(), pos[k].tolist()) == reads[i]
 
 
 # ---- from_svar3 ----
@@ -340,6 +349,17 @@ def test_list_landmarks_from_parquet(stores, src, tmp_path):
     assert got[1].shape == (len(_TR), 2, 2)
 
 
+@pytest.mark.parametrize("row", [[], None], ids=["empty", "null"])
+def test_no_row_has_a_landmark(stores, src, row):
+    dtype = pl.List(pl.Int64)
+    table = _table().with_columns(sites=pl.Series([row] * len(_TR), dtype=dtype))
+    pairs = _from(stores, src, table, landmarks="sites")
+    bed = _BED.with_columns(sites=pl.Series([row] * _BED.height, dtype=dtype))
+    got = pairs[:]
+    _same(got, _grid(stores, src, bed).with_landmarks("sites")[_TR, _TS])
+    assert got[1].shape == (len(_TR), 2, 0)
+
+
 @pytest.fixture(scope="module")
 def numbered_store(src, tmp_path_factory) -> Path:
     """The parity store with its samples renamed to numbers."""
@@ -403,6 +423,14 @@ def _with_null(column: str) -> pl.DataFrame:
 def test_bad_tables_raise(stores, src, table, match):
     with pytest.raises(ValueError, match=match):
         _from(stores, src, table)
+
+
+@pytest.mark.parametrize("suffix", ["csv", "tsv", "txt"])
+def test_zero_byte_table_raises(stores, src, tmp_path, suffix):
+    path = tmp_path / f"pairs.{suffix}"
+    path.touch()
+    with pytest.raises(ValueError, match="empty"):
+        _from(stores, src, path)
 
 
 def test_missing_landmarks_column_raises(stores, src):

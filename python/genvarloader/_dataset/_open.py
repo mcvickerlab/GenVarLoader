@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 import polars as pl
-import seqpro as sp
 from genoray._contigs import ContigNormalizer
 from loguru import logger
 from numpy.typing import NDArray
@@ -405,7 +404,9 @@ def _indexer_from_bed(
         regions=_region_names,
     )
     bed = bed.drop("r_idx_map")
-    sorted_bed = sp.bed.sort(bed)
+    # Follow the map rather than sorting again: the sort is unstable, so a second
+    # one may order rows with equal coordinates (e.g. opposite strands) differently.
+    sorted_bed = bed[np.argsort(r_idx_map)]
     regions = bed_to_regions(sorted_bed, ContigNormalizer(metadata.contigs))
     return idxer, bed, regions
 

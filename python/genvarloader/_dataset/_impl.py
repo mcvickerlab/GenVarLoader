@@ -1494,11 +1494,15 @@ class Dataset:
 
     @property
     def samples(self) -> list[str]:
-        """The samples in the dataset, sorted lexicographically.
+        """The samples in the dataset, in the order that sample indices refer to.
 
-        Lexicographic order is not the numeric order a phenotype table usually
-        carries (``"1000"`` sorts before ``"999"``), so align external tables to
-        this list by name rather than by position.
+        Datasets written by :func:`gvl.write <genvarloader.write>` sort them
+        lexicographically, and :meth:`from_svar3` keeps the order of its
+        ``samples`` argument (by default the store's). A subset has the order given
+        to :meth:`subset_to`. Neither is necessarily the order of an external
+        table such as phenotypes (lexicographically, ``"1000"`` sorts before
+        ``"999"``), so align such tables to this list by name rather than by
+        position.
         """
         return self._idxer.samples
 

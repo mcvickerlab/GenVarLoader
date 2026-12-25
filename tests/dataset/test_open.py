@@ -12,9 +12,12 @@ from pathlib import Path
 
 import genvarloader as gvl
 import numpy as np
+import polars as pl
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pytest
+from genvarloader._dataset._open import _indexer_from_bed
+from genvarloader._dataset._write import Metadata
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -102,3 +105,22 @@ def test_open_empty_dataset_raises(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="neither genotypes nor intervals"):
         gvl.Dataset.open(ds)
+
+
+def test_tied_regions_follow_r_idx_map():
+    """Rows with equal coordinates keep the strand that ``r_idx_map`` gives them."""
+    bed = pl.DataFrame(
+        {
+            "chrom": ["chr1", "chr1"],
+            "chromStart": [5, 5],
+            "chromEnd": [10, 10],
+            "strand": ["+", "-"],
+            # The reverse of the order a sort of the coordinates leaves ties in.
+            "r_idx_map": [1, 0],
+        }
+    )
+    metadata = Metadata(samples=["s"], contigs=["chr1"], n_regions=2, max_jitter=0)
+
+    _, _, regions = _indexer_from_bed(bed, metadata, None)
+
+    assert regions[bed["r_idx_map"].to_numpy(), 3].tolist() == [1, -1]

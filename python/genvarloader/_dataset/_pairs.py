@@ -171,10 +171,13 @@ class PairDataset:
         else:
             # Inferred as integers, IDs would lose leading zeros and a contig
             # column could fail to parse at its first "X".
-            table = Table._read_path(
-                Path(pairs),
-                schema_overrides={"chrom": pl.String, "sample": pl.String},
-            )
+            try:
+                table = Table._read_path(
+                    Path(pairs),
+                    schema_overrides={"chrom": pl.String, "sample": pl.String},
+                )
+            except pl.exceptions.NoDataError as e:
+                raise ValueError("The pair table is empty.") from e
 
         required = ["chrom", "chromStart", "chromEnd", "sample"]
         needed = required if landmarks is None else [*required, landmarks]
@@ -197,11 +200,12 @@ class PairDataset:
 
         # A region is a distinct (coordinates, strand, landmarks) row.
         keys = table.select(region_cols)
-        lm_cols: list[str] = []
+        matrix = None
         if landmarks is not None:
             matrix = landmark_matrix(table[landmarks])
-            lm_cols = [f"_landmark{i}" for i in range(matrix.shape[1])]
-            keys = keys.hstack([pl.Series(c, v) for c, v in zip(lm_cols, matrix.T)])
+            keys = keys.hstack(
+                [pl.Series(f"_landmark{i}", col) for i, col in enumerate(matrix.T)]
+            )
         regions = keys.unique(maintain_order=True)
         r_idx = keys.join(
             regions.with_row_index("_r_idx"),
@@ -224,8 +228,11 @@ class PairDataset:
             rc_neg=rc_neg,
             var_fields=var_fields,
         )
-        if landmarks is not None:
-            dataset = dataset.with_landmarks(regions.select(lm_cols).to_numpy())
+        if matrix is not None:
+            # The first row of each region, in region order. Taken from the matrix
+            # rather than the key columns, of which there are none when K is 0.
+            first_rows = np.unique(r_idx.to_numpy(), return_index=True)[1]
+            dataset = dataset.with_landmarks(matrix[first_rows])
         return cls(dataset, r_idx.to_numpy(), s_idx.to_numpy(), table=table)
 
     def __len__(self) -> int:
