@@ -111,7 +111,7 @@ A column covers every region, even on a subset. An array covers the regions of `
 - On reverse-complemented (negative strand) rows, `pos` indexes the reverse-complemented haplotype.
 - Jitter moves the window, not the landmark: a landmark outside the BED region but inside the jittered window has a valid index.
 - `var_filter="exonic"` applies to positions as it does to bases.
-- Haplotype-realigned tracks share the haplotype's indices, so `pos` indexes them too, with one exception (a known bug): with `deterministic=False` and a fixed length, tracks of haplotypes without variants currently ignore the random shift. Use `deterministic=True` when indexing tracks with `pos`. With `realign_tracks=False`, tracks stay in reference coordinates and `pos` does not index them.
+- Haplotype-realigned tracks share the haplotype's indices, so `pos` indexes them too. With `realign_tracks=False`, tracks stay in reference coordinates and `pos` does not index them.
 
 Landmarks need a `.svar3` dataset (written, or opened with `from_svar3`) with unspliced, untranslated `"haplotypes"` output. Anything else (`.svar`, `.svar2`, VCF/PGEN-written datasets, other `with_seqs` kinds, `splice_info`, `HapOpt(translate=True)`) raises a `ValueError` naming the setting, whichever order the settings were applied in. They work with every `to_dataloader()` mode that the dataset otherwise supports. With `HapOpt(deferred=True)` or `HapOpt(device=...)`, a read returns `(HapPayload, pos)` or `(DeviceHaps, pos)`.
 
