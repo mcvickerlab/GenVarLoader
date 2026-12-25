@@ -509,7 +509,7 @@ Use `gvl.sites_vcf_to_table(vcf)` → `pl.DataFrame` (bi-allelic SNPs only), the
 loader = ds.to_dataloader(
     batch_size=32,
     mode="double_buffered",   # or "buffered", or None
-    buffer_bytes=2 * 1024**3, # total RAM budget; split across slots in double mode
+    buffer_bytes=2 * 1024**3, # chunk output byte budget (not peak RAM); split across slots in double mode
     copy=True,                # zero-copy opt-out (default True = safe)
     heartbeat_seconds=60.0,   # double_buffered: max wait per chunk before liveness check
 )

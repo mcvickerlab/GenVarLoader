@@ -301,3 +301,118 @@ def test_from_svar3_duplicate_samples_fast():
     with pytest.raises(ValueError, match="S123"):
         req._samples(samples[:-1])
     assert time.perf_counter() - t0 < 2.0
+
+
+@pytest.mark.parametrize(
+    "bed, match",
+    [
+        pytest.param(
+            pl.DataFrame(
+                {
+                    "chrom": ["chr1", "chr1"],
+                    "chromStart": [0.0, 10.7],
+                    "chromEnd": [50.0, 60.0],
+                }
+            ),
+            r"chromStart.*row 1",
+            id="fractional-start",
+        ),
+        pytest.param(
+            pl.DataFrame(
+                {
+                    "chrom": ["chr1", "chr1"],
+                    "chromStart": [0.0, 10.0],
+                    "chromEnd": [50.0, 60.25],
+                }
+            ),
+            r"chromEnd.*row 1",
+            id="fractional-end",
+        ),
+        pytest.param(
+            pl.DataFrame(
+                {"chrom": ["chr1", "chr1"], "chromStart": [0, 60], "chromEnd": [50, 10]}
+            ),
+            r"chromEnd.*chromStart.*row 1",
+            id="end-before-start",
+        ),
+        pytest.param(
+            pl.DataFrame(
+                {
+                    "chrom": ["chr1", "chr1"],
+                    "chromStart": [0, 2**31],
+                    "chromEnd": [50, 2**31 + 10],
+                }
+            ),
+            r"chromStart.*row 1",
+            id="int32-overflow-start",
+        ),
+        pytest.param(
+            pl.DataFrame(
+                {
+                    "chrom": ["chr1", "chr1"],
+                    "chromStart": [0, 10],
+                    "chromEnd": [50, 2**31],
+                }
+            ),
+            r"chromEnd.*row 1",
+            id="int32-overflow-end",
+        ),
+        pytest.param(
+            pl.DataFrame(
+                {
+                    "chrom": ["chr1", "chr1"],
+                    "chromStart": [0.0, float("nan")],
+                    "chromEnd": [50.0, 60.0],
+                }
+            ),
+            r"chromStart.*row 1",
+            id="nan-start",
+        ),
+        pytest.param(
+            pl.DataFrame(
+                {
+                    "chrom": ["chr1", "chr1"],
+                    "chromStart": [0, None],
+                    "chromEnd": [50, 60],
+                }
+            ),
+            r"chromStart.*row 1",
+            id="null-start",
+        ),
+    ],
+)
+def test_from_svar3_invalid_coordinates_raise_value_error(stores, src, bed, match):
+    """Regression #492: bad coordinates raise ValueError naming column and first bad row."""
+    _, ref = src
+    _, svar3 = stores
+    with pytest.raises(ValueError, match=match):
+        _from(svar3, bed=bed, ref=ref)
+
+
+def test_from_svar3_valid_edge_coordinates(stores, src):
+    """Regression #492: whole-number floats and chromEnd == chromStart keep working."""
+    _, ref = src
+    _, svar3 = stores
+    bed = pl.DataFrame(
+        {
+            "chrom": ["chr1", "chr1"],
+            "chromStart": [10.0, 20.0],
+            "chromEnd": [50.0, 20.0],
+        }
+    )
+    ds = _from(svar3, bed=bed, ref=ref).with_seqs("haplotypes")
+    haps = ds[:, :]
+    assert haps.shape == (2, 3, 2, None)
+    assert (haps.lengths[1] == 0).all()
+    int_bed = bed.with_columns(pl.col("chromStart", "chromEnd").cast(pl.Int32))
+    _assert_same(haps, _from(svar3, bed=int_bed, ref=ref).with_seqs("haplotypes")[:, :])
+
+
+def test_write_rejects_invalid_coordinates(stores, tmp_path):
+    """Regression #492: gvl.write shares the coordinate check with Dataset.from_svar3."""
+    _, svar3 = stores
+    bad_bed = pl.DataFrame(
+        {"chrom": ["chr1", "chr1"], "chromStart": [0, 60], "chromEnd": [50, 10]}
+    )
+    with pytest.raises(ValueError, match=r"chromEnd.*chromStart.*row 1"):
+        gvl.write(tmp_path / "bad.gvl", bad_bed, variants=svar3)

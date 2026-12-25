@@ -2662,7 +2662,8 @@ class Dataset:
                 the loader is itself the concurrency strategy. :code:`"double_buffered"` serializes chunks into two fixed-size
                 shared-memory slots, allowing a producer thread to fill one slot while the consumer drains the other. Only one iterator
                 over a :code:`"double_buffered"` loader can be active at a time: starting a new one invalidates the previous one.
-            buffer_bytes: Total byte budget for the prefetch buffer when :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"`.
+            buffer_bytes: Byte budget for the prefetched chunk output when :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"`
+                (it limits a chunk's output size, not total peak memory during reconstruction).
                 For :code:`"double_buffered"` this is split across two shared-memory slots (:code:`buffer_bytes / 2` each). Defaults to 2 GiB.
             copy: Only used when :code:`mode="double_buffered"`. If :code:`True` (default), each batch owns its data. If :code:`False`,
                 batches are zero-copy views into shared memory and are only valid until the next batch is yielded.
