@@ -25,6 +25,7 @@ use rayon::prelude::*;
 use genoray_core::svar3::reader::ContigReader3;
 
 use super::reconstruct::{hap_diffs, query_cells, ReconError};
+use crate::reconstruct::landmarks::{with_landmarks, CellLandmarks};
 use crate::reconstruct::{reconstruct_haplotype_core, Allele, HapSink};
 
 /// `seg_kind` of a reference copy.
@@ -118,6 +119,7 @@ pub struct HapPlan {
 /// delta over `[start, end)` (as `Svar3Haps` sizes the CPU output).
 /// `ref_global_offset` is added to every REF `seg_src`. `filter_exonic` applies
 /// (and counts in the row lengths) only the calls inside each read region.
+/// `landmarks` is filled as `reconstruct_haplotypes` fills it.
 ///
 /// Errors on a store read failure.
 #[allow(clippy::too_many_arguments)]
@@ -134,6 +136,7 @@ pub fn plan_haplotypes(
     output_length: i64,
     parallel: bool,
     filter_exonic: bool,
+    landmarks: Option<(ArrayView2<i32>, &mut [i32])>,
 ) -> Result<HapPlan, ReconError> {
     let (n, ploidy) = haps.dim();
     let n_work = n * ploidy;
@@ -161,31 +164,33 @@ pub fn plan_haplotypes(
     let exonic = filter_exonic.then(|| calls.exonic_keep(regions, ploidy));
     let ref_s = ref_.as_slice().expect("ref_ must be contiguous");
 
-    let plan_row = |k: usize| -> SegmentSink {
+    let CellLandmarks { sorted, pos } = CellLandmarks::new(landmarks, n_work);
+    let plan_row = |(k, pos): (usize, Option<&mut [i32]>)| -> SegmentSink {
         let q = k / ploidy;
         let c_idx = regions[[q, 0]] as usize;
         let (c_s, c_e) = (ref_offsets[c_idx] as usize, ref_offsets[c_idx + 1] as usize);
         let contig_ref = &ref_s[c_s..c_e];
         let (lo, n_kept) = calls.spans[k];
-        let mut sink = SegmentSink::new(ref_global_offset);
-        reconstruct_haplotype_core(
-            n_kept,
-            calls.provide(lo, contig_ref, pad_char),
-            shifts[[q, k % ploidy]] as i64,
-            contig_ref.len() as i64,
-            regions[[q, 1]] as i64,
-            row_len[k],
-            exonic
-                .as_ref()
-                .map(|(kp, ko)| ArrayView1::from(&kp[ko[k] as usize..ko[k + 1] as usize])),
-            &mut sink,
-        );
-        sink
+        let marks = pos.map(|pos| (sorted[q].as_slice(), pos));
+        with_landmarks!(SegmentSink::new(ref_global_offset), marks, |s| {
+            reconstruct_haplotype_core(
+                n_kept,
+                calls.provide(lo, contig_ref, pad_char),
+                shifts[[q, k % ploidy]] as i64,
+                contig_ref.len() as i64,
+                regions[[q, 1]] as i64,
+                row_len[k],
+                exonic
+                    .as_ref()
+                    .map(|(kp, ko)| ArrayView1::from(&kp[ko[k] as usize..ko[k + 1] as usize])),
+                s,
+            )
+        })
     };
     let rows: Vec<SegmentSink> = if parallel {
-        (0..n_work).into_par_iter().map(plan_row).collect()
+        pos.into_par_iter().enumerate().map(plan_row).collect()
     } else {
-        (0..n_work).map(plan_row).collect()
+        pos.into_iter().enumerate().map(plan_row).collect()
     };
 
     // Concatenate the rows (CSR) and rebase ALT sources into the batch pool.

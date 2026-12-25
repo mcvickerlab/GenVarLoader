@@ -1,7 +1,8 @@
 //! PyO3 boundary for migrated core kernels. The ONLY place new kernels touch Python.
 use ndarray::{Array1, Array2};
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray1,
+    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadwriteArray1, PyReadwriteArray2, PyUntypedArrayMethods,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -3846,8 +3847,13 @@ fn check_svar3_haps(haps: numpy::ndarray::ArrayView2<u32>, n_haps: u32) -> PyRes
 /// that length; `-1` means ragged. `to_rc` (`n * P`, row `k = q * P + p`)
 /// reverse-complements the marked rows in place, as SVAR1's fused kernel does.
 /// `filter_exonic` applies only the calls inside each read region.
+///
+/// `landmarks` `(n, K)` (contig coordinates, `K >= 1`) and `landmark_pos`
+/// (writable C-contiguous `(n * P, K)`) go together: row `q * P + p` of
+/// `landmark_pos` receives each landmark's index in that haplotype BEFORE
+/// reverse-complement, or -1 if the haplotype lacks it.
 #[pyfunction]
-#[pyo3(signature = (store, contig, regions, windows, haps, shifts, out_offsets, ref_, ref_offsets, pad_char, output_length, parallel, filter_exonic=false, to_rc=None))]
+#[pyo3(signature = (store, contig, regions, windows, haps, shifts, out_offsets, ref_, ref_offsets, pad_char, output_length, parallel, filter_exonic=false, to_rc=None, landmarks=None, landmark_pos=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn reconstruct_haplotypes_from_svar3<'py>(
     py: Python<'py>,
@@ -3865,6 +3871,8 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
     parallel: bool,
     filter_exonic: bool,
     to_rc: Option<PyReadonlyArray1<bool>>,
+    landmarks: Option<PyReadonlyArray2<i32>>,
+    landmark_pos: Option<&Bound<'py, PyArray2<i32>>>,
 ) -> PyResult<Bound<'py, PyArray1<u8>>> {
     use pyo3::exceptions::PyValueError;
     let regions_a = regions.as_array();
@@ -3897,6 +3905,8 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
             )));
         }
     }
+    let mut landmark_pos = borrow_landmark_pos(landmark_pos)?;
+    let marks = svar3_landmarks(landmarks.as_ref(), landmark_pos.as_mut(), n, ploidy)?;
     let reader = svar3_reader(&store, contig, haps_a)?;
     let mut out = py
         .detach(|| {
@@ -3913,6 +3923,7 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
                     pad_char,
                     parallel,
                     filter_exonic,
+                    marks,
                 )
             })
         })?
@@ -4057,6 +4068,61 @@ fn check_svar3_recon_inputs(
         ));
     }
     Ok(())
+}
+
+/// Borrow `landmark_pos` for writing. Taking it as a `PyReadwriteArray2` argument
+/// instead would panic on a read-only array or one that overlaps another argument.
+fn borrow_landmark_pos<'py>(
+    pos: Option<&Bound<'py, PyArray2<i32>>>,
+) -> PyResult<Option<PyReadwriteArray2<'py, i32>>> {
+    pos.map(|pos| {
+        pos.try_readwrite().map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "landmark_pos must be writable and must not overlap other arguments: {e}"
+            ))
+        })
+    })
+    .transpose()
+}
+
+/// The `(landmarks, landmark_pos)` pair of the SVAR3 reconstruct entries,
+/// shape-checked for a batch of `n` queries of `ploidy` haplotypes.
+#[allow(clippy::type_complexity)]
+fn svar3_landmarks<'a>(
+    landmarks: Option<&'a PyReadonlyArray2<i32>>,
+    landmark_pos: Option<&'a mut PyReadwriteArray2<i32>>,
+    n: usize,
+    ploidy: usize,
+) -> PyResult<Option<(numpy::ndarray::ArrayView2<'a, i32>, &'a mut [i32])>> {
+    use pyo3::exceptions::PyValueError;
+    let (marks, pos) = match (landmarks, landmark_pos) {
+        (Some(marks), Some(pos)) => (marks.as_array(), pos),
+        (None, None) => return Ok(None),
+        _ => {
+            return Err(PyValueError::new_err(
+                "landmarks and landmark_pos must be given together",
+            ))
+        }
+    };
+    let k = marks.ncols();
+    if marks.nrows() != n || k == 0 {
+        return Err(PyValueError::new_err(format!(
+            "landmarks must be (n, K) with n = {n} and K >= 1, got {:?}",
+            marks.dim()
+        )));
+    }
+    if pos.shape() != [n * ploidy, k] {
+        return Err(PyValueError::new_err(format!(
+            "landmark_pos must be (n * P, K) = ({}, {k}), got {:?}",
+            n * ploidy,
+            pos.shape()
+        )));
+    }
+    // `as_slice_mut` alone would also accept a Fortran-ordered array.
+    if !pos.is_c_contiguous() {
+        return Err(PyValueError::new_err("landmark_pos must be C-contiguous"));
+    }
+    Ok(Some((marks, pos.as_slice_mut()?)))
 }
 
 /// The contig's reader (`None` for a contig the store lacks), with `haps` range-checked.
@@ -4233,9 +4299,10 @@ fn check_svar3_windows(
 /// i64[n*P+1], "row_len": i64[n*P], "alt_pool": u8[k]}`. Row `k = q * P + p`'s
 /// segments are `row_seg_offsets[k]..row_seg_offsets[k + 1]`, in output order,
 /// tiling `[0, row_len[k])`. `filter_exonic` applies (and counts in `row_len`)
-/// only the calls inside each read region.
+/// only the calls inside each read region. `landmarks` / `landmark_pos` mean what
+/// they do for `reconstruct_haplotypes_from_svar3`.
 #[pyfunction]
-#[pyo3(signature = (store, contig, regions, windows, haps, shifts, ref_, ref_offsets, ref_global_offset, pad_char, output_length, parallel, filter_exonic=false))]
+#[pyo3(signature = (store, contig, regions, windows, haps, shifts, ref_, ref_offsets, ref_global_offset, pad_char, output_length, parallel, filter_exonic=false, landmarks=None, landmark_pos=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn plan_svar3_haplotype_segments<'py>(
     py: Python<'py>,
@@ -4252,6 +4319,8 @@ pub fn plan_svar3_haplotype_segments<'py>(
     output_length: i64,
     parallel: bool,
     filter_exonic: bool,
+    landmarks: Option<PyReadonlyArray2<i32>>,
+    landmark_pos: Option<&Bound<'py, PyArray2<i32>>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     use pyo3::exceptions::PyValueError;
     let regions_a = regions.as_array();
@@ -4274,6 +4343,9 @@ pub fn plan_svar3_haplotype_segments<'py>(
     if ref_a.as_slice().is_none() {
         return Err(PyValueError::new_err("ref_ must be C-contiguous"));
     }
+    let (n, ploidy) = haps_a.dim();
+    let mut landmark_pos = borrow_landmark_pos(landmark_pos)?;
+    let marks = svar3_landmarks(landmarks.as_ref(), landmark_pos.as_mut(), n, ploidy)?;
     let reader = svar3_reader(&store, contig, haps_a)?;
     let plan = py
         .detach(|| {
@@ -4293,6 +4365,7 @@ pub fn plan_svar3_haplotype_segments<'py>(
                     output_length,
                     parallel,
                     filter_exonic,
+                    marks,
                 )
             })
         })?

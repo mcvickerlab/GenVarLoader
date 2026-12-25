@@ -73,6 +73,7 @@ Utilities for upgrading on-disk datasets written by older GVL versions.
 ### Personalized data
 
 Open a written dataset with [`Dataset.open()`](#genvarloader.Dataset.open), or an SVAR3 store directly over BED regions, with no write step, with [`Dataset.from_svar3()`](#genvarloader.Dataset.from_svar3).
+[`Dataset.with_landmarks()`](#genvarloader.Dataset.with_landmarks) also returns where genomic coordinates fall in each haplotype.
 
 ```{eval-rst}
 .. currentmodule:: genvarloader

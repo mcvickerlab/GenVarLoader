@@ -16,6 +16,7 @@ GenVarLoader provides a fast, memory efficient data structure for training seque
 - Generate haplotypes up to 1,000 times faster than reading a FASTA file
 - Generate tracks up to 450 times faster than reading a BigWig
 - **Supports indels** and re-aligns tracks to haplotypes that have them
+- Returns where splice sites, TSSs or other genomic coordinates fall in each haplotype (`Dataset.with_landmarks`, `.svar3` datasets)
 - Optionally build variant windows, flank tokens and (for SVAR3 datasets) haplotypes on the GPU from a 2-bit packed reference (`pip install genvarloader[gpu]`)
 - Extensible to new file formats: drop a feature request! Currently supports VCF, PGEN, BigWig, and [genoray](https://github.com/mcvickerlab/genoray)'s sparse `.svar`/`.svar2`/`.svar3` variant stores
 - **Write-free streaming:** `gvl.StreamingDataset` reads haplotypes straight from a VCF/BCF, PGEN (biallelic only), `.svar`, `.svar2`, or `.svar3` store — no `gvl.write()` step, no on-disk dataset (see the [FAQ](https://genvarloader.readthedocs.io/en/latest/faq.html))

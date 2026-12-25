@@ -122,6 +122,10 @@ Both are sparse columnar variant archives from [`genoray`](https://github.com/mc
 
 A pure deletion's ALT is its anchor base on both backends (e.g. `b"G"` for `GTA>G`). genoray's `.svar2` format stores the atomized empty ALT (`b""`), but gvl reads the anchor base from the reference and never emits an empty deletion ALT, in `RaggedVariants.alt` / `FlatVariants.fields["alt"]` from `with_seqs("variants")` and in the `alt` field of `"variant-windows"` with `VarWindowOpt(alt="allele")`. This is why `.svar2` variants output needs `reference=` at `Dataset.open`: without one, `Dataset.open` still succeeds (tracks-only use works), but `with_seqs("variants")` and indexing raise `ValueError` naming `reference=`. The variant's `start` and `ilen` are the same on both backends, so the ride-along `FlatVariants.flank_tokens` are byte-identical, as are the flanked windows (`alt_window` is the reference with that variant applied, e.g. `flank5 . G . flank3`) and reconstructed haplotypes.
 
+## Where is my splice site in each haplotype?
+
+Indels upstream of a site move it to a different index on each haplotype. On a `.svar3` dataset, [`Dataset.with_landmarks()`](api.md#genvarloader.Dataset.with_landmarks) takes the genomic coordinates of splice sites, TSSs or any other bases of interest, and each haplotype read also returns their indices (`-1` where the haplotype lacks the base). This needs unspliced `"haplotypes"` output, so use windows around the sites as regions rather than `splice_info`. See [Landmark positions](dataset.md#landmark-positions).
+
 ## Can variant flanks show the sample's haplotype instead of the reference?
 
 Yes. By default the ride-along `FlatVariants.flank_tokens` and the `ref_window`/`alt_window` of `"variant-windows"` take their flanking bases from the reference genome. Set `flank_source="haplotype"` to take them from the haplotype that carries the variant instead, so neighbouring SNPs and indels on the same haplotype show up in the flanks:

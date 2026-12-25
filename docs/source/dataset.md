@@ -62,6 +62,59 @@ rv = ds.with_seqs("variants").with_settings(var_fields=["alt", "ilen", "start", 
 
 `dummy_variant`, `unphased_union=True` (identical to `.svar`: ploid rows concatenated in ploid order, no dedup) and flank tokens (`gvl.VariantsOpt(flank_length=...)`: reference source on the CPU or deferred to the GPU, haplotype source on the CPU only) work with `.svar3` `variants` output. Variant windows (`with_seqs(gvl.VarWindowOpt(...))`, flat output) work too, with the same extras and the same differences, on the CPU or with `deferred=True` / `device=` (a `WindowPayload` identical to the `.svar` one). Spliced variant windows, haplotype flanks with `unphased_union=True` or with `deferred=True` / `device=`, `var_filter="exonic"` with tracks, and `min_af`/`max_af` raise `ValueError` on `.svar3`. `var_filter="exonic"` on haplotypes (plain or spliced) works and is byte-identical to `.svar`. `min_af`/`max_af` are deprecated on every backend and will be removed with SVAR1/SVAR2 support.
 
+## Landmark positions
+
+An upstream indel moves a base to a different index on each haplotype. To read a model's output at a splice site, TSS or any other genomic coordinate, attach it to the region as a "landmark": each read then also returns where it fell in each haplotype, from the same pass that builds the haplotype.
+
+```python
+import genvarloader as gvl
+import polars as pl
+
+bed = pl.DataFrame(
+    {
+        "chrom": ["chr1", "chr1"],
+        "chromStart": [0, 100],
+        "chromEnd": [60, 160],
+        "sites": [[10, 40], [120]],  # 0-based genomic coordinates on `chrom`
+    }
+)
+ds = gvl.Dataset.from_svar3("cohort.svar3", bed, reference="ref.fa").with_seqs(
+    "haplotypes"
+)
+
+ds = ds.with_landmarks("sites")  # integer, list or array of integers column of ds.regions
+haps, pos = ds[0, 0]  # pos: int32, (ploidy, K=2)
+haps, pos = ds[:, :]  # pos: int32, (regions, samples, ploidy, 2); region 1 has pos[..., 1] == -1
+
+ds = ds.with_landmarks([[10, 40], [120, 130]])  # (n_regions, K) integers, in ds.regions order
+ds = ds.with_landmarks(None)  # turn off
+```
+
+`pos` is a dense int32 array of shape `(batch, ploidy, K)`, with the leading dimensions shaped like the haplotypes'. It is the last data output, `(haps, pos)` or `(haps, tracks, pos)`, and any indices from `to_dataloader(return_indices=True)` come after it. A `transform` receives it as one more argument. `K` is the longest row of the column or array, so it is the same for every batch; shorter rows and nulls are padded with `-1`, and masked entries of a NumPy masked array give `-1`. The order within a row is kept and duplicates are allowed.
+
+A column covers every region, even on a subset. An array covers the regions of `ds.regions` at the time of the call, so on a subset the other regions get all `-1`. [`with_region_columns()`](api.md#genvarloader.Dataset.with_region_columns) adds a column to a dataset you already have; it needs one row per region of the full dataset, in the order of `ds.to_full_dataset().regions`, even on a subset. Landmarks survive `subset_to` and `to_full_dataset`.
+
+`pos[..., p, k]` indexes haplotype `p` exactly as returned. `-1` is also a valid NumPy index that reads the last base, so mask with `pos >= 0` before indexing.
+
+| Landmark base | Result |
+|---|---|
+| Copied from the reference | Index of that base |
+| Replaced by a SNP | Index of the ALT base |
+| Anchor base of an insertion or deletion | Index of the allele's first base in reference orientation (its last, as returned, on a reverse-complemented row) |
+| Removed by a deletion, including one starting before the window | `-1` |
+| Outside the returned window, including cut off by a shift or a fixed length | `-1` |
+| Outside the contig (padding) | `-1` |
+
+- If a shift cuts off an allele's first base, the landmark is `-1`, even if later inserted bases remain.
+- Inserted bases have no reference coordinate, so no landmark maps to them.
+- Where variants overlap, the variants applied to the sequence decide the position.
+- On reverse-complemented (negative strand) rows, `pos` indexes the reverse-complemented haplotype.
+- Jitter moves the window, not the landmark: a landmark outside the BED region but inside the jittered window has a valid index.
+- `var_filter="exonic"` applies to positions as it does to bases.
+- Haplotype-realigned tracks share the haplotype's indices, so `pos` indexes them too. With `realign_tracks=False`, tracks stay in reference coordinates and `pos` does not index them.
+
+Landmarks need a `.svar3` dataset (written, or opened with `from_svar3`) with unspliced, untranslated `"haplotypes"` output. Anything else (`.svar`, `.svar2`, VCF/PGEN-written datasets, other `with_seqs` kinds, `splice_info`, `HapOpt(translate=True)`) raises a `ValueError` naming the setting, whichever order the settings were applied in. They work with every `to_dataloader()` mode that the dataset otherwise supports. With `HapOpt(deferred=True)` or `HapOpt(device=...)`, a read returns `(HapPayload, pos)` or `(DeviceHaps, pos)`.
+
 ## Obtaining ragged, variable, or fixed length data
 
 The [`Dataset.output_length`](api.md#genvarloader.Dataset.output_length) setting changes whether it returns ragged, variable, or fixed length data. For the ragged case, the data is returned exactly as it exists in the dataset. For example, suppose we define the personalized dataset from above:
@@ -732,7 +785,7 @@ For ride-along flank tokens the equivalent is `with_seqs(gvl.VariantsOpt(..., de
 
 ## GPU haplotypes
 
-Haplotypes from an SVAR3 (`.svar3`) dataset can be assembled on a GPU too. The CPU work shrinks to planning: the Rust core that writes haplotype bytes instead emits each haplotype as a short list of copy segments (a run of reference bases, an ALT allele, or padding) into a small, picklable `HapPayload`. A Triton kernel then gathers the bytes from the 2-bit packed `GpuReference` on the device. The result is byte-identical to the CPU `ds[...]` for every output length (`"ragged"`, `"variable"`, fixed), jitter, `deterministic` (random shifts use the same RNG draw for the same seed), `rc_neg`, and spliced datasets. It needs the same `gpu` extra as GPU variant windows.
+Haplotypes from an SVAR3 (`.svar3`) dataset can be assembled on a GPU too. The CPU work shrinks to planning: the Rust core that writes haplotype bytes instead emits each haplotype as a short list of copy segments (a run of reference bases, an ALT allele, or padding) into a small, picklable `HapPayload`. A Triton kernel then gathers the bytes from the 2-bit packed `GpuReference` on the device. The result is byte-identical to the CPU `ds[...]` for every output length (`"ragged"`, `"variable"`, fixed), jitter, `deterministic` (random shifts use the same RNG draw for the same seed), `rc_neg`, and spliced datasets. It needs the same `gpu` extra as GPU variant windows. [Landmark positions](#landmark-positions) come back beside the payload or device result.
 
 Device results are `DeviceHaps`. `data` is a uint8 torch tensor holding the haplotype bytes. `shape` is the outer shape the CPU output would have, e.g. `(batch, ploidy)`, or `(ploidy,)` for one cell. Ragged output is a flat `data` plus int64 `offsets`, one entry per sequence in row-major order over `shape` (`prod(shape) + 1` entries; when spliced each sequence is a whole spliced transcript haplotype, one per (transcript, sample, ploid)). Fixed and `"variable"` lengths give `data` of shape `(*shape, L)` and `offsets=None`; `"variable"` pads with `N` on the right, as the CPU path does.
 
