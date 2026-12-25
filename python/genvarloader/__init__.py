@@ -18,6 +18,7 @@ from ._dataset._flat_variants import _FlatVariants as FlatVariants
 from ._dataset._flat_variants import FlatVariantWindows, FlatWindow
 from ._dataset._impl import ArrayDataset, Dataset, RaggedDataset
 from ._dataset._options import HapOpt, VariantsOpt
+from ._dataset._pairs import PairDataset
 from ._dataset._insertion_fill import (
     Constant,
     FlankSample,
@@ -94,6 +95,7 @@ __all__ = [
     "HapPayload",
     "InsertionFill",
     "Interpolate",
+    "PairDataset",
     "Ragged",
     "RaggedAnnotatedHaps",
     "RaggedDataset",

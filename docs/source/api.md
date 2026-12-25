@@ -103,6 +103,17 @@ Open a written dataset with [`Dataset.open()`](#genvarloader.Dataset.open), or a
     :exclude-members: __new__, __init__
 ```
 
+### Sparse (region, sample) pairs
+
+[`PairDataset`](#genvarloader.PairDataset) reads a list of (region, sample) pairs of a dataset rather than every combination.
+
+```{eval-rst}
+.. currentmodule:: genvarloader
+
+.. autoclass:: PairDataset
+    :members: dataset, r_idx, s_idx, table, __len__, __getitem__, with_len, with_seqs, with_tracks, with_settings
+```
+
 ### Streaming (write-free)
 
 ```{eval-rst}
