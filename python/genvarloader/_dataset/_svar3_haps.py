@@ -368,7 +368,9 @@ class Svar3Haps(Haps[_H]):
         track_lengths = np.asarray(track_lengths, np.int64)
         groups: list[_Svar3TrackGroup] = []
         for ci, qsel in self._contig_groups(regions):
-            rows = (qsel[:, None] * P + np.arange(P)).ravel()
+            rows = np.ascontiguousarray(
+                (qsel[:, None] * P + np.arange(P)).ravel(), np.int64
+            )
             g_regions = np.ascontiguousarray(regions[qsel, :3], np.int32)
             groups.append(
                 _Svar3TrackGroup(
@@ -383,8 +385,7 @@ class Svar3Haps(Haps[_H]):
                     hap_track_offsets=lengths_to_offsets(
                         np.repeat(track_lengths[qsel], P), np.int64
                     ),
-                    out_lens=out_lens[rows],
-                    out_offsets=lengths_to_offsets(out_lens[rows], np.int64),
+                    out_total=int(out_lens[rows].sum()),
                     to_rc=None if rc is None else np.ascontiguousarray(rc[rows]),
                 )
             )
@@ -860,50 +861,37 @@ class Svar3Haps(Haps[_H]):
             else np.repeat(np.asarray(to_rc, np.bool_).reshape(b), P)
         )
         groups = self._contig_groups(regions)
-        out: NDArray[np.uint8] | None = None
+        out = np.empty(total, np.uint8)
         for ci, qsel in groups:
             rows = (qsel[:, None] * P + np.arange(P)).ravel()
             ref_, ref_offsets = self._ref_for_contig(ci)
             g_regions = np.ascontiguousarray(regions[qsel, :3], np.int32)
             g_regions[:, 0] = 0  # index into the single-contig ref slice
-            g_lens = out_lengths[qsel].ravel()
-            g_off = lengths_to_offsets(g_lens, np.int64)
             marks = {} if landmarks is None else landmarks.kernel_args(qsel)
-            g_data = np.asarray(
-                reconstruct_haplotypes_from_svar3(
-                    self.store,
-                    self._ds_to_store[ci],
-                    g_regions,
-                    self._windows_for(r_q[qsel], haps[qsel]),
-                    np.ascontiguousarray(haps[qsel], np.uint32),
-                    np.ascontiguousarray(shifts[qsel], np.int32),
-                    g_off,
-                    ref_,
-                    ref_offsets,
-                    pad,
-                    ffi_len,
-                    should_parallelize(int(g_off[-1])),
-                    filter_exonic=self._exonic,
-                    to_rc=None if rc is None else np.ascontiguousarray(rc[rows]),
-                    **marks,
+            g_total = int(out_lengths[qsel].sum())
+            reconstruct_haplotypes_from_svar3(
+                self.store,
+                self._ds_to_store[ci],
+                g_regions,
+                self._windows_for(r_q[qsel], haps[qsel]),
+                np.ascontiguousarray(haps[qsel], np.uint32),
+                np.ascontiguousarray(shifts[qsel], np.int32),
+                out_offsets,
+                ref_,
+                ref_offsets,
+                pad,
+                ffi_len,
+                should_parallelize(g_total),
+                filter_exonic=self._exonic,
+                to_rc=None if rc is None else np.ascontiguousarray(rc[rows]),
+                out=out,
+                out_rows=(
+                    None if len(groups) == 1 else np.ascontiguousarray(rows, np.int64)
                 ),
-                np.uint8,
+                **marks,
             )
             if landmarks is not None:
                 landmarks.store(qsel, marks)
-            if len(groups) == 1:
-                out = g_data
-                break
-            if out is None:
-                out = np.empty(total, np.uint8)
-            # Scatter the group's rows to their global (q * P + p) positions.
-            dst = out_offsets[rows]
-            within = np.arange(int(g_off[-1]), dtype=np.int64) - np.repeat(
-                g_off[:-1], g_lens
-            )
-            out[np.repeat(dst, g_lens) + within] = g_data
-        if out is None:
-            out = np.empty(total, np.uint8)
         if landmarks is not None:
             landmarks.reverse(to_rc, out_lengths)
 
@@ -1232,7 +1220,7 @@ class _Svar3TrackGroup:
 
     contig: str | None
     qsel: NDArray[np.intp]
-    rows: NDArray[np.intp]
+    rows: NDArray[np.int64]
     regions: NDArray[np.int32]
     windows: NDArray[np.int32]
     haps: NDArray[np.uint32]
@@ -1241,8 +1229,7 @@ class _Svar3TrackGroup:
     """``(n + 1,)`` offsets of the per-query reference-space windows."""
     hap_track_offsets: NDArray[np.int64]
     """``(n * P + 1,)`` offsets of the per-(query, hap) windows (``per_hap``)."""
-    out_lens: NDArray[np.int64]
-    out_offsets: NDArray[np.int64]
+    out_total: int
     to_rc: NDArray[np.bool_] | None
 
 
@@ -1296,35 +1283,25 @@ class _Svar3TrackRealigner:
                 out=ref_tracks,
                 out_offsets=g_track_offsets,
             )
-            g_data = np.asarray(
-                realign_tracks_from_svar3(
-                    self.store,
-                    g.contig,
-                    g.regions,
-                    g.windows,
-                    g.haps,
-                    g.shifts,
-                    ref_tracks,
-                    g_track_offsets,
-                    g.out_offsets,
-                    params,
-                    int(strategy_id),
-                    np.uint64(self.base_seed),
-                    should_parallelize(int(g.out_offsets[-1]) * 4),
-                    # GLOBAL batch row per local query, so seed-dependent fills
-                    # match one call over the whole batch (issue #267).
-                    query_seed=np.ascontiguousarray(g.qsel, np.int64),
-                    to_rc=g.to_rc,
-                    per_hap=per_hap,
-                ),
-                np.float32,
+            realign_tracks_from_svar3(
+                self.store,
+                g.contig,
+                g.regions,
+                g.windows,
+                g.haps,
+                g.shifts,
+                ref_tracks,
+                g_track_offsets,
+                self.out_offsets,
+                params,
+                int(strategy_id),
+                np.uint64(self.base_seed),
+                should_parallelize(g.out_total * 4),
+                # GLOBAL batch row per local query, so seed-dependent fills
+                # match one call over the whole batch (issue #267).
+                query_seed=np.ascontiguousarray(g.qsel, np.int64),
+                to_rc=g.to_rc,
+                per_hap=per_hap,
+                out=out,
+                out_rows=None if len(self.groups) == 1 else g.rows,
             )
-            if len(self.groups) == 1:
-                out[:] = g_data
-                return
-            # Scatter the group's rows to their global (q * P + p) positions.
-            dst = self.out_offsets[g.rows]
-            within = np.arange(len(g_data), dtype=np.int64) - np.repeat(
-                g.out_offsets[:-1], g.out_lens
-            )
-            out[np.repeat(dst, g.out_lens) + within] = g_data
