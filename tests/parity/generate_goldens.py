@@ -23,6 +23,8 @@ intervals_to_tracks (test_intervals_to_tracks_parity.py):
 shift_and_realign_tracks_sparse (test_shift_and_realign_tracks_parity.py):
   Strategy yields (total_out, inputs_tuple); out=np.zeros(total_out, f32) at index 0.
   Registered rust= is _shift_and_realign_tracks_sparse_rust_wrapper (Python wrapper).
+  The numba oracle ignores the shift on rows without variants (#484): it disagrees with
+  rust there, and those golden rows were corrected by hand after freezing.
 
 reconstruct_haplotypes_from_sparse (test_reconstruct_haplotypes_parity.py):
   Strategy yields (total_out, inputs_tuple); out=np.zeros(total_out, u8) at index 0.
