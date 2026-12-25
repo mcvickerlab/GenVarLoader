@@ -161,6 +161,33 @@ def test_return_indices(ds, mode):
 
 
 @pytest.mark.parametrize("mode", MODES)
+def test_return_indices_refer_to_the_full_dataset(ds, mode):
+    """On a subset, the indices still name rows and samples of the full dataset."""
+    sub = ds.subset_to(regions=[7, 2, 5], samples=[2, 0])
+    dl = sub.to_dataloader(batch_size=4, mode=mode, return_indices=True)
+    batches = list(dl)
+    r_idx = np.concatenate([b[1] for b in batches])
+    s_idx = np.concatenate([b[2] for b in batches])
+    np.testing.assert_array_equal(r_idx, [7, 7, 2, 2, 5, 5])
+    np.testing.assert_array_equal(s_idx, [2, 0, 2, 0, 2, 0])
+    np.testing.assert_array_equal(
+        np.concatenate([b[0] for b in batches]), ds[r_idx, s_idx]
+    )
+
+
+def test_return_indices_of_a_spliced_subset_are_full_rows(ds):
+    names = [f"t{i // 2}" for i in range(ds.shape[0])]  # 5 rows of 2 regions
+    spliced = replace(
+        ds, _full_bed=ds._full_bed.with_columns(tid=pl.Series(names))
+    ).with_len("ragged")
+    spliced = spliced.with_settings(splice_info="tid")
+    sub = spliced.subset_to(regions=["t3", "t1"], samples=[1])
+    ((_, r_idx, s_idx),) = sub.to_dataloader(batch_size=2, return_indices=True)
+    np.testing.assert_array_equal(r_idx, [3, 1])
+    np.testing.assert_array_equal(s_idx, [1, 1])
+
+
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("return_indices", [False, True])
 def test_transform(ds, mode, return_indices):
     def transform(haps, *idxs):

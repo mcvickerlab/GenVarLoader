@@ -201,18 +201,23 @@ class EpochPlanner:
 
 
 def _finish_batch(
+    dataset: Dataset,
     batch: Any,
     r_idx: NDArray[np.integer],
     s_idx: NDArray[np.integer],
     include_indices: bool,
     transform: Callable | None,
 ) -> Any:
-    """Apply ``return_indices`` and ``transform`` to one batch of dataset output."""
+    """Apply ``return_indices`` and ``transform`` to one batch of dataset output.
+
+    ``r_idx`` and ``s_idx`` are positions in ``dataset``, which may be a subset; the
+    batch gets the matching indices of the full dataset.
+    """
     if not isinstance(batch, tuple):
         batch = (batch,)
 
     if include_indices:
-        batch = (*batch, r_idx, s_idx)
+        batch = (*batch, *dataset._to_full_idx(r_idx, s_idx))
 
     if transform is not None:
         batch = transform(*batch)
@@ -322,7 +327,10 @@ def get_dataloader(
         epochs.warn_if_batch_may_not_fit()
 
     finish_batch = partial(
-        _finish_batch, include_indices=return_indices, transform=transform
+        _finish_batch,
+        dataset,
+        include_indices=return_indices,
+        transform=transform,
     )
 
     if mode == "buffered":
@@ -432,7 +440,12 @@ if TORCH_AVAILABLE:
             r_idx, s_idx = np.unravel_index(idx, self.dataset.shape)
             batch = self.dataset[r_idx, s_idx]
             return _finish_batch(
-                batch, r_idx, s_idx, self.include_indices, self.transform
+                self.dataset,
+                batch,
+                r_idx,
+                s_idx,
+                self.include_indices,
+                self.transform,
             )
 
     class StratifiedSampler(td.Sampler[np.intp]):

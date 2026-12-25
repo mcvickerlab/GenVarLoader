@@ -1631,6 +1631,22 @@ class Dataset:
                 _sp_idxer=self._sp_idxer.to_full_dataset(),
             )
 
+    def _to_full_idx(
+        self, r_idx: NDArray[np.integer], s_idx: NDArray[np.integer]
+    ) -> tuple[NDArray[np.integer], NDArray[np.integer]]:
+        """Map row and sample positions in this dataset to those of the full dataset."""
+        if self._sp_idxer is None:
+            rows = self._idxer.region_subset_idxs
+            samples = self._idxer.sample_subset_idxs
+        else:
+            rows = self._sp_idxer.map.row_subset_idxs
+            samples = self._sp_idxer.dsi.sample_subset_idxs
+        if rows is not None:
+            r_idx = rows[r_idx]
+        if samples is not None:
+            s_idx = samples[s_idx]
+        return r_idx, s_idx
+
     def haplotype_lengths(
         self,
         regions: Idx | None = None,
@@ -2435,6 +2451,7 @@ class Dataset:
 
         Args:
             return_indices: Whether to append arrays of row and sample indices of the non-subset dataset to each batch.
+                On a subset (see :meth:`subset_to`), index :meth:`to_full_dataset` with them, not the subset.
             transform: The transform to apply to each batch of data. The transform should take input matching the output of the dataset and can
                 return anything that can be converted to a PyTorch tensor. In combination with indices, this allows you to combine arbitrary
                 row- and sample-specific data with dataset output on-the-fly.
@@ -2505,6 +2522,7 @@ class Dataset:
             persistent_workers: If :code:`True`, the data loader will not shut down the worker processes after a dataset has been consumed once. This allows to maintain the workers Dataset instances alive.
             pin_memory_device: The device to :code:`pin_memory` to if :code:`pin_memory` is :code:`True`.
             return_indices: Whether to append arrays of row and sample indices of the non-subset dataset to each batch.
+                On a subset (see :meth:`subset_to`), index :meth:`to_full_dataset` with them, not the subset.
             transform: The transform to apply to each batch of data. The transform should take input matching the output of the dataset and can
                 return anything that can be converted to a PyTorch tensor. In combination with indices, this allows you to combine arbitrary
                 row- and sample-specific data with dataset output on-the-fly.
