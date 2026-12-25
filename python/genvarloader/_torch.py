@@ -448,22 +448,23 @@ if TORCH_AVAILABLE:
                 self.transform,
             )
 
-    class StratifiedSampler(td.Sampler[np.intp]):
+    class StratifiedSampler(td.Sampler[int]):
         """Stratified sampler for GVL datasets. This ensures that each batch has the most diversity of samples possible.
 
         Args:
             n_regions (int): Number of regions.
             n_samples (int): Number of samples.
             shuffle (bool, optional): Whether to shuffle the regions and samples, by default False.
-                The order is drawn once, when the sampler is created, and repeats every epoch.
-            seed (int, optional): Random seed, by default None.
+                Each epoch, i.e. each iteration of the sampler, draws a new order.
+            seed (int, optional): Random seed, by default None. Makes the sequence of epochs reproducible.
 
         Examples:
             >>> sampler = gvl.StratifiedSampler(*ds.shape)
             >>> dl = ds.to_dataloader(batch_size=7, sampler=sampler, drop_last=True)
         """
 
-        ds_idx: NDArray[np.intp]
+        _BLOCK = 2**12
+        """Most indices to build at once."""
 
         def __init__(
             self,
@@ -472,22 +473,35 @@ if TORCH_AVAILABLE:
             shuffle: bool = False,
             seed: int | None = None,
         ):
-            rng = np.random.default_rng(seed)
-            if shuffle:
-                r_idx = rng.permutation(n_regions)
-                s_idx = rng.permutation(n_samples)
+            self.n_regions = n_regions
+            self.n_samples = n_samples
+            self.shuffle = shuffle
+            self._rng = np.random.default_rng(seed)
+
+        def __len__(self) -> int:
+            return self.n_regions * self.n_samples
+
+        def __iter__(self) -> Iterator[int]:
+            if self.shuffle:
+                r_idx = self._rng.permutation(self.n_regions)
+                s_idx = self._rng.permutation(self.n_samples)
             else:
-                r_idx = np.arange(n_regions)
-                s_idx = np.arange(n_samples)
-            self.ds_idx = np.ravel_multi_index(
-                (r_idx[:, None], s_idx), (n_regions, n_samples)
-            ).ravel()
-
-        def __len__(self):
-            return len(self.ds_idx)
-
-        def __iter__(self):
-            return iter(self.ds_idx)
+                r_idx = np.arange(self.n_regions)
+                s_idx = np.arange(self.n_samples)
+            # Build small blocks of indices, so memory grows with regions + samples and
+            # not their product, and each block stays in cache. Python ints iterate
+            # faster than numpy scalars.
+            n_rows = max(1, self._BLOCK // max(1, self.n_samples))
+            return chain.from_iterable(
+                (
+                    r_idx[r : r + n_rows, None] * self.n_samples
+                    + s_idx[c : c + self._BLOCK]
+                )
+                .ravel()
+                .tolist()
+                for r in range(0, self.n_regions, n_rows)
+                for c in range(0, self.n_samples, self._BLOCK)
+            )
 
 else:
     TorchDataset = no_torch_error

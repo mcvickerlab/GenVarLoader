@@ -208,13 +208,40 @@ def test_transform(ds, mode, return_indices):
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("drop_last", [False, True])
 def test_index_sampler_is_batched(ds, mode, drop_last):
-    sampler = gvl.StratifiedSampler(*ds.shape, shuffle=True, seed=0)
+    # A sampler draws a new order per epoch, so an equal one gives the expected order.
+    sampler, twin = (
+        gvl.StratifiedSampler(*ds.shape, shuffle=True, seed=0) for _ in range(2)
+    )
     dl = ds.to_dataloader(sampler=sampler, batch_size=4, drop_last=drop_last, mode=mode)
-    expected = _cut(list(sampler), 4)
+    expected = _cut(list(twin), 4)
     if drop_last:
         expected = expected[:-1]  # 30 instances: the last batch has 2
     assert len(dl) == len(expected)
     _assert_batches(ds, list(dl), expected)
+
+
+@pytest.mark.parametrize(
+    "shape", [(10, 3), (7, 1), (1, 7), (5000, 3), (3, 100_000), (0, 3)]
+)
+def test_stratified_sampler_reshuffles_every_epoch(shape):
+    n_regions, n_samples = shape
+    n = n_regions * n_samples
+    a, b = (gvl.StratifiedSampler(*shape, shuffle=True, seed=0) for _ in range(2))
+    epochs = [list(a) for _ in range(3)]
+    assert epochs == [list(b) for _ in range(3)]  # the seed fixes the whole sequence
+    if n:
+        assert epochs[0] != epochs[1] != epochs[2]
+    for epoch in epochs:
+        np.testing.assert_array_equal(np.sort(epoch), np.arange(n))
+        # Every run of n_samples indices is one region with every sample.
+        rows = np.array(epoch, np.intp).reshape(shape)
+        assert (rows // n_samples == rows[:, :1] // n_samples).all()
+
+
+def test_stratified_sampler_without_shuffle_is_sequential():
+    sampler = gvl.StratifiedSampler(10, 3)
+    assert list(sampler) == list(sampler) == list(range(30))
+    assert len(sampler) == 30
 
 
 @pytest.mark.parametrize("mode", MODES)
