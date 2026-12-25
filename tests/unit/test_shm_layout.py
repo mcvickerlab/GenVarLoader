@@ -367,3 +367,37 @@ def test_write_chunk_raises_actionable_on_overflow():
     msg = str(ei.value)
     assert "slot" in msg.lower()
     assert "buffer_bytes" in msg or "batch_size" in msg  # actionable remedy
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(4, 1, 2, None), (4, 2, 2, None), (4, 1, None), (4, 2, None)],
+)
+@pytest.mark.parametrize("flat", [False, True])
+def test_ragged_roundtrip_preserves_full_shape(shape, flat):
+    """Regression #491: kind=1 preserves all leading axes (batch, tracks, ploidy)."""
+    from seqpro.rag import Ragged
+    from genvarloader._flat import _Flat
+
+    n_groups = int(np.prod([d for d in shape if d is not None]))
+    lens = np.arange(1, n_groups + 1, dtype=np.int64)
+    offsets = np.concatenate(([0], np.cumsum(lens)))
+    data = np.arange(int(offsets[-1]), dtype=np.float32)
+    arr = (
+        _Flat(data, offsets, shape)
+        if flat
+        else Ragged.from_offsets(data, shape, offsets)
+    )
+
+    capacity = HEADER_RESERVED + data.nbytes + offsets.nbytes + 128
+    shm = SharedMemory(create=True, size=capacity)
+    try:
+        write_chunk(shm.buf, [arr], n_instances=shape[0])
+        n_inst, views = read_chunk(shm.buf, flat=flat)
+        assert n_inst == shape[0]
+        assert views[0].shape == shape
+        np.testing.assert_array_equal(views[0].data, data)
+        np.testing.assert_array_equal(views[0].offsets, offsets)
+    finally:
+        shm.close()
+        shm.unlink()

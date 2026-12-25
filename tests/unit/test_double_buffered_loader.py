@@ -684,3 +684,65 @@ def test_double_buffered_dummy_variant_flank_tokens_slot_fits(file_backed_ds):
             b.flank_tokens.to_ragged().to_ak().to_list()
             == d.flank_tokens.to_ragged().to_ak().to_list()
         )
+
+
+@pytest.fixture(scope="module")
+def two_track_ds(synthetic_case, tmp_path_factory, reference):
+    """Written dataset with phased variants and 2 tracks (for #491)."""
+    import polars as pl
+
+    d = tmp_path_factory.mktemp("two_track_db")
+    bed = gvl.Dataset.open(synthetic_case.gvl_path["vcf"]).regions.select(
+        "chrom", "chromStart", "chromEnd", "strand"
+    )
+    t1 = bed.select(
+        "chrom", "chromStart", "chromEnd", pl.lit(1.0, pl.Float32).alias("score")
+    )
+    t2 = bed.select(
+        "chrom", "chromStart", "chromEnd", pl.lit(2.0, pl.Float32).alias("score")
+    )
+    out = d / "two_tracks.gvl"
+    gvl.write(
+        out,
+        bed,
+        variants=synthetic_case.vcf_path,
+        annot_tracks={"t1": t1, "t2": t2},
+    )
+    return gvl.Dataset.open(out, reference=reference)
+
+
+@pytest.mark.parametrize("output_format", ["ragged", "flat"])
+@pytest.mark.parametrize("seq_kind", ["haplotypes", "reference"])
+@pytest.mark.parametrize("tracks", [["t1"], ["t1", "t2"]])
+def test_double_buffered_preserves_ragged_track_axis(
+    two_track_ds, output_format, seq_kind, tracks
+):
+    """Regression #491: mode='double_buffered' must preserve the track axis on ragged/flat tracks."""
+    ds = (
+        two_track_ds.with_seqs(seq_kind)
+        .with_tracks(tracks)
+        .with_output_format(output_format)
+        .with_settings(deterministic=True)
+    )
+    batch_size = 4
+    none_batches = list(
+        ds.to_dataloader(batch_size=batch_size, shuffle=False, drop_last=True)
+    )
+    common = dict(
+        batch_size=batch_size,
+        shuffle=False,
+        drop_last=True,
+        buffer_bytes=4 * 1024 * 1024,
+    )
+    buf_batches = list(ds.to_dataloader(mode="buffered", **common))
+    db_batches = list(ds.to_dataloader(mode="double_buffered", copy=True, **common))
+
+    assert len(none_batches) == len(buf_batches) == len(db_batches) > 0
+    for b_none, b_buf, b_db in zip(none_batches, buf_batches, db_batches):
+        s_none, t_none = b_none
+        s_buf, t_buf = b_buf
+        s_db, t_db = b_db
+        assert s_db.shape == s_buf.shape == s_none.shape
+        assert t_db.shape == t_buf.shape == t_none.shape
+        np.testing.assert_array_equal(t_db.data, t_none.data)
+        np.testing.assert_array_equal(t_db.offsets, t_none.offsets)
