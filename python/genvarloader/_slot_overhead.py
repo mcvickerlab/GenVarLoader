@@ -54,6 +54,9 @@ def _array_counts(dataset) -> tuple[int, int]:
     n_tracks = len(getattr(dataset, "active_tracks", None) or {})
     n_off += n_tracks
     n_arr += n_tracks * 2
+    # landmark positions: one dense array, no offsets.
+    if getattr(dataset, "_landmarks", None) is not None:
+        n_arr += 1
     return n_off, n_arr
 
 

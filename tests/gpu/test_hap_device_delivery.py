@@ -216,6 +216,19 @@ def _loader_main(p3: str, ref: str, device: str, output_length) -> None:
             r, s = np.unravel_index(idx, cpu.shape)
             _assert_dev_equal(batch, cpu[r, s])
 
+    # Landmark positions ride along with the device haplotypes.
+    starts = _fx._BED["chromStart"].to_numpy()
+    marked = cpu.with_landmarks(starts[:, None] + np.array([0, 5, 20]))
+    batches = list(marked.to_dataloader(batch_size=4, num_workers=2, device=device))
+    assert len(batches) == n_batches
+    for i, (haps, pos) in enumerate(batches):
+        idx = np.arange(i * 4, min((i + 1) * 4, len(cpu)))
+        r, s = np.unravel_index(idx, cpu.shape)
+        want_haps, want_pos = marked[r, s]
+        _assert_dev_equal(haps, want_haps)
+        assert (want_pos >= 0).any()
+        np.testing.assert_array_equal(np.asarray(pos), want_pos)
+
 
 # The 50 (fixed-length) case differs only in output shape, which the in-process
 # parity matrix covers; its subprocess run is slow-tier.

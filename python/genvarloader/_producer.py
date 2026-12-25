@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import traceback
 import warnings
+from dataclasses import replace
 from multiprocessing.shared_memory import SharedMemory
 from typing import TYPE_CHECKING
 
@@ -91,6 +92,13 @@ def _apply_schema(ds, schema: dict):
         ds = ds.subset_to(
             regions=None if regions is None else np.asarray(regions, np.intp),
             samples=None if samples is None else np.asarray(samples, np.intp),
+        )
+    # Last: the output settings it depends on are in place.
+    if schema.get("landmarks") is not None:
+        from ._dataset._landmarks import Landmarks
+
+        ds = replace(
+            ds, _landmarks=Landmarks(schema["landmarks"], ds._seqs.stored_ploidy)
         )
     return ds
 

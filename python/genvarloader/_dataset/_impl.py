@@ -2024,6 +2024,9 @@ class Dataset:
                 # length as haps), not per-variant. Both are int32 (4 bytes).
                 total += hap_len_sum * 4  # var_idxs int32
                 total += hap_len_sum * 4  # ref_coords int32
+            if self._landmarks is not None:
+                # pos: dense int32 (ploidy, K), so no offsets.
+                total += 4 * self._landmarks.ploidy * self._landmarks.coords.shape[1]
             if include_offsets:
                 # Each ragged array's outer offsets carry `ploidy` entries per
                 # instance: 1 array for haplotypes, 3 (haps/var_idxs/ref_coords)
