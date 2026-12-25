@@ -29,6 +29,7 @@ from .._ragged import (
 from .._types import AnnotatedHaps, StrIdx
 from ._haps import Haps
 from ._indexing import DatasetIndexer, SpliceIndexer, is_str_arr
+from ._landmarks import Landmarks
 from ._protocol import Reconstructor
 from ._rag_variants import RaggedVariants
 from ._ref import Ref
@@ -56,6 +57,8 @@ class QueryView:
     deterministic: bool
     rc_neg: bool
     flat_output: bool = False
+    landmarks: Landmarks | None = None
+    """Landmarks whose positions are returned last (SVAR3 haplotypes only)."""
 
     @property
     def full_shape(self) -> tuple[int, int]:
@@ -96,7 +99,8 @@ def getitem(
     if not view.flat_output:
         # A HapPayload takes both steps as payload edits (``pad_to_max`` /
         # ``to_fixed``); no bytes move until it is built on a device.
-        _AS_IS = (RaggedVariants, RaggedIntervals)
+        # The only plain array here is the landmark positions, which are dense.
+        _AS_IS = (RaggedVariants, RaggedIntervals, np.ndarray)
         if view.output_length == "variable":
             recon = tuple(r if isinstance(r, _AS_IS) else pad(r) for r in recon)
         elif isinstance(view.output_length, int):
@@ -185,6 +189,9 @@ def _getitem_unspliced(
         view.full_regions[r_idx, 3] == -1 if view.rc_neg else None
     )
 
+    # Only SVAR3 reconstructors take ``landmarks``, so it is passed only when set.
+    marks = None if view.landmarks is None else view.landmarks.batch(r_idx)
+
     recon = view.recon(
         idx=ds_idx,
         r_idx=r_idx,
@@ -195,6 +202,7 @@ def _getitem_unspliced(
         deterministic=view.deterministic,
         flat=view.flat_output,
         to_rc=to_rc,
+        **({} if marks is None else {"landmarks": marks}),
     )
 
     if not isinstance(recon, tuple):
@@ -218,6 +226,10 @@ def _getitem_unspliced(
             else r
             for r in recon
         )
+
+    if marks is not None:
+        # Already on the returned strand (see LandmarkBatch.reverse).
+        recon = (*recon, marks.pos)
 
     return recon, squeeze, out_reshape
 

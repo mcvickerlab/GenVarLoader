@@ -65,6 +65,7 @@ from ..genvarloader import (
 from ._flat_variants import FlatVariantWindows
 from ._haps import _H, Haps
 from ._intervals import intervals_to_tracks
+from ._landmarks import LandmarkBatch
 from ._options import HapOpt
 from ._protocol import TrackRealigner
 from ._rag_variants import RaggedVariants
@@ -595,6 +596,7 @@ class Svar3Haps(Haps[_H]):
         splice_plan: "SplicePlan | None" = None,
         flat: bool = False,
         to_rc: "NDArray[np.bool_] | None" = None,
+        landmarks: LandmarkBatch | None = None,
     ) -> _H:
         if self.reference is None:
             raise ValueError(NO_REFERENCE_MSG)
@@ -627,7 +629,15 @@ class Svar3Haps(Haps[_H]):
                 return cast(_H, self._payload_spliced(idx, regions, splice_plan, to_rc))
             return cast(
                 _H,
-                self._payload(idx, regions, output_length, rng, deterministic, to_rc),
+                self._payload(
+                    idx,
+                    regions,
+                    output_length,
+                    rng,
+                    deterministic,
+                    to_rc,
+                    landmarks,
+                ),
             )
         if splice_plan is not None:
             return cast(_H, self._reconstruct_spliced(idx, regions, splice_plan, to_rc))
@@ -639,6 +649,7 @@ class Svar3Haps(Haps[_H]):
             deterministic=deterministic,
             splice_plan=None,
             to_rc=to_rc,
+            landmarks=landmarks,
         )
         return cast(_H, haps)
 
@@ -797,6 +808,7 @@ class Svar3Haps(Haps[_H]):
         deterministic: bool,
         splice_plan: "SplicePlan | None" = None,
         to_rc: "NDArray[np.bool_] | None" = None,
+        landmarks: LandmarkBatch | None = None,
     ) -> tuple[
         _H,
         NDArray[np.intp],
@@ -815,6 +827,7 @@ class Svar3Haps(Haps[_H]):
         always runs on rayon's global pool, which hangs in a forked DataLoader
         worker. Spliced reads go through :meth:`__call__`
         (:meth:`_reconstruct_spliced`), so ``splice_plan`` must be None.
+        ``landmarks`` gets each landmark's index in the returned haplotypes.
 
         Raises:
             ValueError: A ``splice_plan`` is given.
@@ -855,6 +868,7 @@ class Svar3Haps(Haps[_H]):
             g_regions[:, 0] = 0  # index into the single-contig ref slice
             g_lens = out_lengths[qsel].ravel()
             g_off = lengths_to_offsets(g_lens, np.int64)
+            marks = {} if landmarks is None else landmarks.kernel_args(qsel)
             g_data = np.asarray(
                 reconstruct_haplotypes_from_svar3(
                     self.store,
@@ -871,9 +885,12 @@ class Svar3Haps(Haps[_H]):
                     should_parallelize(int(g_off[-1])),
                     filter_exonic=self._exonic,
                     to_rc=None if rc is None else np.ascontiguousarray(rc[rows]),
+                    **marks,
                 ),
                 np.uint8,
             )
+            if landmarks is not None:
+                landmarks.store(qsel, marks)
             if len(groups) == 1:
                 out = g_data
                 break
@@ -887,6 +904,8 @@ class Svar3Haps(Haps[_H]):
             out[np.repeat(dst, g_lens) + within] = g_data
         if out is None:
             out = np.empty(total, np.uint8)
+        if landmarks is not None:
+            landmarks.reverse(to_rc, out_lengths)
 
         flat = cast(
             "Ragged[np.bytes_]",
@@ -936,12 +955,14 @@ class Svar3Haps(Haps[_H]):
         regions: NDArray[np.int32],
         shifts: NDArray[np.int32],
         ffi_len: int,
+        landmarks: LandmarkBatch | None = None,
     ) -> dict[str, NDArray]:
         """Plan every ``(query, ploid)`` row, in ``q * P + p`` order.
 
         One ``plan_svar3_haplotype_segments`` call per contig group (each with
         its own ``ref_global_offset``), then the groups' rows are scattered to
         their global positions as :meth:`get_haps_and_shifts` does with bytes.
+        ``landmarks`` gets each landmark's index before any reverse-complement.
         """
         assert self.reference is not None, "haplotypes need a reference"
         P = self.ploidy
@@ -953,6 +974,7 @@ class Svar3Haps(Haps[_H]):
             ref_, ref_offsets = self._ref_for_contig(ci)
             g_regions = np.ascontiguousarray(regions[qsel, :3], np.int32)
             g_regions[:, 0] = 0  # index into the single-contig ref slice
+            marks = {} if landmarks is None else landmarks.kernel_args(qsel)
             plans.append(
                 plan_svar3_haplotype_segments(
                     self.store,
@@ -968,8 +990,11 @@ class Svar3Haps(Haps[_H]):
                     ffi_len,
                     should_parallelize(len(qsel) * P),
                     filter_exonic=self._exonic,
+                    **marks,
                 )
             )
+            if landmarks is not None:
+                landmarks.store(qsel, marks)
             rows.append((qsel[:, None] * P + np.arange(P)).ravel())
         plan = _concat_plans(plans)
         src = np.full(len(regions) * P, -1, np.intp)
@@ -1006,6 +1031,7 @@ class Svar3Haps(Haps[_H]):
         rng: np.random.Generator,
         deterministic: bool,
         to_rc: NDArray[np.bool_] | None,
+        landmarks: LandmarkBatch | None = None,
     ) -> HapPayload:
         """Plan unspliced haplotypes as a ``(b, P)`` :class:`HapPayload`.
 
@@ -1013,6 +1039,8 @@ class Svar3Haps(Haps[_H]):
         :meth:`get_haps_and_shifts`. ``to_rc`` sets per-row ``rc`` flags instead
         of reversing bytes; the query path pads ``"variable"`` output and fixes
         integer lengths on the payload afterwards, as it does for CPU bytes.
+        ``landmarks`` gets each landmark's index in the haplotypes as built, that
+        is with the ``rc`` flags applied.
         """
         self._guard_unsupported()
         regions = np.asarray(regions, np.int32)
@@ -1022,7 +1050,9 @@ class Svar3Haps(Haps[_H]):
             idx, regions, output_length, rng, deterministic
         )
         ffi_len = int(output_length) if isinstance(output_length, int) else -1
-        plan = self._plan_rows(idx, regions, shifts, ffi_len)
+        plan = self._plan_rows(idx, regions, shifts, ffi_len, landmarks)
+        if landmarks is not None:
+            landmarks.reverse(to_rc, plan["row_len"].reshape(b, P))
         if to_rc is None:
             rc = np.zeros(b * P, np.bool_)
         else:

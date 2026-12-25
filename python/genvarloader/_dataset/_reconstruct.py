@@ -27,6 +27,7 @@ from ._track_codec import gather_rows
 from ._haps import _H, Haps, ReconstructionRequest, Svar1Haps, _NewH, _Variants
 from ._insertion_fill import Repeat5p
 from ._insertion_fill import lower as _lower_insertion_fills
+from ._landmarks import LandmarkBatch
 from ._flat_variants import FlatVariantWindows
 from ._protocol import Reconstructor
 from ._rag_variants import RaggedVariants
@@ -80,6 +81,7 @@ class SeqsTracks(Reconstructor[tuple[Any, _T]]):
         splice_plan: SplicePlan | None = None,
         flat: bool = False,
         to_rc: "NDArray[np.bool_] | None" = None,
+        landmarks: LandmarkBatch | None = None,
     ) -> tuple[Any, _T]:
         if splice_plan is not None:
             raise NotImplementedError(
@@ -95,6 +97,8 @@ class SeqsTracks(Reconstructor[tuple[Any, _T]]):
             deterministic=deterministic,
             flat=flat,
             to_rc=to_rc,
+            # only SVAR3 haplotypes take landmarks
+            **({} if landmarks is None else {"landmarks": landmarks}),
         )
         tracks = self.tracks(
             idx=idx,
@@ -185,6 +189,7 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
         splice_plan: SplicePlan | None = None,
         flat: bool = False,
         to_rc: "NDArray[np.bool_] | None" = None,
+        landmarks: LandmarkBatch | None = None,
     ) -> tuple[_H, _T]:
         """Haplotypes plus their haplotype-realigned tracks, ``(b, t, p, ~l)``.
 
@@ -219,6 +224,8 @@ class HapsTracks(Reconstructor[tuple[_H, _T]]):
                 rng=rng,
                 deterministic=deterministic,
                 to_rc=to_rc,
+                # only SVAR3 haplotypes take landmarks
+                **({} if landmarks is None else {"landmarks": landmarks}),
             )
         )
 

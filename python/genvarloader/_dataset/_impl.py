@@ -26,6 +26,7 @@ from ._track_codec import row_lengths
 from ._flat_variants import DummyVariant, FlatVariantWindows
 from ._indexing import DatasetIndexer, SpliceIndexer, is_str_arr
 from ._insertion_fill import InsertionFill
+from ._landmarks import Landmarks, landmark_matrix
 from ._rag_variants import RaggedVariants
 from ._reconstruct import (
     Haps,
@@ -818,6 +819,7 @@ class Dataset:
                 realign_tracks=self.realign_tracks,
                 parallel=self.parallel,
                 _recipe=self._recipe,
+                _landmarks=self._landmarks,
             )
         else:
             out = RaggedDataset(
@@ -843,6 +845,7 @@ class Dataset:
                 realign_tracks=self.realign_tracks,
                 parallel=self.parallel,
                 _recipe=self._recipe,
+                _landmarks=self._landmarks,
             )
 
         out._check_valid_state()
@@ -1177,6 +1180,116 @@ class Dataset:
         )
         return replace(self, _tracks=new_tracks, _recon=new_recon)
 
+    def with_landmarks(self, landmarks: str | NDArray[np.integer] | None) -> "Dataset":
+        """Also return where genomic coordinates ("landmarks") fall in each haplotype.
+
+        An upstream indel moves a base differently in each haplotype. With landmarks
+        set, every read returns ``pos`` as its last output, i.e. ``(haps, pos)`` or
+        ``(haps, tracks, pos)``: a dense int32 array of shape
+        ``(batch, ploidy, K)``, with the batch dimensions shaped as the haplotypes'.
+        ``pos[..., p, k]`` is the 0-based index of landmark ``k`` in haplotype ``p``
+        exactly as returned, i.e. after jitter, shifts and reverse-complementing.
+
+        A landmark on a SNP or on the anchor base of an insertion or deletion maps to
+        the first base of the ALT allele. ``pos`` is ``-1`` where the haplotype does
+        not have the landmark's base: it is deleted, outside the returned window
+        (including cut off by a shift or a fixed length) or outside the contig. It is
+        also ``-1`` where a region has no ``k``-th landmark.
+
+        Needs an SVAR3 (``.svar3``) dataset with unspliced, untranslated
+        ``"haplotypes"`` output, with or without tracks. Landmarks are kept by
+        :meth:`subset_to`, :meth:`to_full_dataset` and the other ``with_*`` methods.
+
+        Args:
+            landmarks: The landmarks of each region, as 0-based coordinates on the
+                region's contig (like ``chromStart``), one of:
+
+                - The name of an integer or list-of-integer column of
+                  :attr:`regions`. It covers every region, even on a subset. ``K`` is
+                  the longest row over the whole dataset, so it is the same for every
+                  batch; shorter rows and nulls give ``-1``.
+                - An ``(n_regions, K)`` integer array whose rows are in the order of
+                  :attr:`regions`. On a subset it covers only the subset's regions;
+                  the others get ``-1``.
+                - ``None`` to stop returning positions.
+
+                The order within a row is kept, and duplicates are allowed. The values
+                are read now: changing the column later has no effect.
+
+        Returns:
+            A new dataset that returns the landmarks' positions.
+
+        Raises:
+            ValueError: The dataset or its settings do not support landmarks; the
+                column does not exist; the landmarks are not integers, do not fit in
+                int32 or have the wrong shape; or a region repeated in the subset is
+                given different landmarks. Settings changed to an unsupported
+                combination afterwards raise when the dataset is read.
+        """
+        if landmarks is None:
+            return replace(self, _landmarks=None)
+        self._check_landmarks()
+
+        if isinstance(landmarks, str):
+            if landmarks not in self._full_bed.columns:
+                raise ValueError(
+                    f"Landmark column {landmarks!r} is not in Dataset.regions:"
+                    f" {self._full_bed.columns}."
+                )
+            by_input = landmark_matrix(self._full_bed[landmarks])
+        else:
+            rows = landmark_matrix(np.asarray(landmarks))
+            if len(rows) != self.n_regions:
+                raise ValueError(
+                    f"A landmark array must have shape (n_regions, K) with n_regions ="
+                    f" {self.n_regions}, not {rows.shape}."
+                )
+            subset = self._idxer.region_subset_idxs
+            if subset is None:
+                by_input = rows
+            else:
+                by_input = np.full((self._full_bed.height, rows.shape[1]), -1, np.int32)
+                by_input[subset] = rows
+                if not np.array_equal(by_input[subset], rows):
+                    raise ValueError(
+                        "The subset repeats a region, but its rows of the landmark"
+                        " array differ."
+                    )
+
+        coords = np.empty_like(by_input)
+        coords[self._idxer.full_region_idxs] = by_input
+        assert isinstance(self._seqs, Haps)
+        return replace(self, _landmarks=Landmarks(coords, self._seqs.stored_ploidy))
+
+    def _check_landmarks(self) -> None:
+        """Raise unless the dataset's settings support landmarks.
+
+        Raises:
+            ValueError: Naming the setting that does not.
+        """
+        from ._svar3_haps import Svar3Haps
+
+        if not isinstance(self._seqs, Svar3Haps):
+            raise ValueError(
+                "Landmarks (with_landmarks) need an SVAR3 (.svar3) dataset; this one is"
+                f" backed by {_backend_name(self._seqs)}."
+            )
+        if self._seqs_kind != "haplotypes":
+            raise ValueError(
+                "Landmarks (with_landmarks) need haplotype output"
+                " (with_seqs('haplotypes') or with_seqs(HapOpt(...))), not"
+                f" with_seqs({self._seqs_kind!r}). Clear them with with_landmarks(None)."
+            )
+        if self._seqs.hap_opt.translate:
+            raise ValueError(
+                "Landmarks (with_landmarks) are not supported with HapOpt(translate=True)."
+            )
+        if self.is_spliced:
+            raise ValueError(
+                "Landmarks (with_landmarks) are not supported on a spliced dataset"
+                " (splice_info)."
+            )
+
     def with_output_format(self, fmt: Literal["ragged", "flat"]) -> "Dataset":
         """Return a copy that yields ``fmt`` containers from eager indexing.
 
@@ -1262,6 +1375,8 @@ class Dataset:
     """How to rebuild this dataset in another process (loader producers and
     workers): :meth:`open`'s or :meth:`from_svar3`'s arguments. None only for a
     dataset built in memory (e.g. the dummy dataset)."""
+    _landmarks: Landmarks | None = None
+    """Landmarks whose positions are returned with the haplotypes (:meth:`with_landmarks`)."""
 
     @property
     def is_subset(self) -> bool:
@@ -1843,8 +1958,11 @@ class Dataset:
         Raises:
             NotImplementedError: For spliced datasets.
             ValueError: For non-deterministic datasets when with_seqs is in
-                {"haplotypes", "annotated"}.
+                {"haplotypes", "annotated"}, or landmarks set with an
+                unsupported output (see :meth:`with_landmarks`).
         """
+        if self._landmarks is not None:
+            self._check_landmarks()
         if self._sp_idxer is not None:
             raise NotImplementedError(
                 "_output_bytes_per_instance is not implemented for spliced datasets."
@@ -2523,8 +2641,11 @@ class Dataset:
                 tokens, nor SVAR3 haplotypes; or :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"`
                 and a device or a deferred build (:class:`HapOpt <genvarloader.HapOpt>`,
                 :class:`VariantsOpt <genvarloader.VariantsOpt>` or :class:`VarWindowOpt <genvarloader.VarWindowOpt>`)
-                is in effect; or SVAR3 haplotypes with tracks are built on a device.
+                is in effect; or SVAR3 haplotypes with tracks are built on a device; or
+                landmarks are set with an unsupported output (see :meth:`with_landmarks`).
         """
+        if self._landmarks is not None:
+            self._check_landmarks()
         if device is not None:
             from .._gpu._deps import _require_gpu_extra
 
@@ -2627,10 +2748,12 @@ class Dataset:
             The active sequences and/or tracks; with a deferred or device build,
             a payload or device output instead (see :meth:`with_seqs` with a
             :class:`HapOpt <genvarloader.HapOpt>`, and :class:`VarWindowOpt <genvarloader.VarWindowOpt>`).
+            With landmarks set, their positions come last (see :meth:`with_landmarks`).
 
         Raises:
             ValueError: If ``dummy_variant`` is set for an output other than
-                ``"variants"`` / ``"variant-windows"``.
+                ``"variants"`` / ``"variant-windows"``, or landmarks are set with an
+                unsupported output (see :meth:`with_landmarks`).
             RuntimeError: If a device build is indexed inside a DataLoader worker.
         """
         # Thin facade: package state into a QueryView and hand off to the
@@ -2646,6 +2769,8 @@ class Dataset:
                 "with_seqs('variant-windows') (got output kind "
                 f"{self._seqs_kind!r})."
             )
+        if self._landmarks is not None:
+            self._check_landmarks()
 
         from ._query import QueryView, getitem
 
@@ -2672,6 +2797,7 @@ class Dataset:
             deterministic=self.deterministic,
             rc_neg=self.rc_neg,
             flat_output=self.output_format == "flat",
+            landmarks=self._landmarks,
         )
         if self.parallel == "auto":
             # Default policy: nothing to establish, so skip the scope entirely
