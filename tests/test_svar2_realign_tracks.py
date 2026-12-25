@@ -165,3 +165,32 @@ def test_svar2_realign_tracks_matches_svar1_oracle(svar2_del_store):
                 err_msg=f"(s={s},p={p}) SVAR2 track != SVAR1 oracle "
                 f"(pos={pos_h.tolist()}, ilen={ilen_h.tolist()})",
             )
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_svar2_realign_tracks_shifts_haps_without_variants(svar2_del_store, parallel):
+    """Each haplotype's shift moves its track even if it has no variants (#484).
+
+    ``Dataset`` rejects fixed-length realigned tracks for ``.svar2``, so no public
+    call reaches this kernel with a nonzero shift; it is driven directly.
+    """
+    import genoray
+    from tests._oracles.svar2_source import SparseVar2Source
+
+    q_start, q_end = 20, 40  # both DELs are upstream: every hap is reference
+    length = q_end - q_start
+    track = np.arange(q_start, q_end, dtype=np.float32)
+    shifts = np.array([[0, 1], [7, length]], np.int32)  # (S, P)
+    out = SparseVar2Source(genoray.SparseVar2(str(svar2_del_store))).realign_tracks(
+        "chr1",
+        [(q_start, q_end)],
+        track,
+        np.array([0, length], np.int64),
+        np.zeros(1, np.float64),
+        0,
+        0,
+        shifts=shifts,
+        parallel=parallel,
+    )
+    want = [np.r_[track[s:], np.zeros(s, np.float32)] for s in shifts.ravel()]
+    np.testing.assert_array_equal(np.asarray(out.data), np.concatenate(want))

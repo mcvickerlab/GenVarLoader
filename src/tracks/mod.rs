@@ -233,7 +233,8 @@ fn track_at(track: ndarray::ArrayView1<f32>, i: i64) -> f32 {
 ///   valid indices into `provide`
 /// - `provide`: `Fn(v) -> (v_start_abs, v_diff)` for `v in 0..n_variants`: `v_start_abs`
 ///   genomic start, `v_diff` ilen (signed)
-/// - `shift`: total shift for this haplotype
+/// - `shift`: total shift for this haplotype; can be non-zero even when `n_variants`
+///   is 0 (a fixed output length shorter than the region, issue #484)
 /// - `track`: reference track values for this query (f32 slice)
 /// - `query_start`: the genomic start of this query region
 /// - `out`: output slice to fill (length = haplotype output length)
@@ -257,14 +258,6 @@ pub(crate) fn shift_and_realign_track_core(
     hap: u64,
 ) {
     let length = out.len();
-
-    if n_variants == 0 {
-        // Numba: out[:] = track[:length]
-        for i in 0..length {
-            out[i] = track[i];
-        }
-        return;
-    }
 
     // Numba: track_idx = 0; out_idx = 0; shifted = 0
     let mut track_idx: i64 = 0;
@@ -1811,7 +1804,7 @@ mod tests {
         out_arr.to_vec()
     }
 
-    /// No variants → out = track[:length] (shift must be 0).
+    /// No variants, shift 0 → out = track[:length].
     #[test]
     fn test_singular_no_variants() {
         // track = [1.0, 2.0, 3.0, 4.0, 5.0], no variants, out_len = 4
@@ -2130,48 +2123,77 @@ mod tests {
         assert_eq!(result[4], 20.0f32, "ref after insertion (track[3])");
     }
 
-    /// Shift: when shift > 0, track values are consumed from a later position.
+    /// No variants: the shift skips the first `shift` track values, and output past
+    /// the track's end is 0.0.
     ///
-    /// track = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0], shift=2, no variants, out_len=4
-    /// Expected: track[2..6] = [2.0, 3.0, 4.0, 5.0]
+    /// A non-zero shift is normal here: with `deterministic=False` and a fixed output
+    /// length shorter than the region, the shift is drawn from
+    /// `0..=region_len - output_len` whether or not the haplotype has variants
+    /// (GenVarLoader issue #484).
     #[test]
     fn test_singular_shift_no_variants() {
-        // With no variants, shift > 0 is handled by the post-loop track_idx adjustment.
-        // Numba: if shifted < shift: track_idx += shift - shifted; ...
-        // But the loop is never entered, so shifted stays 0.
-        // Post-loop: track_idx = 0 + shift = 2; writable_ref = min(4, 6-2) = 4
-        let track = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0];
-        let geno_v_idxs: Vec<i32> = vec![];
-        let geno_offsets = vec![0i64, 0]; // empty group
-        let v_starts: Vec<i32> = vec![];
-        let ilens: Vec<i32> = vec![];
+        let track = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        // (shift, expected output)
+        let cases = [
+            (0, [1.0f32, 2.0, 3.0, 4.0]),
+            (2, [3.0, 4.0, 5.0, 6.0]),
+            (4, [5.0, 6.0, 0.0, 0.0]), // runs past the track's end
+            (6, [0.0; 4]),             // starts at the track's end
+            (9, [0.0; 4]),             // starts beyond the track's end
+        ];
+        for (shift, want) in cases {
+            let got = run_singular(
+                &[],
+                &[0, 0], // one empty group
+                0,
+                &[],
+                &[],
+                shift,
+                &track,
+                0,
+                4,
+                &[0.0],
+                None,
+                REPEAT_5P,
+                0,
+                0,
+                0,
+            );
+            assert_eq!(got, want, "shift={shift}");
+        }
+    }
 
-        // Note: numba says "guaranteed to have shift = 0" when n_variants == 0,
-        // so this tests the case where the variant list is empty BUT shift is 0.
-        // For non-zero shift with no variants, it's technically undefined (won't be
-        // called in production), but let's verify shift=0 with an offset.
-        let result = run_singular(
-            &geno_v_idxs,
-            &geno_offsets,
-            0,
-            &v_starts,
-            &ilens,
-            0, // shift=0 (no variants path)
-            &track,
-            0,
-            4,
-            &[0.0],
-            None,
-            REPEAT_5P,
-            0,
-            0,
-            0,
-        );
-        assert_eq!(
-            result,
-            [0.0f32, 1.0, 2.0, 3.0],
-            "no variants + shift=0: copy track[:4]"
-        );
+    /// A haplotype whose variants are all masked out by `keep` reads the same track
+    /// as one with no variants, at every shift.
+    #[test]
+    fn test_singular_shift_no_variants_matches_all_filtered() {
+        let track = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let run = |offsets: &[i64], keep: Option<&[bool]>, shift: i64| {
+            run_singular(
+                &[0],
+                offsets,
+                0,
+                &[2],
+                &[3],
+                shift,
+                &track,
+                0,
+                4,
+                &[0.0],
+                keep,
+                REPEAT_5P,
+                0,
+                0,
+                0,
+            )
+        };
+        for shift in 0..8 {
+            assert_eq!(
+                run(&[0, 0], None, shift),
+                run(&[0, 1], Some(&[false]), shift),
+                "shift={shift}"
+            );
+        }
     }
 
     /// Shift=2 with one insertion variant: verify shift-through-variant logic.
