@@ -13,7 +13,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch.utils.data as td
 
 import genvarloader as gvl
 from tests.dataset import test_svar3_dataset as _parity
@@ -114,21 +113,37 @@ def test_loader_matches_indexing(written, src, mode, n_landmarks):
         _check_matches_indexing(*args)
 
 
-def test_return_indices_order(written, src):
-    ds = _open(written[1], src[1]).with_len(50).with_landmarks(_coords(3))
+def _check_shuffled_indices(path: str, ref: str, mode):
+    ds = _open(path, ref).with_len(50).with_landmarks(_coords(3))
     dl = ds.to_dataloader(
         batch_size=_BATCH,
-        sampler=td.BatchSampler(range(len(ds))[::-1], _BATCH, drop_last=False),
+        shuffle=True,
         return_indices=True,
+        # The transform gets the data and the indices, with ``pos`` after the haplotypes.
+        transform=lambda haps, pos, r_idx, s_idx: (r_idx, s_idx, pos, haps),
+        mode=mode,
     )
-    seen = []
-    for haps, pos, r_idx, s_idx in dl:
-        r_idx, s_idx = np.asarray(r_idx), np.asarray(s_idx)
-        want_haps, want_pos = ds[r_idx, s_idx]
-        _assert_same(np.asarray(haps), want_haps)
-        np.testing.assert_array_equal(np.asarray(pos), want_pos)
-        seen.extend(np.ravel_multi_index((r_idx, s_idx), ds.shape))
-    assert seen == list(range(len(ds)))[::-1]
+    orders = []
+    for _ in range(2):
+        seen = []
+        for r_idx, s_idx, pos, haps in dl:
+            r_idx, s_idx = np.asarray(r_idx), np.asarray(s_idx)
+            want_haps, want_pos = ds[r_idx, s_idx]
+            _assert_same(np.asarray(haps), want_haps)
+            np.testing.assert_array_equal(np.asarray(pos), want_pos)
+            seen.extend(np.ravel_multi_index((r_idx, s_idx), ds.shape).tolist())
+        assert sorted(seen) == list(range(len(ds)))
+        orders.append(seen)
+    assert orders[0] != orders[1] != sorted(orders[1])
+
+
+@pytest.mark.parametrize("mode", [None, "buffered", "double_buffered"])
+def test_shuffled_indices_and_transform(written, src, mode):
+    args = str(written[1]), str(src[1]), mode
+    if mode == "double_buffered":
+        _run(_check_shuffled_indices, *args)
+    else:
+        _check_shuffled_indices(*args)
 
 
 def _check_subset(path: str, ref: str, tracks: bool):
@@ -168,7 +183,7 @@ def _check_spawned_worker(path: str, ref: str):
 
 
 @pytest.mark.parametrize("include_offsets", [False, True])
-@pytest.mark.parametrize("output_length", ["ragged", 50])
+@pytest.mark.parametrize("output_length", ["ragged", "variable", 50])
 def test_bytes_per_instance(written, src, output_length, include_offsets):
     ds = _open(written[1], src[1]).with_len(output_length)
     without = ds._output_bytes_per_instance(include_offsets=include_offsets)

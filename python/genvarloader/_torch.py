@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
@@ -8,6 +10,7 @@ from loguru import logger
 from numpy.typing import NDArray
 from seqpro.rag import Ragged, is_rag_dtype
 
+from ._chunked import ChunkPlanner
 from ._types import AnnotatedHaps
 from ._utils import lengths_to_offsets
 
@@ -40,54 +43,188 @@ def requires_torch(func):
         return no_torch_error
 
 
-def _resolve_buffered_inputs(
-    dataset,
-    batch_size: int,
-    shuffle: bool,
-    drop_last: bool,
-    sampler,
-    generator,
-    buffer_bytes: int,
-    n_slots: int,
-    include_offsets: bool = False,
-):
-    """Compute flat (r_idx, s_idx) epoch order, bytes_per_instance table, and slot_bytes.
+class _AutoBatchSampler:
+    """Batch a sampler of unknown kind, deciding by the first item it yields.
 
-    ``dataset`` must be a raw gvl Dataset (not a TorchDataset wrapper) so that
-    ``_output_bytes_per_instance`` and ``.shape`` are available.
-
-    ``include_offsets`` adds the serialized offset/lengths overhead to the
-    byte table. Required for ``double_buffered``, whose fixed-size shm slots
-    must hold the full serialized chunk (payload + offsets); ``buffered`` packs
-    by payload alone since it never serializes into a fixed slot.
+    Single indices are grouped into batches. Items that are already batches of
+    indices pass through unchanged. The kind is decided while iterating, so a
+    sampler that draws from an RNG is not advanced by an extra peek.
     """
-    # 1) Resolve full epoch order from the BatchSampler.
-    if sampler is None:
-        sampler = get_sampler(
-            len(dataset), batch_size, shuffle, drop_last, generator=generator
-        )
-    flat = []
-    for batch in sampler:
-        flat.extend(batch)
-    flat = np.asarray(flat, dtype=np.int64)
-    # Only drop the trailing partial batch when the caller asked for it. When
-    # drop_last=False, keep it -- ChunkPlanner emits it as a partial batch.
-    if drop_last:
-        n_keep = (len(flat) // batch_size) * batch_size
-        flat = flat[:n_keep]
-    r_idx, s_idx = np.unravel_index(flat, dataset.shape)
 
-    # 2) Pre-pass: exact bytes per instance for the entire (n_regions, n_samples) grid.
-    # Pass None, None so parse_idx uses slice(None), slice(None) → "basic" indexing →
-    # out_reshape=(n_regions, n_samples), and _output_bytes_per_instance returns a 2-D array.
-    bpi = dataset._output_bytes_per_instance(
-        None, None, include_offsets=include_offsets
+    def __init__(self, sampler: Iterable, batch_size: int, drop_last: bool):
+        self.sampler = sampler
+        self.batch_size = batch_size
+        self.drop_last = drop_last
+        self._yields_batches: bool | None = None
+
+    def __iter__(self) -> Iterator[Any]:
+        it = iter(self.sampler)
+        try:
+            first = next(it)
+        except StopIteration:
+            return
+        self._yields_batches = np.ndim(first) > 0
+        items = chain([first], it)
+        if self._yields_batches:
+            yield from items
+        else:
+            yield from td.BatchSampler(items, self.batch_size, self.drop_last)
+
+    def __len__(self) -> int:
+        n = len(self.sampler)  # type: ignore[arg-type]
+        if n == 0:
+            return 0
+        if self._yields_batches is None:
+            self._yields_batches = np.ndim(next(iter(self.sampler))) > 0
+        if self._yields_batches:
+            return n
+        return n // self.batch_size if self.drop_last else -(-n // self.batch_size)
+
+
+def _as_batch_sampler(
+    sampler: Iterable, batch_size: int, drop_last: bool
+) -> td.BatchSampler | _AutoBatchSampler:
+    """Make a user's sampler yield batches of indices."""
+    if isinstance(sampler, td.BatchSampler):
+        return sampler
+    # Known to yield single indices, so len() never has to draw from them.
+    index_samplers = (
+        td.SequentialSampler,
+        td.RandomSampler,
+        td.SubsetRandomSampler,
+        td.WeightedRandomSampler,
+        td.DistributedSampler,
+        StratifiedSampler,
     )
-    # Ensure exactly (n_regions, n_samples) 2-D regardless of squeeze/reshape behavior.
-    bpi = np.asarray(bpi, dtype=np.int64).reshape(dataset.shape)
+    if type(sampler) in index_samplers:
+        return td.BatchSampler(sampler, batch_size, drop_last)
+    return _AutoBatchSampler(sampler, batch_size, drop_last)
 
-    slot_bytes = buffer_bytes // n_slots
-    return r_idx, s_idx, bpi, slot_bytes, sampler
+
+class EpochPlanner:
+    """Plan the chunks of one epoch at a time for the buffered loaders.
+
+    Args:
+        dataset: A raw gvl Dataset (not a TorchDataset wrapper), so that
+            ``_output_bytes_per_instance`` and ``.shape`` are available.
+        batch_sampler: Yields the batches of flat dataset indices of one epoch
+            each time it is iterated.
+        drop_last: Whether to drop a short final batch.
+        slot_bytes: Byte budget of a chunk.
+        include_offsets: Whether to add the serialized offset/lengths overhead to
+            the byte table. Required for ``double_buffered``, whose fixed-size shm
+            slots must hold the full serialized chunk (payload + offsets);
+            ``buffered`` packs by payload alone since it never serializes into a
+            fixed slot.
+    """
+
+    def __init__(
+        self,
+        dataset: Dataset,
+        batch_sampler: td.BatchSampler | _AutoBatchSampler,
+        drop_last: bool,
+        slot_bytes: int,
+        include_offsets: bool = False,
+    ):
+        self.batch_sampler = batch_sampler
+        self.drop_last = drop_last
+        self.slot_bytes = slot_bytes
+        self.shape = dataset.shape
+        # Exact bytes per instance for the entire (n_regions, n_samples) grid.
+        # Pass None, None so parse_idx uses slice(None), slice(None) → "basic" indexing →
+        # out_reshape=(n_regions, n_samples), and _output_bytes_per_instance returns a 2-D array.
+        bpi = dataset._output_bytes_per_instance(
+            None, None, include_offsets=include_offsets
+        )
+        # Ensure exactly (n_regions, n_samples) 2-D regardless of squeeze/reshape behavior.
+        self.bytes_per_instance = np.asarray(bpi, dtype=np.int64).reshape(self.shape)
+
+    def draw(self) -> ChunkPlanner:
+        """Draw a fresh epoch order from the sampler and plan its chunks.
+
+        Raises:
+            ValueError: If the batches other than a shorter final one differ in
+                size, or a batch exceeds the byte budget.
+        """
+        flat: list[int] = []
+        sizes: list[int] = []
+        for batch in self.batch_sampler:
+            flat.extend(batch)
+            sizes.append(len(batch))
+
+        batch_size = sizes[0] if sizes else 1
+        if len(sizes) == 1:
+            # A lone batch may itself be the short final one.
+            batch_size = max(batch_size, self.batch_sampler.batch_size)
+        if any(n != batch_size for n in sizes[:-1]) or (
+            sizes and not 0 < sizes[-1] <= batch_size
+        ):
+            raise ValueError(
+                "mode='buffered' and mode='double_buffered' need every batch from the"
+                " sampler to have the same size, except a shorter final batch. Use"
+                " mode=None for batches of varying size."
+            )
+        if self.drop_last and sizes and sizes[-1] < batch_size:
+            del flat[-sizes[-1] :]
+
+        r_idx, s_idx = np.unravel_index(np.asarray(flat, dtype=np.int64), self.shape)
+        return ChunkPlanner(
+            r_idx=r_idx,
+            s_idx=s_idx,
+            batch_size=batch_size,
+            bytes_per_instance=self.bytes_per_instance,
+            slot_bytes=self.slot_bytes,
+        )
+
+    def warn_if_batch_may_not_fit(self) -> None:
+        """Warn if an unlucky order could put more than ``slot_bytes`` in a batch."""
+        costs = self.bytes_per_instance.ravel()
+        k = min(self.batch_sampler.batch_size, costs.size)
+        if k == 0:
+            return
+        worst = int(np.partition(costs, -k)[-k:].sum())
+        if worst > self.slot_bytes:
+            logger.warning(
+                f"A batch of the {k} largest instances needs {worst} bytes, but the"
+                f" buffer holds {self.slot_bytes} bytes per chunk. An epoch whose order"
+                " puts too many large instances in one batch will raise a ValueError"
+                " when it starts. Raise buffer_bytes or lower batch_size to rule this"
+                " out."
+            )
+
+    def __len__(self) -> int:
+        """Number of batches in an epoch."""
+        sampler = self.batch_sampler
+        if self.drop_last and type(sampler) is td.BatchSampler:
+            return len(sampler.sampler) // sampler.batch_size  # type: ignore[arg-type]
+        return len(sampler)
+
+
+def _finish_batch(
+    dataset: Dataset,
+    batch: Any,
+    r_idx: NDArray[np.integer],
+    s_idx: NDArray[np.integer],
+    include_indices: bool,
+    transform: Callable | None,
+) -> Any:
+    """Apply ``return_indices`` and ``transform`` to one batch of dataset output.
+
+    ``r_idx`` and ``s_idx`` are positions in ``dataset``, which may be a subset; the
+    batch gets the matching indices of the full dataset.
+    """
+    if not isinstance(batch, tuple):
+        batch = (batch,)
+
+    if include_indices:
+        batch = (*batch, *dataset._to_full_idx(r_idx, s_idx))
+
+    if transform is not None:
+        batch = transform(*batch)
+    elif len(batch) == 1:
+        batch = batch[0]
+
+    return batch
 
 
 @requires_torch
@@ -112,9 +249,12 @@ def get_dataloader(
     buffer_bytes: int = 2 * 1024**3,
     copy: bool = True,
     heartbeat_seconds: float = 60.0,
+    return_indices: bool = False,
+    transform: Callable | None = None,
 ):
+    # ``return_indices`` and ``transform`` are for the buffered modes only; with
+    # mode=None the TorchDataset passed as ``dataset`` applies them.
     if mode is None:
-        # Existing path unchanged.
         if num_workers > 1:
             logger.warning(
                 "It is recommended to use num_workers <= 1 with GenVarLoader since it leverages"
@@ -129,6 +269,8 @@ def get_dataloader(
                 drop_last,
                 generator=generator,
             )
+        else:
+            sampler = _as_batch_sampler(sampler, batch_size, drop_last)
 
         return td.DataLoader(
             dataset,
@@ -156,9 +298,6 @@ def get_dataloader(
             "the loader IS the concurrency strategy"
         )
 
-    # When the caller passes a BatchSampler directly, use its batch_size so the
-    # buffered loader re-batches at the granularity the sampler intended. This
-    # mirrors the mode=None path, where the sampler governs batching too.
     if isinstance(sampler, td.BatchSampler):
         if batch_size != 1 and batch_size != sampler.batch_size:
             logger.warning(
@@ -166,37 +305,45 @@ def get_dataloader(
                 "were passed; the BatchSampler's batch_size="
                 f"{sampler.batch_size} takes precedence."
             )
-        batch_size = sampler.batch_size
+
+    if sampler is None:
+        batch_sampler = get_sampler(
+            len(dataset), batch_size, shuffle, drop_last, generator=generator
+        )
+    else:
+        batch_sampler = _as_batch_sampler(sampler, batch_size, drop_last)
 
     n_slots = 1 if mode == "buffered" else 2
-    r_idx, s_idx, bpi, slot_bytes, _sampler = _resolve_buffered_inputs(
+    epochs = EpochPlanner(
         dataset,
-        batch_size,
-        shuffle,
+        batch_sampler,
         drop_last,
-        sampler,
-        generator,
-        buffer_bytes,
-        n_slots,
+        slot_bytes=buffer_bytes // n_slots,
         include_offsets=(mode == "double_buffered"),
+    )
+    if sampler is None and not shuffle:
+        epochs.draw()  # every epoch has this order, so an oversized batch raises now
+    elif isinstance(batch_sampler, td.BatchSampler):
+        epochs.warn_if_batch_may_not_fit()
+
+    finish_batch = partial(
+        _finish_batch,
+        dataset,
+        include_indices=return_indices,
+        transform=transform,
     )
 
     if mode == "buffered":
         from ._buffered_loader import make_buffered_dataset
 
-        inner_ds = make_buffered_dataset(
-            dataset, batch_size, slot_bytes, bpi, r_idx, s_idx
-        )
+        inner_ds = make_buffered_dataset(dataset, epochs, finish_batch)
     else:
         from ._double_buffered_loader import make_double_buffered_dataset
 
         inner_ds = make_double_buffered_dataset(
             dataset,
-            batch_size,
-            slot_bytes,
-            bpi,
-            r_idx,
-            s_idx,
+            epochs,
+            finish_batch,
             copy=copy,
             heartbeat_seconds=heartbeat_seconds,
         )
@@ -292,42 +439,32 @@ if TORCH_AVAILABLE:
         ) -> torch.Tensor | tuple[torch.Tensor, ...] | Any:
             r_idx, s_idx = np.unravel_index(idx, self.dataset.shape)
             batch = self.dataset[r_idx, s_idx]
+            return _finish_batch(
+                self.dataset,
+                batch,
+                r_idx,
+                s_idx,
+                self.include_indices,
+                self.transform,
+            )
 
-            if not isinstance(batch, tuple):
-                batch = (batch,)
-
-            if self.include_indices:
-                batch = (*batch, r_idx, s_idx)
-
-            if self.transform is not None:
-                batch = self.transform(*batch)
-            elif len(batch) == 1:
-                batch = batch[0]
-
-            return batch
-
-    class StratifiedSampler(td.Sampler[np.intp]):
+    class StratifiedSampler(td.Sampler[int]):
         """Stratified sampler for GVL datasets. This ensures that each batch has the most diversity of samples possible.
 
         Args:
             n_regions (int): Number of regions.
             n_samples (int): Number of samples.
-            shuffle (bool, optional): Whether to shuffle the dataset, by default False.
-            seed (int, optional): Random seed, by default None.
+            shuffle (bool, optional): Whether to shuffle the regions and samples, by default False.
+                Each epoch, i.e. each iteration of the sampler, draws a new order.
+            seed (int, optional): Random seed, by default None. Makes the sequence of epochs reproducible.
 
         Examples:
-            >>> n_regions = 10
-            >>> n_samples = 100
-            >>> batch_size = 7
-            >>> sampler = torch.utils.data.BatchSampler(
-                    gvl.StratifiedSampler(n_regions, n_samples),
-                    batch_size,
-                    drop_last=True,
-                )
-            >>> dl = ds.to_dataloader(sampler=sampler)
+            >>> sampler = gvl.StratifiedSampler(*ds.shape)
+            >>> dl = ds.to_dataloader(batch_size=7, sampler=sampler, drop_last=True)
         """
 
-        ds_idx: NDArray[np.intp]
+        _BLOCK = 2**12
+        """Most indices to build at once."""
 
         def __init__(
             self,
@@ -336,22 +473,35 @@ if TORCH_AVAILABLE:
             shuffle: bool = False,
             seed: int | None = None,
         ):
-            rng = np.random.default_rng(seed)
-            if shuffle:
-                r_idx = rng.permutation(n_regions)
-                s_idx = rng.permutation(n_samples)
+            self.n_regions = n_regions
+            self.n_samples = n_samples
+            self.shuffle = shuffle
+            self._rng = np.random.default_rng(seed)
+
+        def __len__(self) -> int:
+            return self.n_regions * self.n_samples
+
+        def __iter__(self) -> Iterator[int]:
+            if self.shuffle:
+                r_idx = self._rng.permutation(self.n_regions)
+                s_idx = self._rng.permutation(self.n_samples)
             else:
-                r_idx = np.arange(n_regions)
-                s_idx = np.arange(n_samples)
-            self.ds_idx = np.ravel_multi_index(
-                (r_idx[:, None], s_idx), (n_regions, n_samples)
-            ).ravel()
-
-        def __len__(self):
-            return len(self.ds_idx)
-
-        def __iter__(self):
-            return iter(self.ds_idx)
+                r_idx = np.arange(self.n_regions)
+                s_idx = np.arange(self.n_samples)
+            # Build small blocks of indices, so memory grows with regions + samples and
+            # not their product, and each block stays in cache. Python ints iterate
+            # faster than numpy scalars.
+            n_rows = max(1, self._BLOCK // max(1, self.n_samples))
+            return chain.from_iterable(
+                (
+                    r_idx[r : r + n_rows, None] * self.n_samples
+                    + s_idx[c : c + self._BLOCK]
+                )
+                .ravel()
+                .tolist()
+                for r in range(0, self.n_regions, n_rows)
+                for c in range(0, self.n_samples, self._BLOCK)
+            )
 
 else:
     TorchDataset = no_torch_error

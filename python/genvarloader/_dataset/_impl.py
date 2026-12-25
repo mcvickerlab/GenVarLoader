@@ -1751,6 +1751,22 @@ class Dataset:
                 _sp_idxer=self._sp_idxer.to_full_dataset(),
             )
 
+    def _to_full_idx(
+        self, r_idx: NDArray[np.integer], s_idx: NDArray[np.integer]
+    ) -> tuple[NDArray[np.integer], NDArray[np.integer]]:
+        """Map row and sample positions in this dataset to those of the full dataset."""
+        if self._sp_idxer is None:
+            rows = self._idxer.region_subset_idxs
+            samples = self._idxer.sample_subset_idxs
+        else:
+            rows = self._sp_idxer.map.row_subset_idxs
+            samples = self._sp_idxer.dsi.sample_subset_idxs
+        if rows is not None:
+            r_idx = rows[r_idx]
+        if samples is not None:
+            s_idx = samples[s_idx]
+        return r_idx, s_idx
+
     def haplotype_lengths(
         self,
         regions: Idx | None = None,
@@ -1945,6 +1961,11 @@ class Dataset:
 
         Shape: (n_instances,) of int64.
 
+        With a fixed output length, every dense row is charged at that length. With
+        ``"variable"``, rows are padded to the longest row they are fetched with, so each
+        is charged at the longest row of the *selection*: exact when the selection is
+        fetched in one call, an upper bound when any part of it is.
+
         Args:
             regions: Regions to compute output bytes for.
             samples: Samples to compute output bytes for.
@@ -1994,6 +2015,19 @@ class Dataset:
         # are unreachable under the flag; the "variants" branch re-derives the folded
         # ploidy from n_variants(...) below. Don't reuse this for a variants-branch path.
         ploidy = self._seqs.n_variants.shape[-1] if isinstance(self._seqs, Haps) else 1
+
+        def dense_lens(lens: NDArray[np.int64]) -> NDArray[np.int64]:
+            """Row lengths after ``output_length`` truncates or pads them."""
+            if isinstance(self.output_length, int):
+                return np.full_like(lens, self.output_length)
+            if (
+                self.output_length == "variable"
+                and self.output_format != "flat"  # flat output is never padded
+                and lens.size
+            ):
+                return np.full_like(lens, lens.max())
+            return lens
+
         # These are computed conditionally below; declared here to satisfy the type checker.
         hap_len_sum: NDArray[np.int64] = np.empty(0, dtype=np.int64)
         region_lens: NDArray[np.int64] = np.empty(0, dtype=np.int64)
@@ -2004,7 +2038,9 @@ class Dataset:
             regions_arr = self._full_regions[r_idx].copy()
             regions_arr[:, 1] -= self.jitter
             regions_arr[:, 2] += self.jitter
-            region_lens = (regions_arr[:, 2] - regions_arr[:, 1]).astype(np.int64)
+            region_lens = dense_lens(
+                (regions_arr[:, 2] - regions_arr[:, 1]).astype(np.int64)
+            )
             total += region_lens
             if include_offsets and self.output_length == "ragged":
                 # ragged reference: 1 outer-offset entry per instance (no ploidy).
@@ -2021,7 +2057,9 @@ class Dataset:
                     f"with_seqs={seq_kind!r} requires haplotype_lengths() to be available."
                 )
             # hap_lens shape: (..., ploidy). Flatten to (n_inst, ploidy).
-            hap_lens_flat = hap_lens.reshape(-1, hap_lens.shape[-1]).astype(np.int64)
+            hap_lens_flat = dense_lens(
+                hap_lens.reshape(-1, hap_lens.shape[-1]).astype(np.int64)
+            )
             hap_len_sum = hap_lens_flat.sum(-1)  # sum over ploidy
             total += hap_len_sum  # haps S1: 1 byte/nt
             if seq_kind == "annotated":
@@ -2323,8 +2361,8 @@ class Dataset:
                     regions_arr = self._full_regions[r_idx].copy()
                     regions_arr[:, 1] -= self.jitter
                     regions_arr[:, 2] += self.jitter
-                    region_lens = (regions_arr[:, 2] - regions_arr[:, 1]).astype(
-                        np.int64
+                    region_lens = dense_lens(
+                        (regions_arr[:, 2] - regions_arr[:, 1]).astype(np.int64)
                     )
                 total += region_lens * n_tracks * track_itemsize
             if include_offsets:
@@ -2539,6 +2577,7 @@ class Dataset:
 
         Args:
             return_indices: Whether to append arrays of row and sample indices of the non-subset dataset to each batch.
+                On a subset (see :meth:`subset_to`), index :meth:`to_full_dataset` with them, not the subset.
             transform: The transform to apply to each batch of data. The transform should take input matching the output of the dataset and can
                 return anything that can be converted to a PyTorch tensor. In combination with indices, this allows you to combine arbitrary
                 row- and sample-specific data with dataset output on-the-fly.
@@ -2586,13 +2625,12 @@ class Dataset:
         Args:
             batch_size: How many samples per batch to load.
             shuffle: Set to True to have the data reshuffled at every epoch.
-            sampler: Defines the strategy to draw samples from the dataset. Can be any :py:class:`Iterable <typing.Iterable>` with :code:`__len__` implemented. If specified, shuffle must not be specified.
+            sampler: Defines the strategy to draw samples from the dataset. Can be any :py:class:`Iterable <typing.Iterable>` with :code:`__len__` implemented. If specified, shuffle must not be specified. It is iterated once per epoch and may yield either:
 
-                .. important::
-                    Do not provide a :class:`BatchSampler <torch.utils.data.BatchSampler>` here. GVL Datasets use multithreading when indexed with batches of indices to avoid the overhead of multi-processing.
-                    To leverage this, GVL will automatically wrap the :code:`sampler` with a :class:`BatchSampler <torch.utils.data.BatchSampler>`
-                    so that lists of indices are given to the GVL Dataset instead of one index at a time. See `this post <https://discuss.pytorch.org/t/dataloader-sample-by-slices-from-dataset/113005>`_
-                    for more information.
+                * Single indices, e.g. a :class:`RandomSampler <torch.utils.data.RandomSampler>`. They are grouped into batches according to :code:`batch_size` and :code:`drop_last`.
+                * Lists of indices, e.g. a :class:`BatchSampler <torch.utils.data.BatchSampler>`. Each list is one batch and :code:`batch_size` is ignored. :code:`drop_last` is ignored too when :code:`mode=None`. The buffered modes need lists of equal size, except a shorter final one, which :code:`drop_last` drops.
+
+                Either way the dataset is indexed with a whole batch at once, which lets GVL use multithreading and avoid the overhead of multi-processing.
             num_workers: How many subprocesses to use for dataloading. :code:`0` means that the data will be loaded in the main process.
 
                 .. tip::
@@ -2610,6 +2648,7 @@ class Dataset:
             persistent_workers: If :code:`True`, the data loader will not shut down the worker processes after a dataset has been consumed once. This allows to maintain the workers Dataset instances alive.
             pin_memory_device: The device to :code:`pin_memory` to if :code:`pin_memory` is :code:`True`.
             return_indices: Whether to append arrays of row and sample indices of the non-subset dataset to each batch.
+                On a subset (see :meth:`subset_to`), index :meth:`to_full_dataset` with them, not the subset.
             transform: The transform to apply to each batch of data. The transform should take input matching the output of the dataset and can
                 return anything that can be converted to a PyTorch tensor. In combination with indices, this allows you to combine arbitrary
                 row- and sample-specific data with dataset output on-the-fly.
@@ -2621,7 +2660,8 @@ class Dataset:
                 over a map-style dataset. :code:`"buffered"` and :code:`"double_buffered"` use a prefetching producer that fills an
                 in-memory buffer ahead of consumption to hide read latency; both are incompatible with :code:`num_workers > 0` since
                 the loader is itself the concurrency strategy. :code:`"double_buffered"` serializes chunks into two fixed-size
-                shared-memory slots, allowing a producer thread to fill one slot while the consumer drains the other.
+                shared-memory slots, allowing a producer thread to fill one slot while the consumer drains the other. Only one iterator
+                over a :code:`"double_buffered"` loader can be active at a time: starting a new one invalidates the previous one.
             buffer_bytes: Total byte budget for the prefetch buffer when :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"`.
                 For :code:`"double_buffered"` this is split across two shared-memory slots (:code:`buffer_bytes / 2` each). Defaults to 2 GiB.
             copy: Only used when :code:`mode="double_buffered"`. If :code:`True` (default), each batch owns its data. If :code:`False`,
@@ -2649,8 +2689,10 @@ class Dataset:
                 tokens, nor SVAR3 haplotypes; or :code:`mode` is :code:`"buffered"` or :code:`"double_buffered"`
                 and a device or a deferred build (:class:`HapOpt <genvarloader.HapOpt>`,
                 :class:`VariantsOpt <genvarloader.VariantsOpt>` or :class:`VarWindowOpt <genvarloader.VarWindowOpt>`)
-                is in effect; or SVAR3 haplotypes with tracks are built on a device; or
-                landmarks are set with an unsupported output (see :meth:`with_landmarks`).
+                is in effect; or SVAR3 haplotypes with tracks are built on a device; or landmarks are set with an
+                unsupported output (see :meth:`with_landmarks`). The buffered modes also raise it
+                when a batch does not fit in the buffer or the :code:`sampler` yields batches of uneven size. This
+                happens before the first batch of the affected epoch or, for the default sequential order, right away.
         """
         if self._landmarks is not None:
             self._check_landmarks()
@@ -2695,6 +2737,8 @@ class Dataset:
                 buffer_bytes=buffer_bytes,
                 copy=copy,
                 heartbeat_seconds=heartbeat_seconds,
+                return_indices=return_indices,
+                transform=transform,
             )
         dataset = self
         gpu_ref = None

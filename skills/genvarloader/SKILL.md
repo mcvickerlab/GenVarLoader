@@ -523,14 +523,21 @@ Modes:
 
 **Flat output composes with buffered modes.** `ds.with_output_format("flat").to_dataloader(mode="buffered" | "double_buffered")` yields `Flat*` mini-batches (`FlatRagged` / `FlatVariants` / `FlatAnnotatedHaps` / `FlatVariantWindows`) instead of `Ragged` / `RaggedVariants`, with zero awkward on the transport path — the `double_buffered` producer writes flat buffers and the consumer reads them back without re-wrapping. Densify each batch with `.to_fixed(length)` / `.to_padded(pad)`, or wrap `batch.data` / `batch.offsets` with `torch.from_numpy` (offsets are int64; cast to int32 for a torch `Nested` tensor). Re-wrap to the `_core.Ragged`-backed types with `.to_ragged()` (element-identical to ragged mode). The mode's preconditions are unchanged: `double_buffered` works on any `Dataset.open` / `Dataset.from_svar3` dataset (not the in-memory dummy), still rejects spliced datasets and non-default `insertion_fill`, and haplotype/annotated output still needs `deterministic=True`. `"variant-windows"` output (`with_seqs("variant-windows", VarWindowOpt(...))`) and flat `"variants"` output carrying ride-along flank tokens (`with_settings(flank_length=...)`) are supported over **both** `mode="buffered"` and `mode="double_buffered"`, byte-identical to `mode=None` — including with `dummy_variant` set (the producer subprocess replays it, and the empty-group dummy fill is counted in the double_buffered slot sizing).
 
-Preconditions (all raise `ValueError` at construction):
+**Epochs, indices and transforms work the same in every mode.** Each `iter(loader)` draws a fresh order from the sampler, so `shuffle=True` reshuffles every epoch and `generator=` makes the sequence of epochs reproducible. `return_indices=True` appends `(r_idx, s_idx)` to each batch; on a `subset_to` view these are indices into the full dataset (`ds.to_full_dataset()`), not positions in the subset. Then `transform(*batch)` is applied (in the main process for the buffered modes). A `"double_buffered"` loader supports one active iterator at a time: a newer `iter(loader)` makes the older one raise `RuntimeError`.
+
+**`sampler=`** (every mode) is iterated once per epoch and yields either:
+
+- single indices (e.g. `RandomSampler`, or `gvl.StratifiedSampler(*ds.shape)`, which walks all samples of one region before the next, so batches span many samples): grouped by `batch_size` / `drop_last`. Even the default `batch_size=1` gives a leading batch dimension.
+- index lists (e.g. `BatchSampler`): each list is one batch and `batch_size` is ignored. `drop_last` is ignored too with `mode=None`; the buffered modes use it to drop a short final batch. The buffered modes raise `ValueError` if batches differ in size, except a shorter final one; use `mode=None` for uneven batches.
+
+Preconditions (all raise `ValueError` at construction unless noted):
 
 - `with_seqs in {"haplotypes", "annotated"}` requires `deterministic=True` (set via `with_settings(deterministic=True)`). `reference` and `variants` modes have no determinism requirement.
 - Spliced datasets are not supported.
 - `num_workers > 0` is rejected — the new loader IS the concurrency strategy.
-- A single mini-batch whose exact footprint exceeds the per-slot capacity raises with the offending size and remediation knobs (`batch_size↓`, `buffer_bytes↑`).
+- A single mini-batch whose exact footprint exceeds the per-slot capacity raises with the offending size and remediation knobs (`batch_size↓`, `buffer_bytes↑`). This is checked at construction for the sequential order; with `shuffle=True` or a `sampler` it is checked at the start of each epoch, before any batch is yielded. A warning at construction says when an unlucky order could exceed the capacity.
 
-Footprint is computed exactly via `Dataset._output_bytes_per_instance(...)` (uses `haplotype_lengths`, `n_variants`, and allele offset tables) — no Zipf-style worst-case slack.
+Footprint is computed exactly via `Dataset._output_bytes_per_instance(...)` (uses `haplotype_lengths`, `n_variants`, and allele offset tables) — no Zipf-style worst-case slack. The exception is `with_len("variable")`: every row is charged at the longest row in the dataset, because a chunk is padded to its longest row. One very long region therefore makes chunks smaller, or needs a larger `buffer_bytes`.
 
 ## `gvl.StreamingDataset` — write-free streaming (SVAR1 + SVAR2 + SVAR3 + VCF/BCF + PGEN + tracks)
 
@@ -668,6 +675,7 @@ Source: `python/genvarloader/_dataset/_streaming.py`.
 - `gvl.DummyVariant` — frozen dataclass used with `with_settings(dummy_variant=...)`. Fields and defaults: `start: int = -1`, `ilen: int = 0`, `dosage: float = 0.0`, `ref: bytes = b"N"`, `alt: bytes = b"N"`, `info: dict = {}`. Unspecified `info` keys default to `0` for integer columns and `NaN` for float columns. Source: `python/genvarloader/_dataset/_flat_variants.py`.
 - `gvl.migrate(path)` — upgrade a dataset's track intervals to format 3.0 **in place**: pre-2.0 array-of-structs are first converted to arrays, then every track under `intervals/<track>/` and `annot_intervals/<track>/` is re-encoded compactly and `metadata.json` is bumped. Streaming, idempotent, crash-safe. A no-op (with leftover cleanup) on an already-3.0 dataset. Source: `python/genvarloader/_dataset/_migrate.py`, `_track_codec.py`. (Distinct from `gvl.migrate_svar_link`, which upgrades legacy SVAR symlink layouts.)
 - `gvl.to_nested_tensor(ragged)` — convert to a PyTorch nested tensor (requires `torch`).
+- `gvl.StratifiedSampler(n_regions, n_samples, shuffle=False, seed=None)` — sampler for `to_dataloader(sampler=...)` that puts as many different samples as possible in each batch (requires `torch`). With `shuffle=True` every epoch draws a new order; `seed` makes the sequence of epochs reproducible.
 - `gvl.get_dummy_dataset()` — small in-memory dataset for examples/tests.
 - `gvl.RefDataset` — reference-only dataset (no genotypes).
 - `gvl.Table` — core interval-track source backed by a Rust COITrees overlap engine. Zero-based half-open coordinates; positive-width intervals assumed. Usable directly as a `tracks=` or `annot_tracks=` source in `gvl.write` and `gvl.update`. No extra install required — ships as part of the core package. CI-covered via a brute-force numpy oracle + property tests.

@@ -96,7 +96,7 @@ def _dtype_from_bytes(b: bytes) -> np.dtype:
 def slot_capacity_for(arrays: Sequence[np.ndarray]) -> int:
     """Worst-case slot bytes for the given dense arrays.
 
-    Used by tests; production sizing uses ChunkPlanner.peak_chunk_bytes + header.
+    Used by tests; production sizing uses EpochPlanner.slot_bytes + header + overhead.
     """
     payload = sum(_align(a.nbytes) for a in arrays)
     return HEADER_RESERVED + payload
