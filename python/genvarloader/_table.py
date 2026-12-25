@@ -115,12 +115,19 @@ class Table:
         return cls(name, cls._read_path(Path(path)), column_map)
 
     @staticmethod
-    def _read_path(p: Path) -> pl.DataFrame:
+    def _read_path(
+        p: Path, schema_overrides: Mapping[str, pl.DataType] | None = None
+    ) -> pl.DataFrame:
+        """Read a table by its extension.
+
+        ``schema_overrides`` fixes the types of columns of text formats, which are
+        otherwise inferred; the other formats store their types.
+        """
         suf = p.suffix.lower()
         if suf == ".csv":
-            return pl.read_csv(p)
+            return pl.read_csv(p, schema_overrides=schema_overrides)
         if suf in (".tsv", ".txt"):
-            return pl.read_csv(p, separator="\t")
+            return pl.read_csv(p, separator="\t", schema_overrides=schema_overrides)
         if suf == ".parquet":
             return pl.read_parquet(p)
         if suf in (".arrow", ".ipc"):
