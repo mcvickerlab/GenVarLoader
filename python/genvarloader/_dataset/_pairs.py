@@ -40,6 +40,50 @@ def _indices(idx: ArrayLike, n: int, name: str) -> NDArray[np.intp]:
     return out
 
 
+def _region_keys(table: pl.DataFrame) -> pl.DataFrame:
+    """The region of each row of a pair table without nulls, checked.
+
+    Args:
+        table: The pair table.
+
+    Returns:
+        ``chrom`` and any ``strand`` as strings, and the coordinates as Int64.
+
+    Raises:
+        ValueError: A coordinate is not an integer, a region ends before it starts,
+            or a strand is not one of "+", "-" and ".".
+    """
+    keys = {"chrom": table["chrom"].cast(pl.String)}
+    for column in ("chromStart", "chromEnd"):
+        values = table[column]
+        if values.dtype.is_numeric():
+            # Null if it does not fit. Whole floats pass, as in Dataset.from_svar3.
+            keys[column] = values.cast(pl.Int64, strict=False)
+            valid = keys[column].is_not_null().all() and (keys[column] == values).all()
+        else:
+            valid = False
+        if not valid:
+            raise ValueError(
+                f"Column {column!r} of the pair table must have integers"
+                f" (its type is {values.dtype})."
+            )
+    backwards = keys["chromEnd"] < keys["chromStart"]
+    if backwards.any():
+        raise ValueError(
+            "The pair table has 'chromEnd' less than 'chromStart', first in row"
+            f" {backwards.arg_max()}."
+        )
+    if "strand" in table.columns:
+        keys["strand"] = table["strand"].cast(pl.String)
+        unknown = set(keys["strand"].unique()) - {"+", "-", "."}
+        if unknown:
+            raise ValueError(
+                "Column 'strand' of the pair table must have only '+', '-' or '.',"
+                f" not {sorted(unknown)[:5]}."
+            )
+    return pl.DataFrame(keys)
+
+
 class PairDataset:
     """A list of (region, sample) pairs of a :class:`Dataset`.
 
@@ -158,8 +202,10 @@ class PairDataset:
 
         Raises:
             ValueError: The table is empty; a needed column is missing or has
-                nulls; a sample is not in the store; the landmarks are not
-                integers or do not fit in int32; or
+                nulls; a coordinate is not an integer, or a ``chromEnd`` is less
+                than its ``chromStart``; a strand is not "+", "-" or "."; a sample
+                is not in the store; the landmarks are not integers or do not fit
+                in int32; or
                 :meth:`Dataset.from_svar3 <genvarloader.Dataset.from_svar3>`
                 rejects an argument.
 
@@ -204,7 +250,7 @@ class PairDataset:
         )
 
         # A region is a distinct (coordinates, strand, landmarks) row.
-        keys = table.select(region_cols)
+        keys = _region_keys(table)
         matrix = None
         if landmarks is not None:
             matrix = landmark_matrix(table[landmarks])
@@ -357,8 +403,8 @@ class PairDataset:
             persistent_workers: As ``Dataset.to_dataloader``'s.
             pin_memory_device: As ``Dataset.to_dataloader``'s.
             return_indices: Whether to append one array with the position in the pairs
-                of each instance to each batch, such that ``pairs.table[idx]`` has the
-                batch's rows of :attr:`table`.
+                of each instance to each batch, such that ``pairs.table[idx.numpy()]``
+                has the batch's rows of :attr:`table`.
             transform: Called on each batch as ``transform(*data)``, or
                 ``transform(*data, idx)`` with ``return_indices=True``.
             mode: As ``Dataset.to_dataloader``'s.

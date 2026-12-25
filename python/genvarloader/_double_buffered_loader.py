@@ -195,8 +195,9 @@ def _build_producer_schema(ds: "Dataset") -> dict:
             schema["reference_in_memory"] = not isinstance(ref_data, np.memmap)
 
     if ds._landmarks is not None:
-        # On-disk region order over the full dataset: valid as is in the producer.
-        schema["landmarks"] = ds._landmarks.coords
+        # In input order over the full dataset. The producer applies its own map to
+        # its sorted order, which may break ties between equal regions differently.
+        schema["landmarks"] = ds._landmarks.coords[ds._idxer.full_region_idxs]
 
     return schema
 

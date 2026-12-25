@@ -386,6 +386,32 @@ def test_integer_samples(numbered_store, stores, src):
     assert pairs.table is not None and pairs.table.equals(table)
 
 
+def test_integer_chrom(stores, src):
+    keep = _BED["chrom"].to_numpy()[_TR] != "chr3"
+    r, s = _TR[keep], _TS[keep]
+    table = _table(r, s).with_columns(
+        pl.col("chrom").str.strip_prefix("chr").cast(pl.Int64)
+    )
+    pairs = _from(stores, src, table)
+    _same(pairs[:], _grid(stores, src)[r, s])
+    assert pairs.table is not None and pairs.table.equals(table)
+
+
+def test_whole_float_coordinates(stores, src):
+    # As pandas makes them; ``Dataset.from_svar3`` takes them too.
+    table = _table().with_columns(pl.col("chromStart", "chromEnd").cast(pl.Float64))
+    _same(_from(stores, src, table)[:], _grid(stores, src)[_TR, _TS])
+
+
+def test_empty_region(stores, src):
+    # ``gvl.write`` and ``Dataset.from_svar3`` take chromEnd == chromStart.
+    bed = _BED[[2]].with_columns(chromEnd=pl.col("chromStart"))
+    table = bed.with_columns(sample=pl.lit("S1"))
+    haps = _from(stores, src, table)[:]
+    _same(haps, _grid(stores, src, bed)[[0], [1]])
+    assert haps.to_ak().to_list() == [[b"", b""]]
+
+
 def test_csv_reads_sample_and_chrom_as_strings(numbered_store, stores, src, tmp_path):
     # As integers, "0002" would lose its zeros and contig "1" would not be a name.
     table = _table(names=("1001", "0002", "1003")).with_columns(
@@ -405,6 +431,17 @@ def _with_null(column: str) -> pl.DataFrame:
     )
 
 
+def _with(row: int, **values) -> pl.DataFrame:
+    """``_table()`` with other values in one row."""
+    return _table().with_columns(
+        pl.when(pl.int_range(pl.len()) == row)
+        .then(pl.lit(value))
+        .otherwise(pl.col(column))
+        .alias(column)
+        for column, value in values.items()
+    )
+
+
 @pytest.mark.parametrize(
     "table, match",
     [
@@ -418,6 +455,15 @@ def _with_null(column: str) -> pl.DataFrame:
             for c in ("chrom", "chromStart", "chromEnd", "sample", "strand")
         ),
         (_table().clear(), "empty"),
+        (_with(3, strand="*"), r"'strand'.*'\*'"),
+        (_table().with_columns(strand=pl.lit(1)), r"'strand'.*'1'"),
+        *(
+            (_with(3, **{c: value}), f"'{c}'.*integers")
+            for c in ("chromStart", "chromEnd")
+            for value in (20.5, float("nan"), float("inf"))
+        ),
+        (_table().with_columns(pl.col("chromEnd").cast(pl.String)), "'chromEnd'.*int"),
+        (_with(3, chromEnd=-1), "'chromEnd'.*'chromStart'.*row 3"),
     ],
 )
 def test_bad_tables_raise(stores, src, table, match):
