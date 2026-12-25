@@ -793,10 +793,6 @@ def shift_and_realign_track_sparse(
     length = len(out)
     n_variants = len(_variant_idxs)
 
-    if n_variants == 0:
-        out[:] = track[:length]
-        return
-
     track_idx = 0
     out_idx = 0
     shifted = 0

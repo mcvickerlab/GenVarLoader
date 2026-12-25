@@ -587,6 +587,68 @@ def test_fixed_length_hap_tracks(toy, ref, backend):
     np.testing.assert_array_equal(h1[0, 0], want0)
 
 
+@pytest.mark.parametrize("track", ["h1", "atac"])  # per-sample, per-haplotype
+@pytest.mark.parametrize("backend", ["svar1", "svar3"])  # svar2: ragged/variable only
+def test_random_shift_keeps_track_aligned(toy, ref, backend, track):
+    """`deterministic=False` + fixed length: every haplotype's track moves with its
+    random shift, with or without variants (#484).
+
+    A track value minus its ramp base is the reference position it came from, so it
+    can be checked against the haplotype bytes alone: on a variant-free haplotype
+    they are a reference window that occurs once in `_REF`, on the others each value
+    must sit on its own reference base. SVAR1 also checks `"annotated"` ref_coords.
+    """
+    L = 10
+    windows = [_REF[i : i + L] for i in range(len(_REF) - L + 1)]
+    assert len(set(windows)) == len(windows)  # bytes alone locate a window
+
+    ds = (
+        _hap_view(toy[backend], ref, track)
+        .with_insertion_fill(gvl.Constant(-1.0))
+        .with_settings(deterministic=False, rng=0)
+        .with_len(L)
+    )
+    if backend == "svar1":
+        ds = ds.with_seqs("annotated")
+    genome = np.frombuffer(_REF.encode(), "S1")
+    n_shifted = {"variants": 0, "no variants": 0}
+    for _ in range(20):  # each read draws new shifts
+        seqs, tracks = ds[:, :]
+        coords = None
+        if backend == "svar1":
+            coords = np.asarray(seqs.ref_coords).reshape(-1, L)
+            seqs = seqs.haps
+        seqs = np.asarray(seqs).reshape(-1, L)
+        tracks = np.asarray(tracks).reshape(-1, L)
+        assert len(seqs) == len(tracks) == 2 * 2 * 2
+        for k, (r, s, p) in enumerate(product((0, 1), SAMPLES, (0, 1))):
+            hap, val = seqs[k], tracks[k]
+            base = _BASE[s][p if track == "atac" else 0]
+            if (r, s) != (0, "S0"):  # no variants
+                start = _REF.index(hap.tobytes().decode())
+                np.testing.assert_array_equal(val, base + np.arange(start, start + L))
+                if coords is not None:
+                    np.testing.assert_array_equal(
+                        coords[k], np.arange(start, start + L)
+                    )
+                n_shifted["no variants"] += start != 20 * r
+                continue
+            filled = val == -1  # insertion (anchor included)
+            # the deletion haplotype can read past the region end, where the
+            # stored track is 0
+            n = L - int((val == 0).sum())
+            assert (val[n:] == 0).all() and L - n <= (3 if p == 0 else 0)
+            on_ref = ~filled & (val != 0)
+            assert on_ref.any()
+            pos = (val[on_ref] - base).astype(int)
+            np.testing.assert_array_equal(genome[pos], hap[on_ref])
+            if coords is not None:
+                np.testing.assert_array_equal(pos, coords[k][on_ref])
+            n_shifted["variants"] += val[0] != base
+    # the check is empty unless shifted haplotypes of both kinds were seen
+    assert min(n_shifted.values()) > 10, n_shifted
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_swapped_haps_swap_outputs(tmp_path, toy_src, stores, ref, backend):
     p = tmp_path / "ds.gvl"
