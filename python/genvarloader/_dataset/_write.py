@@ -762,24 +762,22 @@ def _validate_bed_coords(bed: pl.DataFrame) -> None:
     for col in ("chromStart", "chromEnd"):
         s = bed[col]
         if not s.dtype.is_numeric():
-            raise ValueError(
-                f"{col} must have integer (or whole-number float) coordinates, got {s.dtype}."
-            )
+            raise ValueError(f"Column '{col}' must have integers (got {s.dtype}).")
         if s.null_count():
             idx = int(s.is_null().arg_true()[0])
-            raise ValueError(f"{col} contains null at row {idx}.")
+            raise ValueError(f"Column '{col}' contains null at row {idx}.")
         if s.dtype.is_float():
             bad_finite = ~s.is_finite()
             if bad_finite.any():
                 idx = int(bad_finite.arg_true()[0])
                 raise ValueError(
-                    f"{col} contains non-finite value {s[idx]!r} at row {idx}."
+                    f"Column '{col}' must have integers, got non-finite {s[idx]!r} at row {idx}."
                 )
             bad_frac = s != s.floor()
             if bad_frac.any():
                 idx = int(bad_frac.arg_true()[0])
                 raise ValueError(
-                    f"{col} must be whole-number coordinates, got {s[idx]!r} at row {idx}."
+                    f"Column '{col}' must have integers, got fractional {s[idx]!r} at row {idx}."
                 )
             s64 = s.cast(pl.Float64)
             bad_range = (s64 < _INT32_MIN) | (s64 > _INT32_MAX)
@@ -790,7 +788,7 @@ def _validate_bed_coords(bed: pl.DataFrame) -> None:
         if bad_range.any():
             idx = int(bad_range.arg_true()[0])
             raise ValueError(
-                f"{col} must fit in int32 [{_INT32_MIN}, {_INT32_MAX}], "
+                f"Column '{col}' must fit in int32 [{_INT32_MIN}, {_INT32_MAX}], "
                 f"got {s[idx]!r} at row {idx}."
             )
     bad_order = bed["chromEnd"].cast(pl.Int32) < bed["chromStart"].cast(pl.Int32)
@@ -800,7 +798,7 @@ def _validate_bed_coords(bed: pl.DataFrame) -> None:
         start = bed["chromStart"][idx]
         end = bed["chromEnd"][idx]
         raise ValueError(
-            f"chromEnd ({end}) < chromStart ({start}) at row {idx} ({chrom})."
+            f"'chromEnd' ({end}) < 'chromStart' ({start}) at row {idx} ({chrom})."
         )
 
 
