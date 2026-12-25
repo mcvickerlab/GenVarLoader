@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import subprocess
 import sys
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -266,6 +267,29 @@ def _rows(haps, tracks, pos) -> list[str]:
     ]
 
 
+@contextmanager
+def _several_chunks():
+    """Check that each epoch of a buffered loader has several chunks.
+
+    Also that a batch of the largest instances fits, so that no order can raise.
+    """
+    from genvarloader._torch import EpochPlanner
+
+    chunks = []
+    original = EpochPlanner.draw
+
+    def spy(self):
+        idx, plan = original(self)
+        worst = np.sort(self.bytes_per_instance)[-_BATCH:].sum()
+        assert worst <= self.slot_bytes
+        chunks.append(len(list(plan)))
+        return idx, plan
+
+    with mock.patch.object(EpochPlanner, "draw", spy):
+        yield
+    assert chunks and min(chunks) > 1, chunks
+
+
 def _check_landmarks_and_tracks(mode, path, ref):
     r, s = _cells(_haps(path, ref))
     ds = gvl.Dataset.open(path, reference=ref).with_seqs("haplotypes")
@@ -276,10 +300,13 @@ def _check_landmarks_and_tracks(mode, path, ref):
         shuffle=True,
         return_indices=True,
         mode=mode,
-        buffer_bytes=20_000,
+        # An epoch is 20 to 21 kB and the largest possible batch 4.6 kB.
+        buffer_bytes=10_000 if mode == "double_buffered" else 5_000,
     )
     seen, rows = [], []
-    for haps, tracks, pos, idx in dl:
+    with nullcontext() if mode is None else _several_chunks():
+        batches = list(dl)
+    for haps, tracks, pos, idx in batches:
         idx, pos = np.asarray(idx), np.asarray(pos)
         want_haps, want_tracks, want_pos = ds[r[idx], s[idx]]
         _assert_same(haps, want_haps)
@@ -310,7 +337,9 @@ def _check_variants(mode, path, ref):
         shuffle=True,
         return_indices=True,
         mode=mode,
-        buffer_bytes=4_000,
+        # An epoch is 2.0 kB and the largest possible batch 0.8 kB, or 6.7 and
+        # 2.2 kB with the offsets that ``double_buffered`` counts.
+        buffer_bytes=5_000 if mode == "double_buffered" else 1_000,
     )
 
     def contents(rv) -> list[str]:
@@ -322,7 +351,9 @@ def _check_variants(mode, path, ref):
         ]
 
     seen, rows = [], []
-    for rv, idx in dl:
+    with nullcontext() if mode is None else _several_chunks():
+        batches = list(dl)
+    for rv, idx in batches:
         idx = np.asarray(idx)
         got = contents(rv)
         assert got == contents(ds[r[idx], s[idx]])
