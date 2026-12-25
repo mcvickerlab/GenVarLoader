@@ -28,7 +28,10 @@ users must build the indices and a sampler themselves, and buffered loading size
 - `StreamingDataset` changes. Its "no pairwise reads" rule stands: the pair mode lives on `Dataset`.
 - Landmarks in spliced or protein-translated output, or alongside variants, variant-windows,
   annotated or reference output.
-- Changing how `Dataset.to_dataloader(sampler=...)` treats `batch_size`.
+- Fixing existing `Dataset.to_dataloader` behaviour: a plain `sampler` ignores `batch_size` when `mode=None`;
+  buffered modes ignore `return_indices` and `transform`, and repeat one shuffled order every epoch.
+- New loader combinations. Buffered modes still raise for `deterministic=False` haplotypes and for deferred or
+  device builds.
 
 ## Anti-goals
 
@@ -73,8 +76,8 @@ haps, pos = ds[r_idx, s_idx]      # pos: int32, (batch, ploidy, K)
 - `pos` is a dense array. Rows with fewer than `K` landmarks are padded with `-1`; `K` is the longest row
   in the whole dataset, so it is constant across batches. Null entries also give `-1`.
 - Input order within a row is kept. Duplicates are allowed.
-- `pos` is the last data output: `(haps, pos)` or `(haps, tracks, pos)`. `return_indices` still appends
-  its indices after it. Leading dimensions follow the haplotypes' reshape and squeeze rules.
+- `pos` is the last data output: `(haps, pos)` or `(haps, tracks, pos)`. Where `return_indices` is
+  supported (`mode=None`), its indices come after `pos`. Leading dimensions follow the haplotypes' reshape and squeeze rules.
 - Landmarks survive `subset_to` and `to_full_dataset`. An array given to a subset dataset covers only that
   subset; regions outside it get all `-1`.
 
@@ -91,6 +94,7 @@ haps, pos = ds[r_idx, s_idx]      # pos: int32, (batch, ploidy, K)
 | Outside the returned window, including cut off by a shift or a fixed length | `-1` |
 | Outside the contig (padding) | `-1` |
 
+- If a shift cuts off an allele's first base, that landmark is `-1`, even if later inserted bases remain.
 - Inserted bases have no reference coordinate, so no landmark maps to them.
 - When variants overlap, the variants applied to the sequence are the ones that decide the position.
 - With reverse-complement, a row of returned length `L` maps index `i` to `L - 1 - i`. `L` is the row's
@@ -108,7 +112,7 @@ haps, pos = ds[r_idx, s_idx]      # pos: int32, (batch, ploidy, K)
 - Only landmark reads use that sink, so ordinary reads compile to the current code.
 - Deferred and device haplotypes (`HapOpt`) get positions from the same planning pass. `pos` stays a NumPy
   array beside the `HapPayload` or `DeviceHaps`.
-- `to_dataloader` works in all modes. For `double_buffered`, the producer replays the landmarks, and slot
+- `to_dataloader` works in every combination `Dataset` supports today. For `double_buffered`, the producer replays the landmarks, and slot
   sizing adds `4 * ploidy * K` bytes per instance. `pos` uses the existing dense-array slot format.
 
 ## PR 2: `PairDataset`
@@ -126,25 +130,35 @@ loader = pairs.to_dataloader(batch_size=64, shuffle=True)
 pairs = gvl.PairDataset(ds, r_idx, s_idx)   # from any unspliced Dataset
 ```
 
-- `pair_table` is a DataFrame or a path to a table with `chrom`, `chromStart`, `chromEnd`, `sample` and
+- `pair_table` is a DataFrame, or a path in a format `gvl.Table` reads (csv, tsv, txt, parquet, arrow/ipc).
+  List-valued landmarks need a DataFrame, parquet or arrow. It has columns `chrom`, `chromStart`, `chromEnd`, `sample` and
   optional `strand`. These are gvl's BED names; the issue's `contig/start/end` are not aliased.
 - Row order is preserved and repeated pairs are allowed. Extra columns are kept in `pairs.table`.
 - `from_svar3` merges rows with the same coordinates, strand and landmarks into one region, and opens only the
   samples named in the table. Unknown samples or missing columns raise `ValueError`.
 - `from_svar3` also takes `max_jitter`, `jitter`, `rng`, `deterministic`, `rc_neg` and `var_fields`,
   with `Dataset.from_svar3`'s meanings.
-- `with_len`, `with_seqs`, `with_tracks`, `with_settings` and `with_landmarks` forward to the wrapped
-  dataset and return a new `PairDataset`. Turning on splicing raises. `pairs.dataset`, `pairs.r_idx` and
+- `with_len`, `with_seqs`, `with_tracks` and `with_settings` forward to the wrapped dataset and return a new
+  `PairDataset`. Turning on splicing raises.
+- There is no `PairDataset.with_landmarks`, because pair-ordered and region-ordered values would be easy to
+  confuse. Pass `landmarks=` (a `pair_table` column) to `from_svar3`, or call `with_landmarks` on the
+  `Dataset` before wrapping it.
+- `pairs.dataset`, `pairs.r_idx` and
   `pairs.s_idx` are public.
 - An integer index returns one instance without the batch dimension.
 - Every output kind of the wrapped dataset works, so landmarks are optional.
 
 ### Loading
 
-- `to_dataloader` takes `Dataset.to_dataloader`'s arguments and supports every mode and `device=`.
+- `to_dataloader` takes `Dataset.to_dataloader`'s arguments and supports the same
+  mode and `device=` combinations.
 - A `sampler` yields pair indices. A plain sampler is batched with `batch_size` and `drop_last`; a
-  `BatchSampler` is used as is.
-- `return_indices=True` appends the pair indices, not region and sample indices.
+  `BatchSampler` is used as is. Buffered modes cut batches at a fixed size, so they raise `ValueError` for a
+  `BatchSampler` with uneven batches (a short final batch is fine).
+- `return_indices=True` appends the pair indices, not region and sample indices. It and `transform` work in
+  every mode, applied on the consumer side, because users need the indices to join labels.
+- As on `Dataset`, `shuffle=True` in buffered modes draws one order when the loader is built. Document this:
+  build a new loader each epoch to reshuffle.
 - Buffered modes compute byte sizes for the listed pairs only. The chunk planner therefore accepts sizes per
   instance as well as the current grid.
 
@@ -152,9 +166,10 @@ pairs = gvl.PairDataset(ds, r_idx, s_idx)   # from any unspliced Dataset
 
 - **Rust:** randomized variants, windows, shifts and lengths, compared with a brute-force lookup over
   the annotated byte sink's per-base reference positions. The byte and segment sinks must agree.
+  The oracle must skip allele bytes whose first base was cut off, since they carry the same position.
 - **Hand-written cases:** each row of the position table, a SNP plus deletion at one position, a deletion spanning the window
   start, and both strands.
-- **Python:** compare with SVAR1 `"annotated"` output on the same variants, with jitter,
+- **Python:** compare with SVAR1 `"annotated"` output (searching in reference orientation) on the same variants, with jitter,
   fixed length and random shifts under the same seed, and across contigs.
 - **Unchanged output:** haplotype bytes are identical with and without landmarks.
 - **Pairs:** each result equals `Dataset.from_svar3(...)[r, s]` for the same cell. Cover duplicates, shuffled
