@@ -1,8 +1,8 @@
 //! PyO3 boundary for migrated core kernels. The ONLY place new kernels touch Python.
 use ndarray::{Array1, Array2};
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray1,
-    PyReadwriteArray2, PyUntypedArrayMethods,
+    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadwriteArray1, PyReadwriteArray2, PyUntypedArrayMethods,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -3872,7 +3872,7 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
     filter_exonic: bool,
     to_rc: Option<PyReadonlyArray1<bool>>,
     landmarks: Option<PyReadonlyArray2<i32>>,
-    mut landmark_pos: Option<PyReadwriteArray2<i32>>,
+    landmark_pos: Option<&Bound<'py, PyArray2<i32>>>,
 ) -> PyResult<Bound<'py, PyArray1<u8>>> {
     use pyo3::exceptions::PyValueError;
     let regions_a = regions.as_array();
@@ -3905,6 +3905,7 @@ pub fn reconstruct_haplotypes_from_svar3<'py>(
             )));
         }
     }
+    let mut landmark_pos = borrow_landmark_pos(landmark_pos)?;
     let marks = svar3_landmarks(landmarks.as_ref(), landmark_pos.as_mut(), n, ploidy)?;
     let reader = svar3_reader(&store, contig, haps_a)?;
     let mut out = py
@@ -4067,6 +4068,21 @@ fn check_svar3_recon_inputs(
         ));
     }
     Ok(())
+}
+
+/// Borrow `landmark_pos` for writing. Taking it as a `PyReadwriteArray2` argument
+/// instead would panic on a read-only array or one that overlaps another argument.
+fn borrow_landmark_pos<'py>(
+    pos: Option<&Bound<'py, PyArray2<i32>>>,
+) -> PyResult<Option<PyReadwriteArray2<'py, i32>>> {
+    pos.map(|pos| {
+        pos.try_readwrite().map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "landmark_pos must be writable and must not overlap other arguments: {e}"
+            ))
+        })
+    })
+    .transpose()
 }
 
 /// The `(landmarks, landmark_pos)` pair of the SVAR3 reconstruct entries,
@@ -4304,7 +4320,7 @@ pub fn plan_svar3_haplotype_segments<'py>(
     parallel: bool,
     filter_exonic: bool,
     landmarks: Option<PyReadonlyArray2<i32>>,
-    mut landmark_pos: Option<PyReadwriteArray2<i32>>,
+    landmark_pos: Option<&Bound<'py, PyArray2<i32>>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     use pyo3::exceptions::PyValueError;
     let regions_a = regions.as_array();
@@ -4328,6 +4344,7 @@ pub fn plan_svar3_haplotype_segments<'py>(
         return Err(PyValueError::new_err("ref_ must be C-contiguous"));
     }
     let (n, ploidy) = haps_a.dim();
+    let mut landmark_pos = borrow_landmark_pos(landmark_pos)?;
     let marks = svar3_landmarks(landmarks.as_ref(), landmark_pos.as_mut(), n, ploidy)?;
     let reader = svar3_reader(&store, contig, haps_a)?;
     let plan = py

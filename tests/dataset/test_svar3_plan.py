@@ -221,7 +221,16 @@ def test_landmarks_cpu_and_plan_agree(
 
 @pytest.mark.parametrize("entry", ["cpu", "plan"])
 @pytest.mark.parametrize(
-    "bad", ["only_one_given", "wrong_n", "wrong_k", "zero_k", "not_contiguous"]
+    "bad",
+    [
+        "only_one_given",
+        "wrong_n",
+        "wrong_k",
+        "zero_k",
+        "not_contiguous",
+        "readonly",
+        "aliased",
+    ],
 )
 def test_landmarks_bad_shapes_raise(written, src, bad, entry):
     _, ref = src
@@ -230,12 +239,16 @@ def test_landmarks_bad_shapes_raise(written, src, bad, entry):
     shifts = np.zeros(haps.shape, np.int32)
     marks = np.zeros((len(g), 3), np.int32)
     pos = np.zeros((haps.size, 3), np.int32)
+    readonly = pos.copy()
+    readonly.flags.writeable = False
     kwargs = {
         "only_one_given": {"landmarks": marks},
         "wrong_n": {"landmarks": marks[1:], "landmark_pos": pos},
         "wrong_k": {"landmarks": marks, "landmark_pos": pos[:, :2].copy()},
         "zero_k": {"landmarks": marks[:, :0], "landmark_pos": pos[:, :0]},
         "not_contiguous": {"landmarks": marks, "landmark_pos": np.asfortranarray(pos)},
+        "readonly": {"landmarks": marks, "landmark_pos": readonly},
+        "aliased": {"landmarks": pos[: len(g)], "landmark_pos": pos},
     }[bad]
     with pytest.raises(ValueError, match="landmark"):
         if entry == "cpu":
