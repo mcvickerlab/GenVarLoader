@@ -3,7 +3,7 @@
 //! [`LandmarkSink`] wraps another [`HapSink`] and watches the runs
 //! [`super::reconstruct_haplotype_core`] emits, so positions come from the same
 //! routine that writes the bases.
-use ndarray::ArrayView1;
+use ndarray::{ArrayView1, ArrayView2};
 
 use super::{Allele, HapSink};
 
@@ -13,6 +13,59 @@ pub(crate) fn sort_landmarks(row: ArrayView1<i32>) -> Vec<(i32, usize)> {
     sorted.sort_unstable();
     sorted
 }
+
+/// Per-cell landmark state of one batch, for cells `k = q * P + p`.
+pub(crate) struct CellLandmarks<'a> {
+    /// Each query's row, sorted once and shared by its ploids.
+    pub(crate) sorted: Vec<Vec<(i32, usize)>>,
+    /// Where each cell writes its positions; `None` without landmarks.
+    pub(crate) pos: Vec<Option<&'a mut [i32]>>,
+}
+
+impl<'a> CellLandmarks<'a> {
+    /// `landmarks` is `(n, K)` with `K >= 1` and its position buffer
+    /// `(n_cells, K)` flattened, or `None` to record nothing.
+    pub(crate) fn new(landmarks: Option<(ArrayView2<i32>, &'a mut [i32])>, n_cells: usize) -> Self {
+        match landmarks {
+            Some((marks, pos)) => {
+                debug_assert_eq!(pos.len(), n_cells * marks.ncols());
+                Self {
+                    sorted: marks.outer_iter().map(sort_landmarks).collect(),
+                    pos: pos.chunks_mut(marks.ncols()).map(Some).collect(),
+                }
+            }
+            None => Self {
+                sorted: Vec::new(),
+                pos: (0..n_cells).map(|_| None).collect(),
+            },
+        }
+    }
+}
+
+/// Evaluate `$run` with `$s` bound to `&mut` `$sink`, wrapped in a
+/// [`LandmarkSink`] when `$marks` is `Some((sorted, pos))`, and return the sink.
+/// A macro so that each arm is monomorphized: cells without landmarks run the
+/// bare sink.
+macro_rules! with_landmarks {
+    ($sink:expr, $marks:expr, |$s:ident| $run:expr) => {
+        match $marks {
+            None => {
+                let mut bare = $sink;
+                let $s = &mut bare;
+                $run;
+                bare
+            }
+            Some((sorted, pos)) => {
+                let mut wrapped =
+                    $crate::reconstruct::landmarks::LandmarkSink::new($sink, sorted, pos);
+                let $s = &mut wrapped;
+                $run;
+                wrapped.into_inner()
+            }
+        }
+    };
+}
+pub(crate) use with_landmarks;
 
 /// A [`HapSink`] that forwards to `inner` and records each landmark's output
 /// index. A landmark gets one when its reference base is copied, or when an

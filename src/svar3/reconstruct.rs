@@ -31,6 +31,7 @@ use genoray_core::svar3::reader::{ContigReader3, Overlap, ReadError};
 use ndarray::{Array2, ArrayView1, ArrayView2, ArrayViewMut1};
 use rayon::prelude::*;
 
+use crate::reconstruct::landmarks::{with_landmarks, CellLandmarks};
 use crate::reconstruct::{reconstruct_haplotype_core, ByteSink};
 
 /// Number of leading calls SVAR1's write-time length walk keeps for one hap.
@@ -286,6 +287,9 @@ pub(crate) fn query_cells(
 /// - `haps`, `shifts`: `(n, P)` store hap indices and per-hap shifts.
 /// - `filter_exonic`: apply only the calls inside each read region
 ///   ([`is_exonic`]), as SVAR1 does with `var_filter="exonic"`.
+/// - `landmarks`: `(n, K)` contig coordinates and their `(n * P, K)` position
+///   buffer (flat, row `k`), filled with each landmark's index in the haplotype
+///   or -1 (see [`crate::reconstruct::landmarks`]).
 ///
 /// Errors on a store read failure.
 #[allow(clippy::too_many_arguments)]
@@ -301,6 +305,7 @@ pub fn reconstruct_haplotypes(
     pad_char: u8,
     parallel: bool,
     filter_exonic: bool,
+    landmarks: Option<(ArrayView2<i32>, &mut [i32])>,
 ) -> Result<Vec<u8>, ReconError> {
     let n_work = haps.len();
     let total = out_offsets[n_work] as usize;
@@ -326,6 +331,7 @@ pub fn reconstruct_haplotypes(
         parallel,
         filter_exonic,
         chunks,
+        landmarks,
     )?;
     Ok(out)
 }
@@ -430,6 +436,7 @@ pub fn reconstruct_haplotypes_spliced(
         parallel,
         filter_exonic,
         chunks,
+        None,
     )?;
     // RC per exon element, in place (matches `rc_flat_rows_inplace` in SVAR1's
     // fused spliced entry, restricted to this group's rows).
@@ -455,6 +462,7 @@ fn reconstruct_cells_into(
     parallel: bool,
     filter_exonic: bool,
     chunks: Vec<(usize, &mut [u8])>,
+    landmarks: Option<(ArrayView2<i32>, &mut [i32])>,
 ) -> Result<(), ReconError> {
     let ploidy = haps.ncols();
     let calls =
@@ -463,7 +471,14 @@ fn reconstruct_cells_into(
 
     let ref_s = ref_.as_slice().expect("ref_ must be contiguous");
 
-    let do_work = |k: usize, out_chunk: &mut [u8]| {
+    let CellLandmarks { sorted, mut pos } = CellLandmarks::new(landmarks, haps.len());
+    // `chunks` may be in any cell order: each takes its own cell's slots.
+    let rows: Vec<_> = chunks
+        .into_iter()
+        .map(|(k, chunk)| (k, chunk, pos[k].take()))
+        .collect();
+
+    let do_work = |k: usize, out_chunk: &mut [u8], pos: Option<&mut [i32]>| {
         let q = k / ploidy;
         let c_idx = regions[[q, 0]] as usize;
         let (c_s, c_e) = (ref_offsets[c_idx] as usize, ref_offsets[c_idx + 1] as usize);
@@ -473,14 +488,15 @@ fn reconstruct_cells_into(
             .as_ref()
             .map(|(kp, ko)| ArrayView1::from(&kp[ko[k] as usize..ko[k + 1] as usize]));
         let length = out_chunk.len() as i64;
-        let mut sink = ByteSink::new(
+        let sink = ByteSink::new(
             ArrayViewMut1::from(out_chunk),
             ArrayView1::from(contig_ref),
             pad_char,
             None,
             None,
         );
-        reconstruct_haplotype_core(
+        let marks = pos.map(|pos| (sorted[q].as_slice(), pos));
+        with_landmarks!(sink, marks, |s| reconstruct_haplotype_core(
             n_kept,
             calls.provide(lo, contig_ref, pad_char),
             shifts[[q, k % ploidy]] as i64,
@@ -488,17 +504,16 @@ fn reconstruct_cells_into(
             regions[[q, 1]] as i64,
             length,
             keep_k,
-            &mut sink,
-        );
+            s,
+        ));
     };
 
     if parallel {
-        chunks
-            .into_par_iter()
-            .for_each(|(k, chunk)| do_work(k, chunk));
+        rows.into_par_iter()
+            .for_each(|(k, chunk, pos)| do_work(k, chunk, pos));
     } else {
-        for (k, chunk) in chunks {
-            do_work(k, chunk);
+        for (k, chunk, pos) in rows {
+            do_work(k, chunk, pos);
         }
     }
     Ok(())
