@@ -241,3 +241,18 @@ def test_oversized_batch_raises_before_the_epoch_starts(ds, mode):
     dl = ds.to_dataloader(batch_size=4, shuffle=True, mode=mode, buffer_bytes=64)
     with pytest.raises(ValueError, match="exceeds slot"):
         next(iter(dl))
+
+
+@pytest.mark.parametrize("mode", BUFFERED)
+def test_batch_that_only_overflows_with_padding_is_rejected(ds, mode):
+    """The byte budget covers the padding of ``with_len("variable")`` output."""
+    var = ds.with_len("variable")
+    padded = var[:, :].nbytes
+    ragged = ds.with_len("ragged")._output_bytes_per_instance().sum()
+    assert ragged < padded
+    n_slots = 1 if mode == "buffered" else 2
+    # double_buffered also charges 16 bytes of offsets per diploid instance.
+    offsets = 0 if mode == "buffered" else 16 * len(ds)
+    slot = padded + offsets - 1
+    with pytest.raises(ValueError, match="exceeds slot"):
+        var.to_dataloader(batch_size=len(ds), mode=mode, buffer_bytes=slot * n_slots)

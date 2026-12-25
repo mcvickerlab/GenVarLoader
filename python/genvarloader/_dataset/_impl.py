@@ -1825,6 +1825,11 @@ class Dataset:
 
         Shape: (n_instances,) of int64.
 
+        With a fixed output length, every dense row is charged at that length. With
+        ``"variable"``, rows are padded to the longest row they are fetched with, so each
+        is charged at the longest row of the *selection*: exact when the selection is
+        fetched in one call, an upper bound when any part of it is.
+
         Args:
             regions: Regions to compute output bytes for.
             samples: Samples to compute output bytes for.
@@ -1871,6 +1876,19 @@ class Dataset:
         # are unreachable under the flag; the "variants" branch re-derives the folded
         # ploidy from n_variants(...) below. Don't reuse this for a variants-branch path.
         ploidy = self._seqs.n_variants.shape[-1] if isinstance(self._seqs, Haps) else 1
+
+        def dense_lens(lens: NDArray[np.int64]) -> NDArray[np.int64]:
+            """Row lengths after ``output_length`` truncates or pads them."""
+            if isinstance(self.output_length, int):
+                return np.full_like(lens, self.output_length)
+            if (
+                self.output_length == "variable"
+                and self.output_format != "flat"  # flat output is never padded
+                and lens.size
+            ):
+                return np.full_like(lens, lens.max())
+            return lens
+
         # These are computed conditionally below; declared here to satisfy the type checker.
         hap_len_sum: NDArray[np.int64] = np.empty(0, dtype=np.int64)
         region_lens: NDArray[np.int64] = np.empty(0, dtype=np.int64)
@@ -1881,7 +1899,9 @@ class Dataset:
             regions_arr = self._full_regions[r_idx].copy()
             regions_arr[:, 1] -= self.jitter
             regions_arr[:, 2] += self.jitter
-            region_lens = (regions_arr[:, 2] - regions_arr[:, 1]).astype(np.int64)
+            region_lens = dense_lens(
+                (regions_arr[:, 2] - regions_arr[:, 1]).astype(np.int64)
+            )
             total += region_lens
             if include_offsets and self.output_length == "ragged":
                 # ragged reference: 1 outer-offset entry per instance (no ploidy).
@@ -1898,7 +1918,9 @@ class Dataset:
                     f"with_seqs={seq_kind!r} requires haplotype_lengths() to be available."
                 )
             # hap_lens shape: (..., ploidy). Flatten to (n_inst, ploidy).
-            hap_lens_flat = hap_lens.reshape(-1, hap_lens.shape[-1]).astype(np.int64)
+            hap_lens_flat = dense_lens(
+                hap_lens.reshape(-1, hap_lens.shape[-1]).astype(np.int64)
+            )
             hap_len_sum = hap_lens_flat.sum(-1)  # sum over ploidy
             total += hap_len_sum  # haps S1: 1 byte/nt
             if seq_kind == "annotated":
@@ -2197,8 +2219,8 @@ class Dataset:
                     regions_arr = self._full_regions[r_idx].copy()
                     regions_arr[:, 1] -= self.jitter
                     regions_arr[:, 2] += self.jitter
-                    region_lens = (regions_arr[:, 2] - regions_arr[:, 1]).astype(
-                        np.int64
+                    region_lens = dense_lens(
+                        (regions_arr[:, 2] - regions_arr[:, 1]).astype(np.int64)
                     )
                 total += region_lens * n_tracks * track_itemsize
             if include_offsets:

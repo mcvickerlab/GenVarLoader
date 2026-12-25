@@ -519,7 +519,7 @@ Preconditions (all raise `ValueError` at construction unless noted):
 - `num_workers > 0` is rejected — the new loader IS the concurrency strategy.
 - A single mini-batch whose exact footprint exceeds the per-slot capacity raises with the offending size and remediation knobs (`batch_size↓`, `buffer_bytes↑`). This is checked at construction for the sequential order; with `shuffle=True` or a `sampler` it is checked at the start of each epoch, before any batch is yielded. A warning at construction says when an unlucky order could exceed the capacity.
 
-Footprint is computed exactly via `Dataset._output_bytes_per_instance(...)` (uses `haplotype_lengths`, `n_variants`, and allele offset tables) — no Zipf-style worst-case slack.
+Footprint is computed exactly via `Dataset._output_bytes_per_instance(...)` (uses `haplotype_lengths`, `n_variants`, and allele offset tables) — no Zipf-style worst-case slack. The exception is `with_len("variable")`: every row is charged at the longest row in the dataset, because a chunk is padded to its longest row. One very long region therefore makes chunks smaller, or needs a larger `buffer_bytes`.
 
 ## `gvl.StreamingDataset` — write-free streaming (SVAR1 + SVAR2 + SVAR3 + VCF/BCF + PGEN + tracks)
 
