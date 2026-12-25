@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import polars as pl
 from numpy.typing import ArrayLike, NDArray
 
+from .._table import Table
 from ._impl import Dataset
+from ._landmarks import landmark_matrix
+from ._reference import Reference
+
+if TYPE_CHECKING:
+    import genoray
 
 
 def _indices(idx: ArrayLike, n: int, name: str) -> NDArray[np.intp]:
@@ -36,9 +43,11 @@ class PairDataset:
     the batch dimension. Every output kind of the wrapped dataset works. The
     ``with_*`` methods return a new ``PairDataset`` over a modified dataset.
 
-    To use landmarks, call
+    :meth:`from_svar3` builds one from a table of pairs and an SVAR3 store.
+
+    To use landmarks, pass ``landmarks=`` to :meth:`from_svar3`, or call
     :meth:`Dataset.with_landmarks <genvarloader.Dataset.with_landmarks>` before
-    wrapping the dataset. Their values are given per region, not per pair.
+    wrapping the dataset. The latter takes values per region, not per pair.
 
     Args:
         dataset: An unspliced dataset.
@@ -95,6 +104,129 @@ class PairDataset:
                 f"table has {table.height} rows, but there are {len(self.r_idx)} pairs."
             )
         self.table = table
+
+    @classmethod
+    def from_svar3(
+        cls,
+        svar3: str | Path | genoray.SparseVar3,
+        pairs: str | Path | pl.DataFrame,
+        reference: str | Path | Reference,
+        *,
+        landmarks: str | None = None,
+        max_jitter: int = 0,
+        jitter: int = 0,
+        rng: int | np.random.Generator | None = False,
+        deterministic: bool = True,
+        rc_neg: bool = True,
+        var_fields: list[str] | None = None,
+    ) -> PairDataset:
+        """Open the pairs listed in a table directly from an SVAR3 (``.svar3``) store.
+
+        Rows with the same coordinates, strand and landmarks share one region of
+        :attr:`dataset`, and only the samples named in the table are opened.
+        Regions and samples are in the order the table first names them. Nothing
+        is written; see
+        :meth:`Dataset.from_svar3 <genvarloader.Dataset.from_svar3>`.
+
+        Args:
+            svar3: Path to a ``.svar3`` store, or a :class:`genoray.SparseVar3`.
+            pairs: A DataFrame, or a path to a csv, tsv, txt, parquet, arrow or
+                ipc file, with one row per pair and columns ``chrom``,
+                ``chromStart``, ``chromEnd``, ``sample`` and optionally
+                ``strand``. ``sample`` is compared to the store's sample names as
+                a string. Row order is kept, pairs may repeat, and the whole
+                table, including any other columns, is kept as :attr:`table`.
+            reference: Path to a reference genome or a :class:`Reference`.
+            landmarks: A column of ``pairs`` with the landmarks of each row's
+                region, as integers or lists of integers. See
+                :meth:`Dataset.with_landmarks <genvarloader.Dataset.with_landmarks>`.
+                Lists need a DataFrame, parquet or arrow.
+            max_jitter: Maximum jitter.
+            jitter: Amount of jitter, at most ``max_jitter``.
+            rng: Random seed or generator for stochastic operations.
+            deterministic: As :meth:`Dataset.open`'s ``deterministic``.
+            rc_neg: Whether to reverse-complement sequences on negative strands.
+            var_fields: As :meth:`Dataset.open`'s ``var_fields``.
+
+        Returns:
+            The pairs, with haplotype output.
+
+        Raises:
+            ValueError: The table is empty; a needed column is missing or has
+                nulls; a sample is not in the store; the landmarks are not
+                integers or do not fit in int32; or
+                :meth:`Dataset.from_svar3 <genvarloader.Dataset.from_svar3>`
+                rejects an argument.
+
+        Examples:
+            .. code-block:: python
+
+                pairs = gvl.PairDataset.from_svar3(
+                    "cohort.svar3", "pairs.parquet", "ref.fa", landmarks="sites"
+                )
+                haps, pos = pairs[:64]
+        """
+        if isinstance(pairs, pl.DataFrame):
+            table = pairs
+        else:
+            # Inferred as integers, IDs would lose leading zeros and a contig
+            # column could fail to parse at its first "X".
+            table = Table._read_path(
+                Path(pairs),
+                schema_overrides={"chrom": pl.String, "sample": pl.String},
+            )
+
+        required = ["chrom", "chromStart", "chromEnd", "sample"]
+        needed = required if landmarks is None else [*required, landmarks]
+        if missing := [c for c in needed if c not in table.columns]:
+            raise ValueError(f"The pair table is missing columns {missing}.")
+        if table.height == 0:
+            raise ValueError("The pair table is empty.")
+        region_cols = ["chrom", "chromStart", "chromEnd"]
+        if "strand" in table.columns:
+            region_cols.append("strand")
+        # Null landmarks are allowed: they mean "no landmark".
+        if nulls := [c for c in [*region_cols, "sample"] if table[c].null_count()]:
+            raise ValueError(f"The pair table has nulls in columns {nulls}.")
+
+        sample = table["sample"].cast(pl.String)
+        samples = sample.unique(maintain_order=True)
+        s_idx = sample.replace_strict(
+            samples, pl.arange(len(samples), eager=True), return_dtype=pl.Int64
+        )
+
+        # A region is a distinct (coordinates, strand, landmarks) row.
+        keys = table.select(region_cols)
+        lm_cols: list[str] = []
+        if landmarks is not None:
+            matrix = landmark_matrix(table[landmarks])
+            lm_cols = [f"_landmark{i}" for i in range(matrix.shape[1])]
+            keys = keys.hstack([pl.Series(c, v) for c, v in zip(lm_cols, matrix.T)])
+        regions = keys.unique(maintain_order=True)
+        r_idx = keys.join(
+            regions.with_row_index("_r_idx"),
+            on=keys.columns,
+            how="left",
+            maintain_order="left",
+            nulls_equal=True,
+        )["_r_idx"]
+
+        # Keeps the order of both axes, so r_idx and s_idx index into it.
+        dataset = Dataset.from_svar3(
+            svar3,
+            regions.select(region_cols),
+            reference,
+            samples.to_list(),
+            max_jitter=max_jitter,
+            jitter=jitter,
+            rng=rng,
+            deterministic=deterministic,
+            rc_neg=rc_neg,
+            var_fields=var_fields,
+        )
+        if landmarks is not None:
+            dataset = dataset.with_landmarks(regions.select(lm_cols).to_numpy())
+        return cls(dataset, r_idx.to_numpy(), s_idx.to_numpy(), table=table)
 
     def __len__(self) -> int:
         return len(self.r_idx)

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
+
 import numpy as np
 import polars as pl
 import pytest
@@ -226,3 +229,203 @@ def test_splicing_raises(stores, src, tmp_path):
 def test_with_landmarks_absent(written, src):
     pairs = gvl.PairDataset(_open(written, src), [0], [0])
     assert not hasattr(pairs, "with_landmarks")
+
+
+def test_batched_rows_match_single_reads(written, src):
+    ds = _open(written, src).with_seqs("reference")
+    pairs = gvl.PairDataset(ds, _R, _S)
+    batch = pairs[[5, 0, 5]]
+    for k, i in enumerate((5, 0, 5)):
+        np.testing.assert_array_equal(batch[k], pairs[i].data)
+
+
+# ---- from_svar3 ----
+
+# Indices into _BED and the store's samples. Shuffled, so that first-seen region and
+# sample order differ from the BED's sorted order, and both contigs are interleaved.
+_TR = np.concatenate([[13, 2, 11, 0, 13], _R])
+_TS = np.concatenate([[2, 0, 2, 1, 2], _S])
+
+
+def _table(r=_TR, s=_TS, names=("S0", "S1", "S2")) -> pl.DataFrame:
+    """A pair table of ``_BED``'s regions ``r`` and samples ``s``."""
+    return _BED[r].with_columns(
+        sample=pl.Series(np.array(names)[s]),
+        label=pl.Series(np.arange(len(r))),
+    )
+
+
+def _grid(stores, src, bed=_BED, **kwargs) -> gvl.Dataset:
+    return gvl.Dataset.from_svar3(stores[1], bed, src[1], **kwargs)
+
+
+def _from(stores, src, table, **kwargs) -> gvl.PairDataset:
+    return gvl.PairDataset.from_svar3(stores[1], table, src[1], **kwargs)
+
+
+def test_from_svar3_matches_grid(stores, src):
+    table = _table()
+    pairs = _from(stores, src, table)
+    grid = _grid(stores, src)
+    assert len(pairs) == table.height
+    for i in range(len(pairs)):
+        _same(pairs[i], grid[int(_TR[i]), int(_TS[i])])
+    _same(pairs[:], grid[_TR, _TS])
+    assert pairs.table is not None and pairs.table.equals(table)
+
+
+def test_merges_regions_and_samples(stores, src):
+    r, s = np.array([13, 2, 13, 2, 13]), np.array([2, 0, 0, 0, 2])
+    pairs = _from(stores, src, _table(r, s))
+    assert pairs.dataset.shape == (2, 2)
+    # First-seen order.
+    assert pairs.dataset.samples == ["S2", "S0"]
+    assert pairs.dataset.regions["chromStart"].to_list() == [
+        _BED["chromStart"][13],
+        _BED["chromStart"][2],
+    ]
+    np.testing.assert_array_equal(pairs.r_idx, [0, 1, 0, 1, 0])
+    np.testing.assert_array_equal(pairs.s_idx, [0, 1, 1, 1, 0])
+
+
+def test_same_coordinates_different_strand_or_landmarks_stay_separate(stores, src):
+    # (strand, landmark) of each row; all rows have the same coordinates.
+    rows = [("-", 9), ("+", 30), ("+", 9), ("-", 30), ("+", 30), ("-", 9), ("+", None)]
+    table = pl.DataFrame(
+        {
+            "chrom": "chr1",
+            "chromStart": 5,
+            "chromEnd": 55,
+            "strand": [strand for strand, _ in rows],
+            "sample": "S0",
+            "site": [site for _, site in rows],
+        }
+    )
+    pairs = _from(stores, src, table, landmarks="site")
+    assert pairs.dataset.n_regions == 5
+    np.testing.assert_array_equal(pairs.r_idx, [0, 1, 2, 3, 1, 0, 4])
+    for i, (strand, site) in enumerate(rows):
+        bed = table.head(1).with_columns(strand=pl.lit(strand))
+        coords = np.array([[-1 if site is None else site]])
+        want = _grid(stores, src, bed).with_landmarks(coords)
+        _same(pairs[i], want[0, 0])
+
+
+@pytest.mark.parametrize("suffix", ["csv", "tsv", "txt", "parquet", "arrow", "ipc"])
+def test_table_formats(stores, src, tmp_path, suffix):
+    table = _table().with_columns(site=pl.col("chromStart") + 3)
+    path = tmp_path / f"pairs.{suffix}"
+    if suffix == "parquet":
+        table.write_parquet(path)
+    elif suffix in ("arrow", "ipc"):
+        table.write_ipc(path)
+    else:
+        table.write_csv(path, separator="," if suffix == "csv" else "\t")
+    pairs = _from(stores, src, path, landmarks="site")
+    _same(pairs[:], _from(stores, src, table, landmarks="site")[:])
+    assert pairs.table is not None and pairs.table.equals(table)
+
+
+def test_list_landmarks_from_parquet(stores, src, tmp_path):
+    sites = [[int(x), int(x) + 4][: i % 3] for i, x in enumerate(_BED["chromStart"])]
+    table = _table().with_columns(
+        sites=pl.Series([sites[r] for r in _TR], dtype=pl.List(pl.Int64))
+    )
+    path = tmp_path / "pairs.parquet"
+    table.write_parquet(path)
+    pairs = _from(stores, src, path, landmarks="sites")
+    bed = _BED.with_columns(sites=pl.Series(sites, dtype=pl.List(pl.Int64)))
+    got = pairs[:]
+    _same(got, _grid(stores, src, bed).with_landmarks("sites")[_TR, _TS])
+    assert got[1].shape == (len(_TR), 2, 2)
+
+
+@pytest.fixture(scope="module")
+def numbered_store(src, tmp_path_factory) -> Path:
+    """The parity store with its samples renamed to numbers."""
+    d = tmp_path_factory.mktemp("svar3_pairs_numbered")
+    vcf = d / "in.vcf"
+    vcf.write_text(_parity._vcf_text().replace("S0\tS1\tS2", "1001\t0002\t1003"))
+    bcf = d / "in.bcf"
+    subprocess.run(
+        ["bcftools", "norm", "-f", str(src[1]), "-Ob", "-o", str(bcf), str(vcf)],
+        check=True,
+    )
+    subprocess.run(["bcftools", "index", str(bcf)], check=True)
+    return _parity._svar3_from(bcf, src[1], d / "store.svar3")
+
+
+def test_integer_samples(numbered_store, stores, src):
+    s = np.where(_TS == 1, 2, _TS)  # "0002" is not an integer
+    table = _table(_TR, s).with_columns(
+        sample=pl.Series(np.array([1001, 2, 1003])[s], dtype=pl.Int64)
+    )
+    pairs = gvl.PairDataset.from_svar3(numbered_store, table, src[1])
+    assert sorted(pairs.dataset.samples) == ["1001", "1003"]
+    _same(pairs[:], _grid(stores, src)[_TR, s])
+    assert pairs.table is not None and pairs.table.equals(table)
+
+
+def test_csv_reads_sample_and_chrom_as_strings(numbered_store, stores, src, tmp_path):
+    # As integers, "0002" would lose its zeros and contig "1" would not be a name.
+    table = _table(names=("1001", "0002", "1003")).with_columns(
+        chrom=pl.col("chrom").str.strip_prefix("chr")
+    )
+    table = table.filter(pl.col("chrom").is_in(["1", "2"]))
+    path = tmp_path / "pairs.csv"
+    table.write_csv(path)
+    pairs = gvl.PairDataset.from_svar3(numbered_store, path, src[1])
+    keep = _BED["chrom"].to_numpy()[_TR] != "chr3"
+    _same(pairs[:], _grid(stores, src)[_TR[keep], _TS[keep]])
+
+
+def _with_null(column: str) -> pl.DataFrame:
+    return _table().with_columns(
+        pl.when(pl.int_range(pl.len()) != 3).then(pl.col(column)).alias(column)
+    )
+
+
+@pytest.mark.parametrize(
+    "table, match",
+    [
+        *(
+            (_table().drop(c), f"'{c}'")
+            for c in ("chrom", "chromStart", "chromEnd", "sample")
+        ),
+        (_table().with_columns(sample=pl.lit("nobody")), "nobody"),
+        *(
+            (_with_null(c), f"'{c}'")
+            for c in ("chrom", "chromStart", "chromEnd", "sample", "strand")
+        ),
+        (_table().clear(), "empty"),
+    ],
+)
+def test_bad_tables_raise(stores, src, table, match):
+    with pytest.raises(ValueError, match=match):
+        _from(stores, src, table)
+
+
+def test_missing_landmarks_column_raises(stores, src):
+    with pytest.raises(ValueError, match="nope"):
+        _from(stores, src, _table(), landmarks="nope")
+
+
+def test_seeded_jitter_and_shifts(stores, src):
+    kwargs = dict(max_jitter=_parity._MAX_JITTER, jitter=2, deterministic=False)
+
+    def read(rng):
+        pairs = _from(stores, src, _table(), rng=rng, **kwargs)
+        return pairs.with_len(40)[:]
+
+    want = _grid(stores, src, rng=7, **kwargs).with_len(40)[_TR, _TS]
+    _same(read(7), want)
+    assert not np.array_equal(read(8), want)
+
+
+def test_from_svar3_forwards_settings(stores, src):
+    pairs = _from(stores, src, _table(), rc_neg=False, var_fields=["alt", "start"])
+    ds = pairs.dataset
+    assert not ds.rc_neg
+    assert ds.active_var_fields == ["alt", "start"]
+    want = _grid(stores, src, rc_neg=False)
+    _same(pairs[:], want[_TR, _TS])
