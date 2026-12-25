@@ -36,11 +36,12 @@ def landmark_matrix(values: pl.Series | NDArray) -> NDArray[np.int32]:
 
     Args:
         values: ``n`` rows of coordinates: an integer Series (``K = 1``), a
-            list-of-integer Series (``K`` is the longest row) or an ``(n, K)``
-            integer array.
+            list-of-integer Series (``K`` is the longest row), an array-of-integer
+            Series (``K`` is its width) or an ``(n, K)`` integer array, which may
+            be masked.
 
     Returns:
-        The coordinates, with short rows and nulls filled with -1.
+        The coordinates, with short rows, nulls and masked entries filled with -1.
 
     Raises:
         ValueError: The values are not integers, do not fit in int32, or are an
@@ -53,12 +54,18 @@ def landmark_matrix(values: pl.Series | NDArray) -> NDArray[np.int32]:
             raise ValueError(
                 f"A landmark array must have shape (n_regions, K), not {values.shape}."
             )
-        if values.size:
-            _check_int32(values.min(), values.max())
-        return np.ascontiguousarray(values, np.int32)
+        data, mask = np.ma.getdata(values), np.ma.getmaskarray(values)
+        # Masked entries hide arbitrary data, so only the others are checked.
+        valid = data[~mask]
+        if valid.size:
+            _check_int32(valid.min(), valid.max())
+        out = np.array(data, np.int32, order="C")
+        out[mask] = -1
+        return out
 
-    is_list = isinstance(values.dtype, pl.List)
-    inner = values.dtype.inner if isinstance(values.dtype, pl.List) else values.dtype
+    dtype = values.dtype
+    is_list = isinstance(dtype, (pl.List, pl.Array))
+    inner = dtype.inner if isinstance(dtype, (pl.List, pl.Array)) else dtype
     # Null: every row is null or empty.
     if not (inner.is_integer() or inner == pl.Null):
         raise ValueError(
@@ -67,8 +74,12 @@ def landmark_matrix(values: pl.Series | NDArray) -> NDArray[np.int32]:
         )
     if not is_list:
         return _to_int32(values)[:, None]
+    width = 0
+    if isinstance(dtype, pl.Array):
+        width = dtype.size  # K, even if every row is null
+        values = values.cast(pl.List(dtype.inner))
     lengths = values.list.len().fill_null(0).to_numpy()
-    out = np.full((len(values), int(lengths.max(initial=0))), -1, np.int32)
+    out = np.full((len(values), int(lengths.max(initial=width))), -1, np.int32)
     # explode() turns an empty or null row into a null, so leave those out.
     filled = np.arange(out.shape[1]) < lengths[:, None]
     out[filled] = _to_int32(values.filter(lengths > 0).explode())

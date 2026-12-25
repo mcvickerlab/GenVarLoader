@@ -226,6 +226,55 @@ def test_null_int_column_entry(written, src):
     assert (pos[0] == -1).all() and (pos[1:] >= 0).any()
 
 
+def test_array_column(written, src):
+    """A ``pl.Array`` column, which a 2-D NumPy array becomes, is a list column."""
+    coords = _BED["chromStart"].to_numpy()[:, None] + np.array([2, 20, 30])
+    rows = coords.tolist()
+    rows[1], rows[4][1] = None, None
+    ds = _open3(written, src[1]).with_region_columns(
+        full=pl.Series(coords),
+        nulls=pl.Series(rows, dtype=pl.Array(pl.Int64, 3)),
+        empty=pl.Series([None] * _BED.height, dtype=pl.Array(pl.Int64, 3)),
+    )
+    assert all(isinstance(ds.regions[c].dtype, pl.Array) for c in ("full", "nulls"))
+
+    want = ds.with_landmarks(coords)[:, :][1]
+    assert all((want[..., k] >= 0).any() for k in range(3))
+    np.testing.assert_array_equal(ds.with_landmarks("full")[:, :][1], want)
+
+    want[1], want[4, ..., 1] = -1, -1
+    np.testing.assert_array_equal(ds.with_landmarks("nulls")[:, :][1], want)
+
+    # K is the array's width, even with every row null.
+    empty = ds.with_landmarks("empty")[:, :][1]
+    assert empty.shape == want.shape and (empty == -1).all()
+
+
+@pytest.mark.parametrize(
+    "dtype, hidden",
+    [(np.int32, None), (np.int64, 2**40), (np.uint64, 2**63)],
+)
+def test_masked_array(written, src, dtype, hidden):
+    """Masked entries give -1, whatever data they hide."""
+    ds = _open3(written, src[1])
+    coords = _BED["chromStart"].to_numpy()[:, None] + np.array([2, 20])
+    mask = np.zeros(coords.shape, bool)
+    mask[0, 0] = mask[3, 1] = mask[5] = True
+    data = coords.astype(dtype)
+    if hidden is not None:
+        data[mask] = hidden
+    before = data.copy()
+    masked = np.ma.array(data, mask=mask)
+
+    want = ds.with_landmarks(coords)[:, :][1]
+    assert (want[0, ..., 0] >= 0).any() and (want[5] >= 0).any()
+    want[np.broadcast_to(mask[:, None, None, :], want.shape)] = -1
+    np.testing.assert_array_equal(ds.with_landmarks(masked)[:, :][1], want)
+    # So do masked rows in a list.
+    np.testing.assert_array_equal(ds.with_landmarks(list(masked))[:, :][1], want)
+    np.testing.assert_array_equal(masked.data, before)
+
+
 def test_index_shapes(written, src):
     ds = _with_sites(_open3(written, src[1]))
     K = _COORDS.shape[1]
@@ -330,6 +379,8 @@ def test_empty_rows(written, src, dtype, deferred):
         ("floats", "integer"),
         ("float_lists", "integer"),
         ("chrom", "integer"),
+        ("float_arrays", "integer"),
+        ("nested_arrays", "integer"),
         ("too_big", "int32"),
         ("absent", "absent"),
         (np.zeros((_BED.height, 1)), "integer"),
@@ -345,6 +396,8 @@ def test_bad_values_raise(written, src, landmarks, match):
         floats=pl.lit(1.0),
         float_lists=pl.Series([[1.0]] * _BED.height),
         too_big=pl.lit(2**31),
+        float_arrays=pl.Series(np.ones((_BED.height, 2))),
+        nested_arrays=pl.Series(np.ones((_BED.height, 2, 2), np.int64)),
     )
     with pytest.raises(ValueError, match=match):
         ds.with_landmarks(landmarks)

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, NoReturn, TypeVar, over
 import numpy as np
 import polars as pl
 from loguru import logger
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 from seqpro.rag import Ragged
 from typing_extensions import Self, assert_never
 
@@ -1180,7 +1180,7 @@ class Dataset:
         )
         return replace(self, _tracks=new_tracks, _recon=new_recon)
 
-    def with_landmarks(self, landmarks: str | NDArray[np.integer] | None) -> "Dataset":
+    def with_landmarks(self, landmarks: str | ArrayLike | None) -> Self:
         """Also return where genomic coordinates ("landmarks") fall in each haplotype.
 
         An upstream indel moves a base differently in each haplotype. With landmarks
@@ -1204,13 +1204,15 @@ class Dataset:
             landmarks: The landmarks of each region, as 0-based coordinates on the
                 region's contig (like ``chromStart``), one of:
 
-                - The name of an integer or list-of-integer column of
-                  :attr:`regions`. It covers every region, even on a subset. ``K`` is
-                  the longest row over the whole dataset, so it is the same for every
-                  batch; shorter rows and nulls give ``-1``.
-                - An ``(n_regions, K)`` integer array whose rows are in the order of
+                - The name of an integer, list-of-integer or array-of-integer column
+                  of :attr:`regions`. It covers every region, even on a subset. ``K``
+                  is the longest row over the whole dataset (the width of an array
+                  column), so it is the same for every batch; shorter rows and nulls
+                  give ``-1``.
+                - An ``(n_regions, K)`` integer array, or anything NumPy reads as one
+                  (such as a list of lists), whose rows are in the order of
                   :attr:`regions`. On a subset it covers only the subset's regions;
-                  the others get ``-1``.
+                  the others get ``-1``. Masked entries of a masked array give ``-1``.
                 - ``None`` to stop returning positions.
 
                 The order within a row is kept, and duplicates are allowed. The values
@@ -1238,7 +1240,7 @@ class Dataset:
                 )
             by_input = landmark_matrix(self._full_bed[landmarks])
         else:
-            rows = landmark_matrix(np.asarray(landmarks))
+            rows = landmark_matrix(np.ma.asarray(landmarks))
             if len(rows) != self.n_regions:
                 raise ValueError(
                     f"A landmark array must have shape (n_regions, K) with n_regions ="

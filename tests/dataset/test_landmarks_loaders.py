@@ -33,11 +33,28 @@ _PLOIDY = 2
 # Enough landmarks that ``pos`` alone outgrows a shared-memory slot's fixed slack,
 # so a slot sized without it overflows.
 _MANY = 512
+# Not in on-disk (sorted) order, so the two region orders differ.
+_SHUFFLED_BED = _BED[np.random.default_rng(0).permutation(_BED.height)]
 
 
-def _coords(K: int) -> np.ndarray:
+@pytest.fixture(scope="module")
+def written_shuffled(stores, written_tracks, tmp_path_factory) -> Path:
+    """``_SHUFFLED_BED`` written from SVAR3 with ``written_tracks``' BigWigs."""
+    bws = {s: str(written_tracks[1].parent / f"{s}.bw") for s in ("S0", "S1", "S2")}
+    path = tmp_path_factory.mktemp("landmarks_shuffled") / "svar3.gvl"
+    gvl.write(
+        path,
+        _SHUFFLED_BED,
+        variants=stores[1],
+        tracks=gvl.BigWigs("bw", bws),
+        max_jitter=_parity._MAX_JITTER,
+    )
+    return path
+
+
+def _coords(K: int, bed=_BED) -> np.ndarray:
     """``(R, K)`` coordinates from 2 bp into each region onwards."""
-    return _BED["chromStart"].to_numpy()[:, None] + 2 + np.arange(K)
+    return bed["chromStart"].to_numpy()[:, None] + 2 + np.arange(K)
 
 
 def _open(path, ref):
@@ -115,10 +132,10 @@ def test_return_indices_order(written, src):
 
 
 def _check_subset(path: str, ref: str, tracks: bool):
-    ds = _open(path, ref)
-    if tracks:
-        ds = ds.with_tracks("bw")
-    ds = ds.with_landmarks(_coords(_MANY)).subset_to(
+    ds = _open(path, ref).with_tracks("bw" if tracks else False)
+    on_disk = ds._idxer.full_region_idxs
+    assert not np.array_equal(on_disk, np.arange(ds.n_regions)), "BED is sorted"
+    ds = ds.with_landmarks(_coords(_MANY, _SHUFFLED_BED)).subset_to(
         regions=[5, 0, 9], samples=["S2", "S0"]
     )
     # Ragged haplotypes (and tracks) next to the dense positions.
@@ -135,9 +152,8 @@ def _check_subset(path: str, ref: str, tracks: bool):
 
 
 @pytest.mark.parametrize("tracks", [False, True])
-def test_subset_double_buffered(written, written_tracks, src, tracks):
-    path = (written_tracks if tracks else written)[1]
-    _run(_check_subset, str(path), str(src[1]), tracks)
+def test_subset_double_buffered(written_shuffled, src, tracks):
+    _run(_check_subset, str(written_shuffled), str(src[1]), tracks)
 
 
 def test_spawned_worker(written, src):
