@@ -40,6 +40,7 @@ if "PYTEST_XDIST_WORKER" in os.environ:
         os.environ.setdefault(_var, _cap)
 
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -449,16 +450,29 @@ def issue_153_vcf(data_dir: Path) -> Path:
 # --- raw variant source subdirectories --------------------------------------
 
 
-@pytest.fixture(scope="session")
-def vcf_dir(data_dir: Path) -> Path:
-    """Directory containing filtered VCF files used as variant sources."""
-    return data_dir / "vcf"
+def _private_copy(src: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Copy a variant-source directory for this pytest process, without indexes.
+
+    genoray writes its ``.gvi`` index next to the source. With one shared
+    directory, an xdist worker can read an index another worker is rewriting
+    (issue #489). Each worker has its own temp root, so its copy is private.
+    """
+    dst = tmp_path_factory.mktemp("variant_source") / src.name
+    # copytree keeps mtimes, which the .csi freshness check needs.
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("*.gvi*"))
+    return dst
 
 
 @pytest.fixture(scope="session")
-def pgen_dir(data_dir: Path) -> Path:
-    """Directory containing filtered PGEN files used as variant sources."""
-    return data_dir / "pgen"
+def vcf_dir(data_dir: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """This worker's own copy of the filtered VCF files used as variant sources."""
+    return _private_copy(data_dir / "vcf", tmp_path_factory)
+
+
+@pytest.fixture(scope="session")
+def pgen_dir(data_dir: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """This worker's own copy of the filtered PGEN files used as variant sources."""
+    return _private_copy(data_dir / "pgen", tmp_path_factory)
 
 
 @pytest.fixture(scope="session")
