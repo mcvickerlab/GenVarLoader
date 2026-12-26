@@ -178,13 +178,7 @@ loader = pairs.to_dataloader(
 
 `shuffle=True` draws a new order of the pairs on every `iter(loader)`, in every mode. A `sampler` yields positions in the pairs. The buffered modes compute output sizes for the listed pairs only, never for the grid.
 
-In the buffered modes, `buffer_bytes` (2 GiB by default) limits the size of a chunk's output, not peak memory. For a `PairDataset` and a plain `Dataset` alike, `.svar3` haplotypes of a chunk that spans several contigs need much more memory while they are assembled, and are slower to read. If you shuffle regions from several contigs, use a smaller buffer, such as 64 MiB:
-
-```python
-loader = pairs.to_dataloader(
-    batch_size=64, shuffle=True, mode="buffered", buffer_bytes=64 * 2**20
-)
-```
+In the buffered modes, `buffer_bytes` (2 GiB by default) limits the size of a chunk's output, not total peak memory during reconstruction. Multi-contig `.svar3` haplotype reads write directly to the output buffer and use ~1.1x the chunk's output size, matching single-contig reads.
 
 ### Pairs or the full grid?
 

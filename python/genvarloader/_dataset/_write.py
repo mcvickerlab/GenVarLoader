@@ -747,12 +747,69 @@ def get_splice_bed(
     return sp.bed.sort(df)
 
 
+_INT32_MIN = -(2**31)
+_INT32_MAX = 2**31 - 1
+
+
+def _validate_bed_coords(bed: pl.DataFrame) -> None:
+    """Validate ``chromStart`` and ``chromEnd`` coordinates of a BED DataFrame.
+
+    Rejects non-numeric, null, non-finite, fractional, out-of-int32-range, and
+    inverted (``chromEnd < chromStart``) coordinates with a ``ValueError``
+    naming the column and the first offending row (in input order). Whole-number
+    floats and zero-length regions (``chromEnd == chromStart``) are accepted.
+    """
+    for col in ("chromStart", "chromEnd"):
+        s = bed[col]
+        if not s.dtype.is_numeric():
+            raise ValueError(f"Column '{col}' must have integers (got {s.dtype}).")
+        if s.null_count():
+            idx = int(s.is_null().arg_true()[0])
+            raise ValueError(f"Column '{col}' contains null at row {idx}.")
+        if s.dtype.is_float():
+            bad_finite = ~s.is_finite()
+            if bad_finite.any():
+                idx = int(bad_finite.arg_true()[0])
+                raise ValueError(
+                    f"Column '{col}' must have integers, got non-finite {s[idx]!r} at row {idx}."
+                )
+            bad_frac = s != s.floor()
+            if bad_frac.any():
+                idx = int(bad_frac.arg_true()[0])
+                raise ValueError(
+                    f"Column '{col}' must have integers, got fractional {s[idx]!r} at row {idx}."
+                )
+            s64 = s.cast(pl.Float64)
+            bad_range = (s64 < _INT32_MIN) | (s64 > _INT32_MAX)
+        elif s.dtype.is_unsigned_integer():
+            bad_range = s > _INT32_MAX
+        else:
+            bad_range = (s < _INT32_MIN) | (s > _INT32_MAX)
+        if bad_range.any():
+            idx = int(bad_range.arg_true()[0])
+            raise ValueError(
+                f"Column '{col}' must fit in int32 [{_INT32_MIN}, {_INT32_MAX}], "
+                f"got {s[idx]!r} at row {idx}."
+            )
+    bad_order = bed["chromEnd"].cast(pl.Int32) < bed["chromStart"].cast(pl.Int32)
+    if bad_order.any():
+        idx = int(bad_order.arg_true()[0])
+        chrom = bed["chrom"][idx]
+        start = bed["chromStart"][idx]
+        end = bed["chromEnd"][idx]
+        raise ValueError(
+            f"'chromEnd' ({end}) < 'chromStart' ({start}) at row {idx} ({chrom})."
+        )
+
+
 def _prep_bed(
     bed: pl.DataFrame,
     max_jitter: int | None = None,
 ) -> tuple[pl.DataFrame, list[str], NDArray[np.intp]]:
     if bed.height == 0:
         raise ValueError("No regions found in the BED file.")
+
+    _validate_bed_coords(bed)
 
     with pl.StringCache():
         if "strand" not in bed:

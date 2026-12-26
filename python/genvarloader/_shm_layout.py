@@ -71,6 +71,8 @@ class SlotOverflowError(ValueError):
 
 HEADER_RESERVED = 4096
 
+_NONE_DIM = 2**64 - 1
+
 _PREAMBLE = struct.Struct("<QQB")  # n_instances, payload_bytes, n_arrays
 
 
@@ -147,7 +149,7 @@ def _write_ragged(buf: memoryview, a, cursor: int) -> tuple[dict, int]:
     return {
         "kind": 1,
         "dtype_str": _dtype_to_bytes(data_arr.dtype),
-        "shape": [data_arr.size],  # flat length in header; offsets carry grouping info
+        "shape": [_NONE_DIM if d is None else int(d) for d in a.shape],
         "data_offset": data_off,
         "data_nbytes": data_arr.nbytes,
         "offsets_offset": off_off,
@@ -674,7 +676,7 @@ def _read_ragged(buf: memoryview, d: dict, copy: bool = True):
     from seqpro.rag import Ragged
 
     dtype = _dtype_from_bytes(d["dtype_str"])
-    n_items = d["shape"][0]
+    n_items = d["data_nbytes"] // dtype.itemsize
     data = np.frombuffer(buf, dtype=dtype, count=n_items, offset=d["data_offset"])
     n_offsets = d["offsets_nbytes"] // 8
     offsets = np.frombuffer(
@@ -683,8 +685,8 @@ def _read_ragged(buf: memoryview, d: dict, copy: bool = True):
     if copy:
         data = data.copy()
         offsets = offsets.copy()
-    n_groups = len(offsets) - 1
-    return Ragged.from_offsets(data, (n_groups, None), offsets)
+    shape = tuple(None if dim == _NONE_DIM else dim for dim in d["shape"])
+    return Ragged.from_offsets(data, shape, offsets)
 
 
 def _read_rag_variants(buf: memoryview, d: dict, copy: bool = True):
@@ -1013,7 +1015,7 @@ def _read_flat_ragged(buf: memoryview, d: dict, copy: bool = True):
     from ._flat import _Flat
 
     dtype = _dtype_from_bytes(d["dtype_str"])
-    n_items = d["shape"][0]
+    n_items = d["data_nbytes"] // dtype.itemsize
     data = np.frombuffer(buf, dtype=dtype, count=n_items, offset=d["data_offset"])
     n_offsets = d["offsets_nbytes"] // 8
     offsets = np.frombuffer(
@@ -1022,8 +1024,8 @@ def _read_flat_ragged(buf: memoryview, d: dict, copy: bool = True):
     if copy:
         data = data.copy()
         offsets = offsets.copy()
-    n_groups = len(offsets) - 1
-    return _Flat(data, offsets, (n_groups, None))
+    shape = tuple(None if dim == _NONE_DIM else dim for dim in d["shape"])
+    return _Flat(data, offsets, shape)
 
 
 def _read_flat_variants(buf: memoryview, d: dict, copy: bool = True):

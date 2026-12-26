@@ -14,7 +14,7 @@ use rayon::prelude::*;
 
 use genoray_core::svar3::reader::ContigReader3;
 
-use super::reconstruct::{query_cells, ReconError};
+use super::reconstruct::{carve_row_chunks, query_cells, ReconError};
 use crate::tracks::shift_and_realign_track_core;
 
 /// Realign one track for every `(query, hap)` cell into `out`, laid out by
@@ -47,6 +47,8 @@ pub fn realign_tracks(
     track_offsets: ArrayView1<i64>,
     out: &mut [f32],
     out_offsets: ArrayView1<i64>,
+    out_rows: Option<ArrayView1<i64>>,
+    to_rc: Option<ArrayView1<bool>>,
     params: ArrayView1<f64>,
     strategy_id: i64,
     base_seed: u64,
@@ -59,15 +61,7 @@ pub fn realign_tracks(
     let calls =
         query_cells(reader, windows, haps, &[]).map_err(|e| ReconError::Read(e.to_string()))?;
 
-    // `out_offsets` is gap-free and non-decreasing: carve one disjoint slice per row.
-    let mut chunks: Vec<(usize, &mut [f32])> = Vec::with_capacity(n_work);
-    let mut rest = &mut out[..];
-    for k in 0..n_work {
-        let len = (out_offsets[k + 1] - out_offsets[k]) as usize;
-        let (head, tail) = rest.split_at_mut(len);
-        chunks.push((k, head));
-        rest = tail;
-    }
+    let chunks = carve_row_chunks(out, out_offsets, out_rows, n_work)?;
 
     let do_work = |k: usize, out_chunk: &mut [f32]| {
         let q = k / ploidy;
@@ -81,7 +75,7 @@ pub fn realign_tracks(
         let (lo, n_kept) = calls.spans[k];
         let pos = &calls.pos[lo..lo + n_kept];
         let ilen = &calls.ilen[lo..lo + n_kept];
-        let mut row = ArrayViewMut1::from(out_chunk);
+        let mut row = ArrayViewMut1::from(&mut *out_chunk);
         shift_and_realign_track_core(
             n_kept,
             |v| (pos[v] as i64, ilen[v] as i64),
@@ -96,6 +90,9 @@ pub fn realign_tracks(
             q_seed,
             hap as u64,
         );
+        if to_rc.is_some_and(|rc| rc[k]) {
+            out_chunk.reverse();
+        }
     };
 
     if parallel {
@@ -134,6 +131,8 @@ mod tests {
             track_offsets.view(),
             &mut out,
             out_offsets.view(),
+            None,
+            None,
             params.view(),
             0,
             0,
@@ -191,6 +190,8 @@ mod tests {
                 track_offsets.view(),
                 &mut out,
                 out_offsets.view(),
+                None,
+                None,
                 params.view(),
                 0,
                 0,
@@ -201,5 +202,41 @@ mod tests {
             .unwrap();
             assert_eq!(out, tracks, "parallel={parallel}");
         }
+    }
+
+    #[test]
+    fn realign_tracks_selected_rows_and_rc() {
+        let tracks = [1.0f32, 2.0, 3.0, 10.0, 20.0];
+        let regions = array![[0i32, 0, 3], [0, 0, 2]];
+        let windows = array![[0i32, 3, 3], [0, 2, 2]];
+        let haps = array![[0u32], [0]];
+        let shifts = array![[0i32], [0]];
+        let track_offsets = array![0i64, 3, 5];
+        let out_offsets = array![0i64, 3, 5, 7]; // row 1 belongs to another group
+        let out_rows = array![0i64, 2];
+        let to_rc = array![true, false];
+        let params = array![0.0f64];
+        let mut out = vec![-1.0f32; 7];
+        realign_tracks(
+            None,
+            regions.view(),
+            windows.view(),
+            haps.view(),
+            shifts.view(),
+            &tracks,
+            track_offsets.view(),
+            &mut out,
+            out_offsets.view(),
+            Some(out_rows.view()),
+            Some(to_rc.view()),
+            params.view(),
+            0,
+            0,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out, vec![3.0, 2.0, 1.0, -1.0, -1.0, 10.0, 20.0]);
     }
 }

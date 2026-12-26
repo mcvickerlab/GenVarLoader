@@ -275,6 +275,152 @@ pub(crate) fn query_cells(
     })
 }
 
+/// Carve disjoint mutable row slices from `out` using `out_offsets`.
+///
+/// When `out_rows` is `None`, `out_offsets` has length `n_work + 1` and local
+/// cell `k` gets `out[out_offsets[k]..out_offsets[k + 1]]`.
+///
+/// When `out_rows` is `Some(rows)` (length `n_work`), local cell `k` gets
+/// `out[out_offsets[rows[k]]..out_offsets[rows[k] + 1]]`, leaving rows of
+/// other contig groups untouched.
+pub(crate) fn carve_row_chunks<'a, T>(
+    out: &'a mut [T],
+    out_offsets: ArrayView1<i64>,
+    out_rows: Option<ArrayView1<i64>>,
+    n_work: usize,
+) -> Result<Vec<(usize, &'a mut [T])>, ReconError> {
+    if out_offsets.is_empty() || out_offsets[0] != 0 {
+        return Err(ReconError::Plan(
+            "out_offsets must be non-empty and start at 0".into(),
+        ));
+    }
+    let n_total = out_offsets.len() - 1;
+    if out_offsets[n_total] as usize != out.len() {
+        return Err(ReconError::Plan(format!(
+            "out_offsets[-1] = {} != out.len() = {}",
+            out_offsets[n_total],
+            out.len()
+        )));
+    }
+    if out_offsets.windows(2).into_iter().any(|w| w[1] < w[0]) {
+        return Err(ReconError::Plan(
+            "out_offsets must be non-decreasing".into(),
+        ));
+    }
+    let mut chunks: Vec<(usize, &'a mut [T])> = Vec::with_capacity(n_work);
+    let mut rest = &mut out[..];
+    match out_rows {
+        None => {
+            if n_total != n_work {
+                return Err(ReconError::Plan(format!(
+                    "out_offsets must be ({n_work} + 1,), got ({},)",
+                    out_offsets.len()
+                )));
+            }
+            for k in 0..n_work {
+                let len = (out_offsets[k + 1] - out_offsets[k]) as usize;
+                let (head, tail) = rest.split_at_mut(len);
+                chunks.push((k, head));
+                rest = tail;
+            }
+        }
+        Some(rows) => {
+            if rows.len() != n_work {
+                return Err(ReconError::Plan(format!(
+                    "out_rows must be ({n_work},), got ({},)",
+                    rows.len()
+                )));
+            }
+            for (k, &r) in rows.iter().enumerate() {
+                if r < 0 || (r as usize) >= n_total {
+                    return Err(ReconError::Plan(format!(
+                        "out_rows[{k}] = {r} out of range 0..{n_total}"
+                    )));
+                }
+            }
+            let strictly_increasing = rows.windows(2).into_iter().all(|w| w[1] > w[0]);
+            let mut at = 0usize;
+            if strictly_increasing {
+                for (k, &r) in rows.iter().enumerate() {
+                    let r = r as usize;
+                    let (s, e) = (out_offsets[r] as usize, out_offsets[r + 1] as usize);
+                    let (_, tail) = rest.split_at_mut(s - at);
+                    let (head, tail) = tail.split_at_mut(e - s);
+                    chunks.push((k, head));
+                    rest = tail;
+                    at = e;
+                }
+            } else {
+                let mut dests: Vec<(usize, usize)> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &r)| (r as usize, k))
+                    .collect();
+                dests.sort_unstable();
+                if dests.windows(2).any(|w| w[0].0 == w[1].0) {
+                    return Err(ReconError::Plan(
+                        "out_rows must not contain duplicate row indices".into(),
+                    ));
+                }
+                for (r, k) in dests {
+                    let (s, e) = (out_offsets[r] as usize, out_offsets[r + 1] as usize);
+                    let (_, tail) = rest.split_at_mut(s - at);
+                    let (head, tail) = tail.split_at_mut(e - s);
+                    chunks.push((k, head));
+                    rest = tail;
+                    at = e;
+                }
+            }
+        }
+    }
+    Ok(chunks)
+}
+
+/// Reconstruct every `(query, hap)` haplotype directly into `out`, laid out by
+/// `out_offsets` and optional `out_rows`.
+///
+/// When `out_rows` is `Some(rows)`, local cell `k = q * P + p` is written to
+/// global row `rows[k]` (`out[out_offsets[rows[k]]..out_offsets[rows[k] + 1]]`),
+/// leaving other contig groups' bytes untouched. When `to_rc` is `Some`, marked
+/// rows are reverse-complemented in place right after reconstruction (in the
+/// same parallel task).
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_haplotypes_into(
+    reader: Option<&ContigReader3>,
+    regions: ArrayView2<i32>,
+    windows: ArrayView2<i32>,
+    haps: ArrayView2<u32>,
+    shifts: ArrayView2<i32>,
+    out: &mut [u8],
+    out_offsets: ArrayView1<i64>,
+    out_rows: Option<ArrayView1<i64>>,
+    to_rc: Option<ArrayView1<bool>>,
+    ref_: ArrayView1<u8>,
+    ref_offsets: ArrayView1<i64>,
+    pad_char: u8,
+    parallel: bool,
+    filter_exonic: bool,
+    landmarks: Option<(ArrayView2<i32>, &mut [i32])>,
+) -> Result<(), ReconError> {
+    let n_work = haps.len();
+    let chunks = carve_row_chunks(out, out_offsets, out_rows, n_work)?;
+    reconstruct_cells_into(
+        reader,
+        regions,
+        windows,
+        haps,
+        shifts,
+        ref_,
+        ref_offsets,
+        pad_char,
+        parallel,
+        filter_exonic,
+        chunks,
+        to_rc,
+        landmarks,
+    )
+}
+
 /// Reconstruct every `(query, hap)` haplotype into a flat buffer laid out by
 /// `out_offsets` (`n * P + 1`, row `k = q * P + p`).
 ///
@@ -310,27 +456,21 @@ pub fn reconstruct_haplotypes(
     let n_work = haps.len();
     let total = out_offsets[n_work] as usize;
     let mut out = vec![0u8; total];
-    // `out_offsets` is gap-free and non-decreasing: carve one disjoint slice per row.
-    let mut chunks: Vec<(usize, &mut [u8])> = Vec::with_capacity(n_work);
-    let mut rest = &mut out[..];
-    for k in 0..n_work {
-        let len = (out_offsets[k + 1] - out_offsets[k]) as usize;
-        let (head, tail) = rest.split_at_mut(len);
-        chunks.push((k, head));
-        rest = tail;
-    }
-    reconstruct_cells_into(
+    reconstruct_haplotypes_into(
         reader,
         regions,
         windows,
         haps,
         shifts,
+        &mut out,
+        out_offsets,
+        None,
+        None,
         ref_,
         ref_offsets,
         pad_char,
         parallel,
         filter_exonic,
-        chunks,
         landmarks,
     )?;
     Ok(out)
@@ -437,6 +577,7 @@ pub fn reconstruct_haplotypes_spliced(
         filter_exonic,
         chunks,
         None,
+        None,
     )?;
     // RC per exon element, in place (matches `rc_flat_rows_inplace` in SVAR1's
     // fused spliced entry, restricted to this group's rows).
@@ -462,6 +603,7 @@ fn reconstruct_cells_into(
     parallel: bool,
     filter_exonic: bool,
     chunks: Vec<(usize, &mut [u8])>,
+    to_rc: Option<ArrayView1<bool>>,
     landmarks: Option<(ArrayView2<i32>, &mut [i32])>,
 ) -> Result<(), ReconError> {
     let ploidy = haps.ncols();
@@ -489,7 +631,7 @@ fn reconstruct_cells_into(
             .map(|(kp, ko)| ArrayView1::from(&kp[ko[k] as usize..ko[k + 1] as usize]));
         let length = out_chunk.len() as i64;
         let sink = ByteSink::new(
-            ArrayViewMut1::from(out_chunk),
+            ArrayViewMut1::from(&mut *out_chunk),
             ArrayView1::from(contig_ref),
             pad_char,
             None,
@@ -506,6 +648,9 @@ fn reconstruct_cells_into(
             keep_k,
             s,
         ));
+        if to_rc.is_some_and(|rc| rc[k]) {
+            crate::reverse::rc_row(out_chunk);
+        }
     };
 
     if parallel {
@@ -636,5 +781,71 @@ mod tests {
         assert_eq!(clip_region(-5, 10), (0, 10));
         assert_eq!(clip_region(-5, -1), (0, 0));
         assert_eq!(clip_region(3, 10), (3, 10));
+    }
+
+    #[test]
+    fn reconstruct_into_writes_selected_rows_with_rc_and_landmarks() {
+        use ndarray::{array, Array1};
+        let ref_: Array1<u8> = Array1::from(b"ACGTACGTAC".to_vec());
+        let ref_offsets = array![0i64, 10];
+        let regions = array![[0i32, 0, 3], [0, 5, 8]];
+        let windows = array![[0i32, 3, 3], [5, 8, 8]];
+        let haps = array![[0u32], [0]];
+        let shifts = array![[0i32], [0]];
+        let off = array![0i64, 3, 7, 10]; // row 1 (len 4) belongs to another group
+        let to_rc = array![true, false];
+        let lm = array![[1i32], [6]];
+
+        // Strictly increasing out_rows (fast path) and unsorted out_rows (slow path).
+        for (rows, expected) in [
+            (array![0i64, 2], b"CGTxxxxCGT".as_slice()),
+            (array![2i64, 0], b"CGTxxxxCGT".as_slice()),
+        ] {
+            let mut out = vec![b'x'; 10];
+            let mut lm_pos = vec![-1i32; 2];
+            reconstruct_haplotypes_into(
+                None,
+                regions.view(),
+                windows.view(),
+                haps.view(),
+                shifts.view(),
+                &mut out,
+                off.view(),
+                Some(rows.view()),
+                Some(to_rc.view()),
+                ref_.view(),
+                ref_offsets.view(),
+                b'N',
+                false,
+                false,
+                Some((lm.view(), &mut lm_pos)),
+            )
+            .unwrap();
+            assert_eq!(&out, expected);
+            // Landmarks are recorded in forward coordinates (before RC).
+            assert_eq!(lm_pos, vec![1, 1]);
+        }
+
+        // Duplicate row index is rejected.
+        let mut out = vec![b'x'; 10];
+        let dup = array![0i64, 0];
+        let err = reconstruct_haplotypes_into(
+            None,
+            regions.view(),
+            windows.view(),
+            haps.view(),
+            shifts.view(),
+            &mut out,
+            off.view(),
+            Some(dup.view()),
+            None,
+            ref_.view(),
+            ref_offsets.view(),
+            b'N',
+            false,
+            false,
+            None,
+        );
+        assert!(matches!(err, Err(ReconError::Plan(_))));
     }
 }

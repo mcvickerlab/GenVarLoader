@@ -464,6 +464,10 @@ def _with(row: int, **values) -> pl.DataFrame:
         ),
         (_table().with_columns(pl.col("chromEnd").cast(pl.String)), "'chromEnd'.*int"),
         (_with(3, chromEnd=-1), "'chromEnd'.*'chromStart'.*row 3"),
+        (_with(3, chromStart=2**31, chromEnd=2**31 + 10), "'chromStart'.*int32.*row 3"),
+        (_with(3, chromEnd=2**31), "'chromEnd'.*int32.*row 3"),
+        (_with(3, chromStart=-(2**31) - 1), "'chromStart'.*int32.*row 3"),
+        (_with(3, chromEnd=float(2**31)), "'chromEnd'.*int32.*row 3"),
     ],
 )
 def test_bad_tables_raise(stores, src, table, match):

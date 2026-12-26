@@ -14,6 +14,7 @@ from .._table import Table
 from ._impl import Dataset
 from ._landmarks import landmark_matrix
 from ._reference import Reference
+from ._write import _validate_bed_coords
 
 if TYPE_CHECKING:
     import genoray
@@ -50,29 +51,16 @@ def _region_keys(table: pl.DataFrame) -> pl.DataFrame:
         ``chrom`` and any ``strand`` as strings, and the coordinates as Int64.
 
     Raises:
-        ValueError: A coordinate is not an integer, a region ends before it starts,
-            or a strand is not one of "+", "-" and ".".
+        ValueError: A coordinate is not an integer or does not fit in int32,
+            a region ends before it starts, or a strand is not one of "+", "-"
+            and ".".
     """
-    keys = {"chrom": table["chrom"].cast(pl.String)}
-    for column in ("chromStart", "chromEnd"):
-        values = table[column]
-        if values.dtype.is_numeric():
-            # Null if it does not fit. Whole floats pass, as in Dataset.from_svar3.
-            keys[column] = values.cast(pl.Int64, strict=False)
-            valid = keys[column].is_not_null().all() and (keys[column] == values).all()
-        else:
-            valid = False
-        if not valid:
-            raise ValueError(
-                f"Column {column!r} of the pair table must have integers"
-                f" (its type is {values.dtype})."
-            )
-    backwards = keys["chromEnd"] < keys["chromStart"]
-    if backwards.any():
-        raise ValueError(
-            "The pair table has 'chromEnd' less than 'chromStart', first in row"
-            f" {backwards.arg_max()}."
-        )
+    _validate_bed_coords(table)
+    keys = {
+        "chrom": table["chrom"].cast(pl.String),
+        "chromStart": table["chromStart"].cast(pl.Int64),
+        "chromEnd": table["chromEnd"].cast(pl.Int64),
+    }
     if "strand" in table.columns:
         keys["strand"] = table["strand"].cast(pl.String)
         unknown = set(keys["strand"].unique()) - {"+", "-", "."}

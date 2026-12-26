@@ -443,3 +443,70 @@ def _check_spawned_worker(ctx, path, ref):
 
 def test_spawned_worker(written_tracks, src):
     _run(_check_spawned_worker, "spawn", written_tracks[1], src[1])
+
+
+@pytest.fixture(scope="module")
+def two_track_pairs_path(stores, tmp_path_factory) -> Path:
+    """Written SVAR3 dataset with 2 tracks for PairDataset ragged track shape tests (#491)."""
+    d = tmp_path_factory.mktemp("pair_two_tracks")
+    t1 = _BED.select(
+        "chrom", "chromStart", "chromEnd", pl.lit(1.0, pl.Float32).alias("score")
+    )
+    t2 = _BED.select(
+        "chrom", "chromStart", "chromEnd", pl.lit(2.0, pl.Float32).alias("score")
+    )
+    out = d / "two_tracks.gvl"
+    gvl.write(out, _BED, variants=stores[1], annot_tracks={"t1": t1, "t2": t2})
+    return out
+
+
+def _check_ragged_track_shapes(mode, path, ref, output_format, seq_kind, tracks_csv):
+    tracks = tracks_csv.split(",")
+    ds = (
+        gvl.Dataset.open(path, reference=ref)
+        .with_seqs(seq_kind)
+        .with_tracks(tracks)
+        .with_output_format(output_format)
+        .with_settings(deterministic=True)
+    )
+    r = np.arange(_BED.height, dtype=np.intp)
+    s = np.arange(_BED.height, dtype=np.intp) % 3
+    pairs = gvl.PairDataset(ds, r, s)
+    batch_size = 4
+    expected = list(
+        pairs.to_dataloader(batch_size=batch_size, shuffle=False, drop_last=True)
+    )
+    actual = list(
+        pairs.to_dataloader(
+            batch_size=batch_size,
+            shuffle=False,
+            drop_last=True,
+            mode=mode,
+            buffer_bytes=4 * 1024 * 1024,
+        )
+    )
+    assert len(actual) == len(expected) > 0
+    for (s_exp, t_exp), (s_act, t_act) in zip(expected, actual):
+        assert s_act.shape == s_exp.shape
+        assert t_act.shape == t_exp.shape
+        np.testing.assert_array_equal(t_act.data, t_exp.data)
+        np.testing.assert_array_equal(t_act.offsets, t_exp.offsets)
+
+
+@pytest.mark.parametrize("mode", _MODES)
+@pytest.mark.parametrize("output_format", ["ragged", "flat"])
+@pytest.mark.parametrize("seq_kind", ["haplotypes", "reference"])
+@pytest.mark.parametrize("tracks", ["t1", "t1,t2"])
+def test_pair_ragged_track_shapes_all_modes(
+    two_track_pairs_path, src, mode, output_format, seq_kind, tracks
+):
+    """Regression #491: PairDataset preserves ragged/flat track axis across all loader modes."""
+    _run(
+        _check_ragged_track_shapes,
+        mode,
+        two_track_pairs_path,
+        src[1],
+        output_format,
+        seq_kind,
+        tracks,
+    )
