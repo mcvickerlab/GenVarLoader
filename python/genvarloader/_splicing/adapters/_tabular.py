@@ -1,0 +1,807 @@
+from __future__ import annotations
+
+import gzip
+import math
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import polars as pl
+from numpy.typing import NDArray
+
+from .._ir import (
+    REQUIRED_DELTA_COLUMNS,
+    JunctionEdges,
+    ScoreScale,
+    SiteAnchor,
+    SiteSignals,
+    SpliceMetadata,
+    SplicePrediction,
+    VariantDeltas,
+    normalize_site_positions,
+)
+from .._protocols import SplicePredictionSource
+
+_SPLICEAI_EVENTS: tuple[tuple[str, int, int, float], ...] = (
+    # (event_type, ds_idx, dp_idx, sign) in allele|symbol|DS_AG|DS_AL|DS_DG|DS_DL|DP_AG|DP_AL|DP_DG|DP_DL
+    ("acceptor_gain", 2, 6, 1.0),
+    ("acceptor_loss", 3, 7, -1.0),
+    ("donor_gain", 4, 8, 1.0),
+    ("donor_loss", 5, 9, -1.0),
+)
+
+_SITE_SIGNAL_COLUMNS: tuple[str, ...] = (
+    "donor",
+    "acceptor",
+    "splice_any",
+    "donor_usage",
+    "acceptor_usage",
+    "intron_retention",
+)
+
+_SPLICEAI2_SITE_RE = re.compile(r"^(donor|acceptor)_(gain|loss)_delta_score_(\d+)$")
+_SPLICEAI2_JXN_RE = re.compile(r"^jxn_(gain|loss)_delta_score_(\d+)$")
+
+
+def _parse_optional_float(raw: str | float | int | None) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return None if math.isnan(val) else val
+    text = raw.strip()
+    if not text or text == ".":
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return None if math.isnan(val) else val
+
+
+def _parse_optional_int(raw: str | float | int | None) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return None if math.isnan(raw) else int(raw)
+    text = raw.strip()
+    if not text or text == ".":
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            fval = float(text)
+        except ValueError:
+            return None
+        return None if math.isnan(fval) else int(fval)
+
+
+def _open_text(path: Path):
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt")
+    return path.open("rt")
+
+
+def _extract_info_value(info: str, key: str) -> str | None:
+    prefix = f"{key}="
+    for field in info.split(";"):
+        if field.startswith(prefix):
+            return field[len(prefix) :]
+    return None
+
+
+def _empty_deltas_df() -> pl.DataFrame:
+    return pl.DataFrame(
+        schema={
+            "chrom": pl.String,
+            "pos": pl.Int32,
+            "ref": pl.String,
+            "alt": pl.String,
+            "strand": pl.String,
+            "condition": pl.String,
+            "event_type": pl.String,
+            "delta_score": pl.Float32,
+            "delta_pos": pl.Int32,
+        }
+    )
+
+
+def _deltas_from_rows(rows: list[dict[str, Any]]) -> pl.DataFrame:
+    if not rows:
+        return _empty_deltas_df()
+    df = pl.DataFrame(rows)
+    casts: dict[str, pl.DataType] = {
+        "chrom": pl.String,
+        "pos": pl.Int32,
+        "ref": pl.String,
+        "alt": pl.String,
+        "strand": pl.String,
+        "condition": pl.String,
+        "event_type": pl.String,
+        "delta_score": pl.Float32,
+        "delta_pos": pl.Int32,
+    }
+    exprs = [pl.col(k).cast(v) for k, v in casts.items() if k in df.columns]
+    for opt in ("ref_score", "alt_score"):
+        if opt in df.columns:
+            exprs.append(pl.col(opt).cast(pl.Float32))
+    for opt in ("donor_pos", "acceptor_pos"):
+        if opt in df.columns:
+            exprs.append(pl.col(opt).cast(pl.Int32))
+    return df.with_columns(exprs)
+
+
+def _filter_region(
+    df: pl.DataFrame,
+    chrom: str,
+    start: int,
+    end: int,
+    *,
+    pos_col: str = "pos",
+    conditions: Sequence[str] | None = None,
+) -> pl.DataFrame:
+    mask = (
+        (pl.col("chrom") == chrom)
+        & (pl.col(pos_col) >= start)
+        & (pl.col(pos_col) < end)
+    )
+    if conditions is not None and "condition" in df.columns:
+        mask = mask & pl.col("condition").is_in(list(conditions))
+    return df.filter(mask)
+
+
+def _build_site_signals(
+    sub: pl.DataFrame,
+    conditions: Sequence[str],
+) -> SiteSignals:
+    n_cond = len(conditions)
+    if sub.height == 0:
+        empty = np.empty((n_cond, 0), dtype=np.float32)
+        return SiteSignals(
+            donor=empty,
+            positions=np.empty((0,), dtype=np.int32),
+        )
+
+    present_cols = [c for c in _SITE_SIGNAL_COLUMNS if c in sub.columns]
+    unique_pos = np.sort(sub["pos"].unique().to_numpy().astype(np.int32, copy=False))
+    pos_to_idx = {int(p): i for i, p in enumerate(unique_pos)}
+    cond_to_idx = {c: i for i, c in enumerate(conditions)}
+    n_pos = unique_pos.shape[0]
+
+    arrays: dict[str, NDArray[np.float32]] = {
+        c: np.full((n_cond, n_pos), np.nan, dtype=np.float32) for c in present_cols
+    }
+    for row in sub.iter_rows(named=True):
+        c_idx = cond_to_idx.get(str(row["condition"]))
+        if c_idx is None:
+            continue
+        p_idx = pos_to_idx[int(row["pos"])]
+        for col in present_cols:
+            val = row[col]
+            if val is not None:
+                arrays[col][c_idx, p_idx] = np.float32(val)
+
+    return SiteSignals(
+        donor=arrays.get("donor"),
+        acceptor=arrays.get("acceptor"),
+        splice_any=arrays.get("splice_any"),
+        donor_usage=arrays.get("donor_usage"),
+        acceptor_usage=arrays.get("acceptor_usage"),
+        intron_retention=arrays.get("intron_retention"),
+        positions=unique_pos,
+    )
+
+
+def _build_junction_edges(
+    sub: pl.DataFrame,
+    conditions: Sequence[str],
+) -> JunctionEdges:
+    n_cond = len(conditions)
+    if sub.height == 0:
+        return JunctionEdges(
+            intron_starts=np.empty((0,), dtype=np.int32),
+            intron_ends=np.empty((0,), dtype=np.int32),
+            scores=np.empty((n_cond, 0), dtype=np.float32),
+        )
+
+    cond_to_idx = {c: i for i, c in enumerate(conditions)}
+    edge_pairs: list[tuple[int, int]] = []
+    pair_to_idx: dict[tuple[int, int], int] = {}
+    for row in sub.select(["intron_start", "intron_end"]).iter_rows():
+        pair = (int(row[0]), int(row[1]))
+        if pair not in pair_to_idx:
+            pair_to_idx[pair] = len(edge_pairs)
+            edge_pairs.append(pair)
+
+    edge_pairs.sort()
+    pair_to_idx = {p: i for i, p in enumerate(edge_pairs)}
+    scores = np.full((n_cond, len(edge_pairs)), np.nan, dtype=np.float32)
+
+    for row in sub.iter_rows(named=True):
+        c_idx = cond_to_idx.get(str(row["condition"]))
+        if c_idx is None:
+            continue
+        e_idx = pair_to_idx[(int(row["intron_start"]), int(row["intron_end"]))]
+        val = row["score"]
+        if val is not None:
+            scores[c_idx, e_idx] = np.float32(val)
+
+    starts = np.array([p[0] for p in edge_pairs], dtype=np.int32)
+    ends = np.array([p[1] for p in edge_pairs], dtype=np.int32)
+    return JunctionEdges(intron_starts=starts, intron_ends=ends, scores=scores)
+
+
+@dataclass(frozen=True, slots=True)
+class _TabularSource:
+    _metadata: SpliceMetadata
+    _table: pl.DataFrame
+    _kind: Literal["sites", "junctions", "deltas"]
+    _is_sample_agnostic: bool = True
+
+    @property
+    def metadata(self) -> SpliceMetadata:
+        return self._metadata
+
+    @property
+    def is_sample_agnostic(self) -> bool:
+        return self._is_sample_agnostic
+
+    def fetch(
+        self,
+        regions: NDArray[np.int32],
+        contig_names: Sequence[str],
+        samples: Sequence[str],
+        ploidy: int,
+        *,
+        conditions: Sequence[str] | None = None,
+    ) -> list[SplicePrediction]:
+        del samples, ploidy
+        active_conditions = (
+            tuple(conditions) if conditions is not None else self._metadata.conditions
+        )
+        meta = (
+            self._metadata
+            if active_conditions == self._metadata.conditions
+            else SpliceMetadata(
+                model_id=self._metadata.model_id,
+                score_scale=self._metadata.score_scale,
+                conditions=active_conditions,
+                coord_space=self._metadata.coord_space,
+                site_anchor=self._metadata.site_anchor,
+                assembly=self._metadata.assembly,
+                annotation_version=self._metadata.annotation_version,
+            )
+        )
+
+        preds: list[SplicePrediction] = []
+        for i in range(regions.shape[0]):
+            contig_idx = int(regions[i, 0])
+            start = int(regions[i, 1])
+            end = int(regions[i, 2])
+            chrom = contig_names[contig_idx]
+
+            if self._kind == "deltas":
+                sub = _filter_region(
+                    self._table,
+                    chrom,
+                    start,
+                    end,
+                    pos_col="pos",
+                    conditions=conditions,
+                )
+                preds.append(SplicePrediction(metadata=meta, deltas=VariantDeltas(sub)))
+            elif self._kind == "sites":
+                sub = _filter_region(
+                    self._table,
+                    chrom,
+                    start,
+                    end,
+                    pos_col="pos",
+                    conditions=conditions,
+                )
+                preds.append(
+                    SplicePrediction(
+                        metadata=meta,
+                        sites=_build_site_signals(sub, active_conditions),
+                    )
+                )
+            else:
+                mask = (
+                    (pl.col("chrom") == chrom)
+                    & (pl.col("intron_start") >= start)
+                    & (pl.col("intron_end") <= end)
+                )
+                if conditions is not None and "condition" in self._table.columns:
+                    mask = mask & pl.col("condition").is_in(list(conditions))
+                sub = self._table.filter(mask)
+                preds.append(
+                    SplicePrediction(
+                        metadata=meta,
+                        junctions=_build_junction_edges(sub, active_conditions),
+                    )
+                )
+        return preds
+
+
+def from_vcf(
+    path: str | Path,
+    *,
+    format: Literal["spliceai", "openspliceai", "pangolin"] = "openspliceai",
+) -> SplicePredictionSource:
+    """Load SpliceAI, OpenSpliceAI, or Pangolin VCF ``INFO`` records.
+
+    Normalizes 1-based VCF ``POS`` to 0-based coordinates and enforces
+    ``ALT - REF`` delta sign (``*_gain`` positive, ``*_loss`` negative) without
+    masking raw scores.
+    """
+    if format not in ("spliceai", "openspliceai", "pangolin"):
+        raise ValueError(
+            f"Unsupported VCF format {format!r}; expected 'spliceai', 'openspliceai', or 'pangolin'."
+        )
+
+    vcf_path = Path(path)
+    rows: list[dict[str, Any]] = []
+    with _open_text(vcf_path) as fh:
+        for line in fh:
+            if not line or line.startswith("#"):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) < 8:
+                continue
+            chrom = fields[0]
+            pos_0 = int(fields[1]) - 1
+            ref = fields[3]
+            alt_col = fields[4]
+            info = fields[7]
+
+            if format in ("spliceai", "openspliceai"):
+                tag_val = _extract_info_value(info, "SpliceAI")
+                if tag_val is None:
+                    continue
+                for entry in tag_val.split(","):
+                    parts = entry.split("|")
+                    if len(parts) < 10:
+                        continue
+                    allele = parts[0] or alt_col
+                    for event_type, ds_idx, dp_idx, sign in _SPLICEAI_EVENTS:
+                        ds = _parse_optional_float(parts[ds_idx])
+                        dp = _parse_optional_int(parts[dp_idx])
+                        if ds is None or dp is None:
+                            continue
+                        rows.append(
+                            {
+                                "chrom": chrom,
+                                "pos": pos_0,
+                                "ref": ref,
+                                "alt": allele,
+                                "strand": ".",
+                                "condition": "agnostic",
+                                "event_type": event_type,
+                                "delta_score": sign * abs(ds),
+                                "delta_pos": dp,
+                            }
+                        )
+            else:
+                tag_val = _extract_info_value(info, "Pangolin")
+                if tag_val is None:
+                    continue
+                for entry in tag_val.split(","):
+                    parts = entry.split("|")
+                    if len(parts) < 2:
+                        continue
+                    for token in parts[1:]:
+                        if ":" not in token or token.startswith("Warnings:"):
+                            continue
+                        dp_str, ds_str = token.split(":", 1)
+                        dp = _parse_optional_int(dp_str)
+                        ds = _parse_optional_float(ds_str)
+                        if dp is None or ds is None or ds == 0.0:
+                            continue
+                        event_type = "donor_gain" if ds > 0 else "donor_loss"
+                        rows.append(
+                            {
+                                "chrom": chrom,
+                                "pos": pos_0,
+                                "ref": ref,
+                                "alt": alt_col,
+                                "strand": ".",
+                                "condition": "agnostic",
+                                "event_type": event_type,
+                                "delta_score": ds,
+                                "delta_pos": dp,
+                            }
+                        )
+
+    metadata = SpliceMetadata(
+        model_id=format,
+        score_scale=ScoreScale.PROBABILITY,
+        conditions=("agnostic",),
+        coord_space="genomic",
+        site_anchor=SiteAnchor.EXONIC_BOUNDARY,
+    )
+    return _TabularSource(
+        _metadata=metadata,
+        _table=_deltas_from_rows(rows),
+        _kind="deltas",
+        _is_sample_agnostic=True,
+    )
+
+
+def from_spliceai2_tsv(path: str | Path) -> SplicePredictionSource:
+    """Load a ``.spliceai2`` TSV (including 260-column top-10 site/junction format).
+
+    Normalizes 1-based ``pos`` to 0-based genomic coordinates and enforces
+    ``ALT - REF`` delta sign (``*_gain`` positive, ``*_loss`` negative).
+    """
+    tsv_path = Path(path)
+    df = pl.read_csv(tsv_path, separator="\t", infer_schema_length=1000)
+
+    site_cols: list[tuple[str, str, str, str]] = []
+    jxn_cols: list[tuple[str, str, str]] = []
+    for col in df.columns:
+        m_site = _SPLICEAI2_SITE_RE.match(col)
+        if m_site:
+            site_kind, polarity, rank = m_site.groups()
+            site_cols.append((col, site_kind, polarity, rank))
+            continue
+        m_jxn = _SPLICEAI2_JXN_RE.match(col)
+        if m_jxn:
+            polarity, rank = m_jxn.groups()
+            jxn_cols.append((col, polarity, rank))
+
+    rows: list[dict[str, Any]] = []
+    for rec in df.iter_rows(named=True):
+        chrom = str(rec["chrom"])
+        pos_0 = int(rec["pos"]) - 1
+        ref = str(rec.get("ref", "."))
+        alt = str(rec.get("alt", "."))
+        strand = str(rec.get("strand", "."))
+
+        for ds_col, site_kind, polarity, rank in site_cols:
+            ds = _parse_optional_float(rec.get(ds_col))
+            if ds is None:
+                continue
+            prefix = f"{site_kind}_{polarity}"
+            dist = _parse_optional_int(rec.get(f"{prefix}_dist_{rank}"))
+            ref_s = _parse_optional_float(rec.get(f"{prefix}_ref_score_{rank}"))
+            alt_s = _parse_optional_float(rec.get(f"{prefix}_alt_score_{rank}"))
+            sign = 1.0 if polarity == "gain" else -1.0
+            rows.append(
+                {
+                    "chrom": chrom,
+                    "pos": pos_0,
+                    "ref": ref,
+                    "alt": alt,
+                    "strand": strand,
+                    "condition": "agnostic",
+                    "event_type": f"{site_kind}_{polarity}",
+                    "delta_score": sign * abs(ds),
+                    "delta_pos": 0 if dist is None else dist,
+                    "ref_score": ref_s,
+                    "alt_score": alt_s,
+                    "donor_pos": None,
+                    "acceptor_pos": None,
+                }
+            )
+
+        for ds_col, polarity, rank in jxn_cols:
+            ds = _parse_optional_float(rec.get(ds_col))
+            if ds is None:
+                continue
+            prefix = f"jxn_{polarity}"
+            d_dist = _parse_optional_int(rec.get(f"{prefix}_donor_dist_{rank}"))
+            a_dist = _parse_optional_int(rec.get(f"{prefix}_acceptor_dist_{rank}"))
+            ref_s = _parse_optional_float(rec.get(f"{prefix}_ref_score_{rank}"))
+            alt_s = _parse_optional_float(rec.get(f"{prefix}_alt_score_{rank}"))
+            sign = 1.0 if polarity == "gain" else -1.0
+            rows.append(
+                {
+                    "chrom": chrom,
+                    "pos": pos_0,
+                    "ref": ref,
+                    "alt": alt,
+                    "strand": strand,
+                    "condition": "agnostic",
+                    "event_type": f"jxn_{polarity}",
+                    "delta_score": sign * abs(ds),
+                    "delta_pos": 0 if d_dist is None else d_dist,
+                    "ref_score": ref_s,
+                    "alt_score": alt_s,
+                    "donor_pos": None if d_dist is None else pos_0 + d_dist,
+                    "acceptor_pos": None if a_dist is None else pos_0 + a_dist,
+                }
+            )
+
+    metadata = SpliceMetadata(
+        model_id="spliceai2",
+        score_scale=ScoreScale.PROBABILITY,
+        conditions=("agnostic",),
+        coord_space="genomic",
+        site_anchor=SiteAnchor.EXONIC_BOUNDARY,
+    )
+    return _TabularSource(
+        _metadata=metadata,
+        _table=_deltas_from_rows(rows),
+        _kind="deltas",
+        _is_sample_agnostic=True,
+    )
+
+
+def _load_table(table: pl.DataFrame | pl.LazyFrame | str | Path) -> pl.DataFrame:
+    if isinstance(table, pl.DataFrame):
+        return table
+    if isinstance(table, pl.LazyFrame):
+        return table.collect()
+    path = Path(table)
+    suffix = path.suffix.lower()
+    if suffix == ".parquet":
+        return pl.read_parquet(path)
+    if suffix in (".tsv", ".txt"):
+        return pl.read_csv(path, separator="\t")
+    if suffix == ".csv":
+        return pl.read_csv(path)
+    if suffix in (".ipc", ".arrow", ".feather"):
+        return pl.read_ipc(path)
+    raise ValueError(f"Unsupported table file format: {path.suffix!r}.")
+
+
+def from_table(
+    table: pl.DataFrame | pl.LazyFrame | str | Path,
+    *,
+    kind: Literal["sites", "junctions", "deltas"],
+    metadata: SpliceMetadata,
+    columns: Mapping[str, str] | None = None,
+    one_based: bool = False,
+) -> SplicePredictionSource:
+    """Adapt a Polars DataFrame/LazyFrame or tabular file to ``SplicePredictionSource``.
+
+    Args:
+        table: DataFrame, LazyFrame, or path to Parquet/TSV/CSV/IPC file.
+        kind: Primitive kind carried by the table (``"sites"``, ``"junctions"``, or ``"deltas"``).
+        metadata: Explicit :class:`SpliceMetadata` describing anchor, scale, and conditions.
+        columns: Optional rename mapping ``{source_col: canonical_col}``.
+        one_based: If ``True``, subtract 1 from position columns to normalize to 0-based.
+    """
+    df = _load_table(table)
+    if columns:
+        df = df.rename(dict(columns))
+
+    if kind == "deltas":
+        missing = [c for c in REQUIRED_DELTA_COLUMNS if c not in df.columns]
+        if missing:
+            raise ValueError(
+                f"from_table(kind='deltas') is missing required columns: {missing}."
+            )
+        if one_based:
+            df = df.with_columns((pl.col("pos").cast(pl.Int32) - 1).alias("pos"))
+        else:
+            df = df.with_columns(pl.col("pos").cast(pl.Int32))
+    elif kind == "sites":
+        required = ("chrom", "pos", "condition")
+        missing = [c for c in required if c not in df.columns]
+        if missing:
+            raise ValueError(
+                f"from_table(kind='sites') is missing required columns: {missing}."
+            )
+        if not any(c in df.columns for c in _SITE_SIGNAL_COLUMNS):
+            raise ValueError(
+                f"from_table(kind='sites') requires at least one signal column from "
+                f"{_SITE_SIGNAL_COLUMNS}."
+            )
+        pos_expr = pl.col("pos").cast(pl.Int32)
+        if one_based:
+            pos_expr = pos_expr - 1
+        df = df.with_columns(pos_expr.alias("pos"))
+
+        if metadata.site_anchor is SiteAnchor.INTRONIC_BOUNDARY and df.height > 0:
+            new_pos = np.empty(df.height, dtype=np.int32)
+            raw_pos = df["pos"].to_numpy().astype(np.int32, copy=False)
+            has_strand = "strand" in df.columns
+            has_donor = "donor" in df.columns
+            has_acc = "acceptor" in df.columns
+            strands = df["strand"].to_list() if has_strand else ["+"] * df.height
+            donors = df["donor"].to_list() if has_donor else [None] * df.height
+            accs = df["acceptor"].to_list() if has_acc else [None] * df.height
+
+            for i in range(df.height):
+                st = -1 if strands[i] == "-" else 1
+                d_val = donors[i]
+                a_val = accs[i]
+                is_donor = True
+                if a_val is not None and (d_val is None or float(a_val) > float(d_val)):
+                    is_donor = False
+                new_pos[i] = normalize_site_positions(
+                    np.array([raw_pos[i]], dtype=np.int32),
+                    is_donor=is_donor,
+                    source_anchor=SiteAnchor.INTRONIC_BOUNDARY,
+                    strand=st,
+                )[0]
+            df = df.with_columns(pl.Series("pos", new_pos))
+    elif kind == "junctions":
+        required = ("chrom", "intron_start", "intron_end", "condition", "score")
+        missing = [c for c in required if c not in df.columns]
+        if missing:
+            raise ValueError(
+                f"from_table(kind='junctions') is missing required columns: {missing}."
+            )
+        if one_based:
+            df = df.with_columns(
+                (pl.col("intron_start").cast(pl.Int32) - 1).alias("intron_start"),
+                (pl.col("intron_end").cast(pl.Int32) - 1).alias("intron_end"),
+            )
+        else:
+            df = df.with_columns(
+                pl.col("intron_start").cast(pl.Int32),
+                pl.col("intron_end").cast(pl.Int32),
+            )
+    else:
+        raise ValueError(
+            f"Unsupported kind {kind!r}; expected 'sites', 'junctions', or 'deltas'."
+        )
+
+    normalized_meta = (
+        metadata
+        if metadata.site_anchor is SiteAnchor.EXONIC_BOUNDARY
+        else SpliceMetadata(
+            model_id=metadata.model_id,
+            score_scale=metadata.score_scale,
+            conditions=metadata.conditions,
+            coord_space=metadata.coord_space,
+            site_anchor=SiteAnchor.EXONIC_BOUNDARY,
+            assembly=metadata.assembly,
+            annotation_version=metadata.annotation_version,
+        )
+    )
+    return _TabularSource(
+        _metadata=normalized_meta,
+        _table=df,
+        _kind=kind,
+        _is_sample_agnostic="sample" not in df.columns,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ZarrSource:
+    _metadata: SpliceMetadata
+    _group: Any
+    _channels: tuple[str, ...]
+    _is_sample_agnostic: bool
+
+    @property
+    def metadata(self) -> SpliceMetadata:
+        return self._metadata
+
+    @property
+    def is_sample_agnostic(self) -> bool:
+        return self._is_sample_agnostic
+
+    def fetch(
+        self,
+        regions: NDArray[np.int32],
+        contig_names: Sequence[str],
+        samples: Sequence[str],
+        ploidy: int,
+        *,
+        conditions: Sequence[str] | None = None,
+    ) -> list[SplicePrediction]:
+        del contig_names
+        if conditions is not None:
+            cond_idxs = [self._metadata.conditions.index(c) for c in conditions]
+            active_conds = tuple(conditions)
+        else:
+            cond_idxs = list(range(len(self._metadata.conditions)))
+            active_conds = self._metadata.conditions
+
+        meta = (
+            self._metadata
+            if active_conds == self._metadata.conditions
+            else SpliceMetadata(
+                model_id=self._metadata.model_id,
+                score_scale=self._metadata.score_scale,
+                conditions=active_conds,
+                coord_space=self._metadata.coord_space,
+                site_anchor=self._metadata.site_anchor,
+                assembly=self._metadata.assembly,
+                annotation_version=self._metadata.annotation_version,
+            )
+        )
+
+        positions = (
+            np.asarray(self._group["positions"][:], dtype=np.int32)
+            if "positions" in self._group
+            else None
+        )
+
+        n_regions = regions.shape[0]
+        preds: list[SplicePrediction] = []
+        if self._is_sample_agnostic:
+            for r in range(n_regions):
+                kwargs: dict[str, Any] = {}
+                for ch in self._channels:
+                    arr = np.asarray(self._group[ch][r, cond_idxs, :], dtype=np.float32)
+                    kwargs[ch] = arr
+                if positions is not None:
+                    kwargs["positions"] = positions
+                preds.append(
+                    SplicePrediction(metadata=meta, sites=SiteSignals(**kwargs))
+                )
+        else:
+            n_samples = len(samples)
+            for r in range(n_regions):
+                for s in range(n_samples):
+                    for p in range(ploidy):
+                        kwargs = {}
+                        for ch in self._channels:
+                            arr = np.asarray(
+                                self._group[ch][r, s, p, cond_idxs, :],
+                                dtype=np.float32,
+                            )
+                            kwargs[ch] = arr
+                        if positions is not None:
+                            kwargs["positions"] = positions
+                        preds.append(
+                            SplicePrediction(metadata=meta, sites=SiteSignals(**kwargs))
+                        )
+        return preds
+
+
+def from_zarr(path: str | Path) -> SplicePredictionSource:
+    """Open a standard Zarr group containing splicing ``SiteSignals`` arrays.
+
+    Lazy-imports ``zarr`` and raises an actionable ``ImportError`` if absent.
+    Expects ``group.attrs["metadata"]`` carrying serialized
+    :class:`SpliceMetadata` fields and one or more channel arrays named from
+    ``("donor", "acceptor", "splice_any", "donor_usage", "acceptor_usage",
+    "intron_retention")`` shaped ``(B, S, P, C, L)`` (or ``(B, C, L)`` when
+    ``group.attrs["is_sample_agnostic"]`` is ``True``).
+    """
+    try:
+        import zarr  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "from_zarr requires the optional dependency 'zarr'. "
+            "Install it with `pip install zarr`."
+        ) from exc
+
+    grp = zarr.open_group(str(path), mode="r")
+    if "metadata" not in grp.attrs:
+        raise ValueError(f"Zarr group at {path} is missing 'metadata' attr.")
+
+    raw_meta = grp.attrs["metadata"]
+    metadata = SpliceMetadata(
+        model_id=str(raw_meta["model_id"]),
+        score_scale=ScoreScale(raw_meta["score_scale"]),
+        conditions=tuple(str(c) for c in raw_meta.get("conditions", ("agnostic",))),
+        coord_space=raw_meta.get("coord_space", "haplotype"),
+        site_anchor=SiteAnchor(raw_meta.get("site_anchor", "exonic_boundary")),
+        assembly=raw_meta.get("assembly"),
+        annotation_version=raw_meta.get("annotation_version"),
+    )
+    channels = tuple(ch for ch in _SITE_SIGNAL_COLUMNS if ch in grp)
+    if not channels:
+        raise ValueError(
+            f"Zarr group at {path} contains no recognized site signal arrays."
+        )
+    is_sample_agnostic = bool(grp.attrs.get("is_sample_agnostic", False))
+    return _ZarrSource(
+        _metadata=metadata,
+        _group=grp,
+        _channels=channels,
+        _is_sample_agnostic=is_sample_agnostic,
+    )
+
+
+__all__: list[Any] = [
+    "from_spliceai2_tsv",
+    "from_table",
+    "from_vcf",
+    "from_zarr",
+]
