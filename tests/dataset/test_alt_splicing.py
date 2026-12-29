@@ -559,12 +559,12 @@ def test_order_independent_compatibility_guards(alt_splice_env):
     with pytest.raises(ValueError):
         alt_ds.with_seqs(gvl.HapOpt(deferred=True))
 
-    # HapOpt(device=...)
-    with pytest.raises(ValueError):
+    # HapOpt(device=...) — requires optional triton/gpu extra to construct the first path
+    with pytest.raises((ValueError, ImportError)):
         ds.with_seqs(gvl.HapOpt(device="cpu")).with_alt_splicing(
             alt_splice_env["gtf_pos"], pred
         )
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, ImportError)):
         alt_ds.with_seqs(gvl.HapOpt(device="cpu"))
 
     # to_dataloader(mode="double_buffered")

@@ -6,7 +6,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import numba as nb
 import numpy as np
 import polars as pl
 from numpy.typing import NDArray
@@ -14,7 +13,14 @@ from seqpro.rag import Ragged
 
 from .._flat import _Flat as FlatRagged
 from .._types import Idx, StrIdx
-from ._coords import AltSpliceMap, _lift_sorted_kernel, lift_ref_to_hap
+from ..genvarloader import (
+    splicing_is_sorted_i32 as _splicing_is_sorted_i32,
+    splicing_lift_compiled_deltas as _splicing_lift_compiled_deltas,
+    splicing_lift_exon_boundaries as _splicing_lift_exon_boundaries,
+    splicing_ref_boundary_to_hap_offset as _splicing_ref_boundary_to_hap_offset,
+    splicing_revcomp_bytes as _splicing_revcomp_bytes,
+)
+from ._coords import AltSpliceMap, lift_ref_to_hap
 from ._decoder import ViterbiDecoder
 from ._ir import (
     _EMPTY_COMPILED_DELTAS,
@@ -33,25 +39,11 @@ from ._protocols import SpliceDecoder, SplicePredictionSource, SplicePredictor
 if TYPE_CHECKING:
     from .._dataset._query import QueryView
 
-_RC_TABLE = bytes.maketrans(b"ACGTNacgtn", b"TGCANtgcan")
-_RC_LUT_U8 = np.frombuffer(bytes(range(256)).translate(_RC_TABLE), dtype=np.uint8)
-
-
-@nb.njit(cache=True)
-def _revcomp_u8_numba(
-    src: NDArray[np.uint8], lut: NDArray[np.uint8]
-) -> NDArray[np.uint8]:
-    n = src.shape[0]
-    out = np.empty(n, dtype=np.uint8)
-    for i in range(n):
-        out[i] = lut[src[n - 1 - i]]
-    return out
-
 
 def _revcomp_bytes(seq: bytes) -> bytes:
     if not seq:
         return b""
-    return _revcomp_u8_numba(np.frombuffer(seq, dtype=np.uint8), _RC_LUT_U8).tobytes()
+    return _splicing_revcomp_bytes(seq)
 
 
 def _extract_ref_slice(
@@ -77,77 +69,6 @@ def _extract_ref_slice(
     return (b"N" * left_pad) + core + (b"N" * right_pad)
 
 
-@nb.njit(cache=True)
-def _ref_boundary_to_hap_offset_numba(
-    g: int,
-    eff_s: int,
-    eff_e: int,
-    vs: NDArray[np.int32],
-    vi: NDArray[np.int32],
-    hap_len: int,
-) -> int:
-    """Numba-accelerated mapping of genomic boundary ``g`` to haplotype offset."""
-    if g <= eff_s:
-        return 0
-    if g >= eff_e:
-        return hap_len
-
-    cum_ilen = 0
-    max_del_end = eff_s
-    n_vars = vs.shape[0]
-
-    for i in range(n_vars):
-        il = int(vi[i])
-        if il == 0:
-            continue
-        s = int(vs[i])
-        if il > 0:
-            if s < eff_s or s >= eff_e:
-                continue
-            if s < g:
-                cum_ilen += il
-            else:
-                break
-        else:
-            d_start = s + 1
-            d_end = s + 1 - il
-            if d_end <= eff_s or d_start >= eff_e:
-                continue
-            if d_start < eff_s:
-                d_start = eff_s
-            if d_end > eff_e:
-                d_end = eff_e
-            eff_del_s = d_start if d_start > max_del_end else max_del_end
-            if d_start <= g < d_end:
-                pos = (eff_del_s - eff_s) + cum_ilen
-                if pos < 0:
-                    return 0
-                if pos > hap_len:
-                    return hap_len
-                return pos
-            if d_end <= g:
-                if d_end > eff_del_s:
-                    cum_ilen -= d_end - eff_del_s
-                    max_del_end = d_end
-            else:
-                break
-
-    pos = (g - eff_s) + cum_ilen
-    if pos < 0:
-        return 0
-    if pos > hap_len:
-        return hap_len
-    return pos
-
-
-@nb.njit(cache=True)
-def _is_sorted_i32(arr: NDArray[np.int32]) -> bool:
-    for i in range(arr.shape[0] - 1):
-        if arr[i] > arr[i + 1]:
-            return False
-    return True
-
-
 def _ref_boundary_to_hap_offset(
     g: int,
     eff_s: int,
@@ -168,12 +89,16 @@ def _ref_boundary_to_hap_offset(
     if g >= eff_e:
         return hap_len
 
-    if vs.shape[0] > 1 and not _is_sorted_i32(vs):
-        order = np.argsort(vs, kind="mergesort")
-        vs = vs[order]
-        vi = vi[order]
+    vs_c = np.ascontiguousarray(vs, dtype=np.int32)
+    vi_c = np.ascontiguousarray(vi, dtype=np.int32)
+    if vs_c.shape[0] > 1 and not _splicing_is_sorted_i32(vs_c):
+        order = np.argsort(vs_c, kind="mergesort")
+        vs_c = np.ascontiguousarray(vs_c[order], dtype=np.int32)
+        vi_c = np.ascontiguousarray(vi_c[order], dtype=np.int32)
 
-    return int(_ref_boundary_to_hap_offset_numba(g, eff_s, eff_e, vs, vi, hap_len))
+    return int(
+        _splicing_ref_boundary_to_hap_offset(g, eff_s, eff_e, vs_c, vi_c, hap_len)
+    )
 
 
 def _slice_hap_span(
@@ -335,221 +260,6 @@ def build_alt_splice_state(
     )
 
 
-@nb.njit(cache=True)
-def _lift_exon_boundaries_numba(
-    ref_exon_starts: NDArray[np.int32],
-    ref_exon_ends: NDArray[np.int32],
-    var_starts: NDArray[np.int32],
-    var_ilens: NDArray[np.int32],
-    tx_start: int,
-    tx_end: int,
-    reverse: bool,
-) -> tuple[NDArray[np.int32], NDArray[np.int32]]:
-    """Single-call Numba lifting of ref exon boundaries to 5'->3' hap coords."""
-    n_s = ref_exon_starts.shape[0]
-    n_e = ref_exon_ends.shape[0]
-    n_exons = n_s if n_s < n_e else n_e
-    if n_exons == 0:
-        empty = np.empty(0, dtype=np.int32)
-        return empty, empty
-
-    # Sort (start, end - 1) ascending by start if not already sorted
-    s_sorted = np.empty(n_exons, dtype=np.int32)
-    e_sorted = np.empty(n_exons, dtype=np.int32)
-    for i in range(n_exons):
-        s_sorted[i] = ref_exon_starts[i]
-        e_sorted[i] = np.int32(ref_exon_ends[i] - 1)
-    for i in range(1, n_exons):
-        ks = s_sorted[i]
-        ke = e_sorted[i]
-        j = i - 1
-        while j >= 0 and s_sorted[j] > ks:
-            s_sorted[j + 1] = s_sorted[j]
-            e_sorted[j + 1] = e_sorted[j]
-            j -= 1
-        s_sorted[j + 1] = ks
-        e_sorted[j + 1] = ke
-
-    lifted_starts = _lift_sorted_kernel(
-        s_sorted, var_starts, var_ilens, tx_start, tx_end, reverse
-    )
-    # Check if e_sorted is sorted (always true for non-overlapping exons)
-    e_is_sorted = True
-    for i in range(n_exons - 1):
-        if e_sorted[i] > e_sorted[i + 1]:
-            e_is_sorted = False
-            break
-    if e_is_sorted:
-        lifted_last = _lift_sorted_kernel(
-            e_sorted, var_starts, var_ilens, tx_start, tx_end, reverse
-        )
-    else:
-        e_order = np.argsort(e_sorted)
-        e_tmp = np.empty(n_exons, dtype=np.int32)
-        for i in range(n_exons):
-            e_tmp[i] = e_sorted[e_order[i]]
-        l_tmp = _lift_sorted_kernel(
-            e_tmp, var_starts, var_ilens, tx_start, tx_end, reverse
-        )
-        lifted_last = np.empty(n_exons, dtype=np.int32)
-        for i in range(n_exons):
-            lifted_last[e_order[i]] = l_tmp[i]
-
-    out_s = np.empty(n_exons, dtype=np.int32)
-    out_e = np.empty(n_exons, dtype=np.int32)
-    w = 0
-    for i in range(n_exons):
-        ls = int(lifted_starts[i])
-        le = int(lifted_last[i])
-        if ls < 0 or le < 0:
-            continue
-        if ls <= le:
-            out_s[w] = np.int32(ls)
-            out_e[w] = np.int32(le + 1)
-        else:
-            out_s[w] = np.int32(le)
-            out_e[w] = np.int32(ls + 1)
-        w += 1
-
-    if w <= 1:
-        return out_s[:w], out_e[:w]
-
-    # Insertion sort by out_s (stable, n_exons is tiny ~5-30)
-    res_s = out_s[:w]
-    res_e = out_e[:w]
-    for i in range(1, w):
-        ks = res_s[i]
-        ke = res_e[i]
-        j = i - 1
-        while j >= 0 and res_s[j] > ks:
-            res_s[j + 1] = res_s[j]
-            res_e[j + 1] = res_e[j]
-            j -= 1
-        res_s[j + 1] = ks
-        res_e[j + 1] = ke
-    return res_s, res_e
-
-
-@nb.njit(cache=True)
-def _lift_compiled_deltas_numba(
-    pos_in: NDArray[np.int32],
-    dp_in: NDArray[np.int32],
-    ds_in: NDArray[np.float32],
-    ev_in: NDArray[np.int8],
-    ci_in: NDArray[np.int16],
-    rs_in: NDArray[np.float32],
-    as_in: NDArray[np.float32],
-    has_rs: bool,
-    has_as: bool,
-    var_starts: NDArray[np.int32],
-    var_ilens: NDArray[np.int32],
-    tx_start: int,
-    tx_end: int,
-    hap_len: int,
-    reverse: bool,
-    filter_active: bool,
-) -> tuple[
-    NDArray[np.int32],
-    NDArray[np.float32],
-    NDArray[np.int8],
-    NDArray[np.int16],
-    NDArray[np.float32],
-    NDArray[np.float32],
-]:
-    """Filter active variants + lift site delta targets + compact in one Numba pass."""
-    n = pos_in.shape[0]
-    nv = var_starts.shape[0]
-    empty_i32 = np.empty(0, dtype=np.int32)
-    empty_f32 = np.empty(0, dtype=np.float32)
-    empty_i8 = np.empty(0, dtype=np.int8)
-    empty_i16 = np.empty(0, dtype=np.int16)
-    if n == 0 or (filter_active and nv == 0):
-        return empty_i32, empty_f32, empty_i8, empty_i16, empty_f32, empty_f32
-
-    # 1. Select active rows and build target_genomic = pos + dp
-    sel_idx = np.empty(n, dtype=np.int32)
-    targets = np.empty(n, dtype=np.int32)
-    m = 0
-    for i in range(n):
-        p = pos_in[i]
-        if filter_active:
-            # Binary search p in sorted var_starts
-            lo = 0
-            hi = nv - 1
-            found = False
-            while lo <= hi:
-                mid = (lo + hi) >> 1
-                vm = var_starts[mid]
-                if vm < p:
-                    lo = mid + 1
-                elif vm > p:
-                    hi = mid - 1
-                else:
-                    found = True
-                    break
-            if not found:
-                continue
-        sel_idx[m] = np.int32(i)
-        targets[m] = np.int32(p + dp_in[i])
-        m += 1
-
-    if m == 0:
-        return empty_i32, empty_f32, empty_i8, empty_i16, empty_f32, empty_f32
-
-    t_sub = targets[:m]
-    is_sorted = True
-    for i in range(m - 1):
-        if t_sub[i] > t_sub[i + 1]:
-            is_sorted = False
-            break
-    if is_sorted:
-        lifted = _lift_sorted_kernel(
-            t_sub, var_starts, var_ilens, tx_start, tx_end, reverse
-        )
-    else:
-        order = np.argsort(t_sub)
-        t_ord = np.empty(m, dtype=np.int32)
-        for i in range(m):
-            t_ord[i] = t_sub[order[i]]
-        l_ord = _lift_sorted_kernel(
-            t_ord, var_starts, var_ilens, tx_start, tx_end, reverse
-        )
-        lifted = np.empty(m, dtype=np.int32)
-        for i in range(m):
-            lifted[order[i]] = l_ord[i]
-
-    # 2. Compact rows with 0 <= lifted[i] < hap_len
-    k = 0
-    for i in range(m):
-        lp = lifted[i]
-        if 0 <= lp < hap_len:
-            k += 1
-    if k == 0:
-        return empty_i32, empty_f32, empty_i8, empty_i16, empty_f32, empty_f32
-
-    out_pos = np.empty(k, dtype=np.int32)
-    out_ds = np.empty(k, dtype=np.float32)
-    out_ev = np.empty(k, dtype=np.int8)
-    out_ci = np.empty(k, dtype=np.int16)
-    out_rs = np.empty(k, dtype=np.float32) if has_rs else empty_f32
-    out_as = np.empty(k, dtype=np.float32) if has_as else empty_f32
-    w = 0
-    for i in range(m):
-        lp = lifted[i]
-        if 0 <= lp < hap_len:
-            src = int(sel_idx[i])
-            out_pos[w] = lp
-            out_ds[w] = ds_in[src]
-            out_ev[w] = ev_in[src]
-            out_ci[w] = ci_in[src]
-            if has_rs:
-                out_rs[w] = rs_in[src]
-            if has_as:
-                out_as[w] = as_in[src]
-            w += 1
-    return out_pos, out_ds, out_ev, out_ci, out_rs, out_as
-
-
 def _lift_exon_boundaries(
     ref_exon_starts: NDArray[np.int32],
     ref_exon_ends: NDArray[np.int32],
@@ -566,15 +276,15 @@ def _lift_exon_boundaries(
         empty = np.empty(0, dtype=np.int32)
         return empty, empty
 
-    vs = var_starts
-    vi = var_ilens
-    if vs.shape[0] > 1 and not _is_sorted_i32(vs):
+    rs = np.ascontiguousarray(ref_exon_starts, dtype=np.int32)
+    re = np.ascontiguousarray(ref_exon_ends, dtype=np.int32)
+    vs = np.ascontiguousarray(var_starts, dtype=np.int32)
+    vi = np.ascontiguousarray(var_ilens, dtype=np.int32)
+    if vs.shape[0] > 1 and not _splicing_is_sorted_i32(vs):
         order = np.argsort(vs, kind="mergesort")
-        vs = vs[order]
-        vi = vi[order]
-    return _lift_exon_boundaries_numba(
-        ref_exon_starts, ref_exon_ends, vs, vi, tx_start, tx_end, reverse
-    )
+        vs = np.ascontiguousarray(vs[order], dtype=np.int32)
+        vi = np.ascontiguousarray(vi[order], dtype=np.int32)
+    return _splicing_lift_exon_boundaries(rs, re, vs, vi, tx_start, tx_end, reverse)
 
 
 def _lift_genomic_prediction_to_hap(
@@ -598,22 +308,26 @@ def _lift_genomic_prediction_to_hap(
         if cd.n_rows == 0 or (filter_active_variants and var_starts.size == 0):
             new_deltas = VariantDeltas.from_compiled(_EMPTY_COMPILED_DELTAS)
         elif cd.donor_pos is None or cd.acceptor_pos is None:
-            vs = var_starts
-            vi = var_ilens
-            if vs.shape[0] > 1 and not _is_sorted_i32(vs):
+            vs = np.ascontiguousarray(var_starts, dtype=np.int32)
+            vi = np.ascontiguousarray(var_ilens, dtype=np.int32)
+            if vs.shape[0] > 1 and not _splicing_is_sorted_i32(vs):
                 order = np.argsort(vs, kind="mergesort")
-                vs = vs[order]
-                vi = vi[order]
+                vs = np.ascontiguousarray(vs[order], dtype=np.int32)
+                vi = np.ascontiguousarray(vi[order], dtype=np.int32)
             empty_f32 = np.empty(0, dtype=np.float32)
             out_pos, out_ds, out_ev, out_ci, out_rs, out_as = (
-                _lift_compiled_deltas_numba(
-                    cd.pos,
-                    cd.delta_pos,
-                    cd.delta_score,
-                    cd.event_code,
-                    cd.cond_idx,
-                    cd.ref_score if cd.ref_score is not None else empty_f32,
-                    cd.alt_score if cd.alt_score is not None else empty_f32,
+                _splicing_lift_compiled_deltas(
+                    np.ascontiguousarray(cd.pos, dtype=np.int32),
+                    np.ascontiguousarray(cd.delta_pos, dtype=np.int32),
+                    np.ascontiguousarray(cd.delta_score, dtype=np.float32),
+                    np.ascontiguousarray(cd.event_code, dtype=np.int8),
+                    np.ascontiguousarray(cd.cond_idx, dtype=np.int16),
+                    np.ascontiguousarray(cd.ref_score, dtype=np.float32)
+                    if cd.ref_score is not None
+                    else empty_f32,
+                    np.ascontiguousarray(cd.alt_score, dtype=np.float32)
+                    if cd.alt_score is not None
+                    else empty_f32,
                     cd.ref_score is not None,
                     cd.alt_score is not None,
                     vs,
@@ -1405,24 +1119,24 @@ def getitem_alt_spliced(
                 b_e = int(raw_offsets[cell + 1])
                 hap_len = b_e - b_s
 
-                vs = var_starts_per_hap[cell]
-                vi = var_ilens_per_hap[cell]
-                if vs.shape[0] > 1 and not _is_sorted_i32(vs):
+                vs = np.ascontiguousarray(var_starts_per_hap[cell], dtype=np.int32)
+                vi = np.ascontiguousarray(var_ilens_per_hap[cell], dtype=np.int32)
+                if vs.shape[0] > 1 and not _splicing_is_sorted_i32(vs):
                     order = np.argsort(vs, kind="mergesort")
-                    vs = vs[order]
-                    vi = vi[order]
+                    vs = np.ascontiguousarray(vs[order], dtype=np.int32)
+                    vi = np.ascontiguousarray(vi[order], dtype=np.int32)
 
                 if tx_s == eff_s and tx_e == eff_e:
                     ls_tx = 0
                     le_tx = hap_len
                 else:
                     ls_tx = int(
-                        _ref_boundary_to_hap_offset_numba(
+                        _splicing_ref_boundary_to_hap_offset(
                             tx_s, eff_s, eff_e, vs, vi, hap_len
                         )
                     )
                     le_tx = int(
-                        _ref_boundary_to_hap_offset_numba(
+                        _splicing_ref_boundary_to_hap_offset(
                             tx_e, eff_s, eff_e, vs, vi, hap_len
                         )
                     )
@@ -1436,7 +1150,7 @@ def getitem_alt_spliced(
                     if flank > 0:
                         if left_hap_s < tx_s:
                             ls_l = int(
-                                _ref_boundary_to_hap_offset_numba(
+                                _splicing_ref_boundary_to_hap_offset(
                                     left_hap_s, eff_s, eff_e, vs, vi, hap_len
                                 )
                             )
@@ -1450,7 +1164,7 @@ def getitem_alt_spliced(
 
                         if tx_e < right_hap_e:
                             le_r = int(
-                                _ref_boundary_to_hap_offset_numba(
+                                _splicing_ref_boundary_to_hap_offset(
                                     right_hap_e, eff_s, eff_e, vs, vi, hap_len
                                 )
                             )

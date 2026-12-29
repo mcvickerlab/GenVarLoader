@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-import numba as nb
 import numpy as np
 import polars as pl
 from hirola import HashTable
@@ -11,45 +10,35 @@ from seqpro.rag import Ragged
 
 from .._dataset._indexing import s2i
 from .._types import Idx, StrIdx
+from ..genvarloader import (
+    splicing_compute_hap_len as _splicing_compute_hap_len,
+)
+from ..genvarloader import (
+    splicing_is_sorted_int32 as _splicing_is_sorted_int32,
+)
+from ..genvarloader import (
+    splicing_lift_sorted_kernel as _splicing_lift_sorted_kernel,
+)
 
 __all__ = ["AltSpliceMap", "lift_ref_to_hap"]
 
 
-@nb.njit(cache=True)
 def _compute_hap_len(
     var_starts: NDArray[np.int32],
     var_ilens: NDArray[np.int32],
     tx_start: int,
     tx_end: int,
 ) -> int:
-    hap_len = tx_end - tx_start
-    max_del_end = tx_start
-    n_vars = var_starts.shape[0]
-    for i in range(n_vars):
-        il = int(var_ilens[i])
-        if il == 0:
-            continue
-        s = int(var_starts[i])
-        if il > 0:
-            if tx_start <= s < tx_end:
-                hap_len += il
-        else:
-            d_start = s + 1
-            d_end = s + 1 - il
-            if d_end <= tx_start or d_start >= tx_end:
-                continue
-            if d_start < tx_start:
-                d_start = tx_start
-            if d_end > tx_end:
-                d_end = tx_end
-            eff_start = d_start if d_start > max_del_end else max_del_end
-            if d_end > eff_start:
-                hap_len -= d_end - eff_start
-                max_del_end = d_end
-    return hap_len
+    return int(
+        _splicing_compute_hap_len(
+            np.ascontiguousarray(var_starts, dtype=np.int32),
+            np.ascontiguousarray(var_ilens, dtype=np.int32),
+            int(tx_start),
+            int(tx_end),
+        )
+    )
 
 
-@nb.njit(cache=True)
 def _lift_sorted_kernel(
     ref_positions: NDArray[np.int32],
     var_starts: NDArray[np.int32],
@@ -58,82 +47,18 @@ def _lift_sorted_kernel(
     tx_end: int,
     reverse: bool,
 ) -> NDArray[np.int32]:
-    n_q = ref_positions.shape[0]
-    out = np.empty(n_q, dtype=np.int32)
-    if n_q == 0:
-        return out
-
-    hap_len = _compute_hap_len(var_starts, var_ilens, tx_start, tx_end)
-    n_vars = var_starts.shape[0]
-    v = 0
-    cum_ilen = 0
-    max_del_end = tx_start
-
-    for q in range(n_q):
-        p = int(ref_positions[q])
-        if p < tx_start or p >= tx_end:
-            out[q] = -1
-            continue
-
-        is_deleted = False
-        while v < n_vars:
-            il = int(var_ilens[v])
-            if il == 0:
-                v += 1
-                continue
-            s = int(var_starts[v])
-            if il > 0:
-                if s < tx_start or s >= tx_end:
-                    v += 1
-                    continue
-                if s < p:
-                    cum_ilen += il
-                    v += 1
-                else:
-                    break
-            else:
-                d_start = s + 1
-                d_end = s + 1 - il
-                if d_end <= tx_start or d_start >= tx_end:
-                    v += 1
-                    continue
-                if d_start < tx_start:
-                    d_start = tx_start
-                if d_end > tx_end:
-                    d_end = tx_end
-                if d_start <= p:
-                    if p < d_end:
-                        is_deleted = True
-                        break
-                    eff_start = d_start if d_start > max_del_end else max_del_end
-                    if d_end > eff_start:
-                        cum_ilen -= d_end - eff_start
-                        max_del_end = d_end
-                    v += 1
-                else:
-                    break
-
-        if is_deleted:
-            out[q] = -1
-            continue
-
-        pos = (p - tx_start) + cum_ilen
-        if pos < 0 or pos >= hap_len:
-            out[q] = -1
-        elif reverse:
-            out[q] = np.int32(hap_len - 1 - pos)
-        else:
-            out[q] = np.int32(pos)
-
-    return out
+    return _splicing_lift_sorted_kernel(
+        np.ascontiguousarray(ref_positions, dtype=np.int32),
+        np.ascontiguousarray(var_starts, dtype=np.int32),
+        np.ascontiguousarray(var_ilens, dtype=np.int32),
+        int(tx_start),
+        int(tx_end),
+        bool(reverse),
+    )
 
 
-@nb.njit(cache=True)
 def _is_sorted_int32(arr: NDArray[np.int32]) -> bool:
-    for i in range(arr.shape[0] - 1):
-        if arr[i] > arr[i + 1]:
-            return False
-    return True
+    return bool(_splicing_is_sorted_int32(np.ascontiguousarray(arr, dtype=np.int32)))
 
 
 def lift_ref_to_hap(
