@@ -106,6 +106,64 @@
 # Changelog
 
 
+# Changelog
+
+
+## v0.47.0 (2026-12-29)
+
+### Feat
+
+- **splicing**: wire Dataset.with_alt_splicing and RefDataset.with_alt_splicing
+- **splicing**: add Svar3SpliceSource and predict_splicing batch materializer
+- **splicing**: implement Numba reference-anchored top-k ViterbiDecoder
+- **splicing**: add GeneReg, SpliceAI2, OpenSpliceAI, and Pangolin adapters
+- **splicing**: add MaxEntScan and VCF/TSV/table/Zarr splice adapters
+- **splicing**: add Numba ref-to-hap coordinate lifter and AltSpliceMap
+- **splicing**: add canonical IR primitives, anchor normalization, and protocols
+- add PairDataset.to_dataloader
+- build a PairDataset from a table and an SVAR3 store
+- add PairDataset over an existing Dataset (#479)
+- export StratifiedSampler
+- carry landmark positions through every dataloader mode
+- return landmark positions with SVAR3 haplotypes (#480)
+- **svar3**: fill landmark positions in the haplotype kernels
+- **rust**: record landmark output positions with a wrapping HapSink
+
+### Fix
+
+- **splicing**: match haplotype-coordinate columnar Zarr rows by region bounds
+- **splicing**: address final whole-branch review findings (multi-contig, genomic lift, svar3 presets, junction scaling/deltas, zarr round-trip, guards)
+- **splicing**: normalize flank indel lengths, boundary deletion slicing, and string list sample indexing
+- **splicing**: preserve RefDataset alt_splice, variant-aware flank slicing, and disk index mapping
+- **splicing**: apply IR penalty directly on intron edges via O(1) prefix sums
+- **splicing**: address Svar3SpliceSource and predict_splicing review findings
+- **splicing**: address tabular and Zarr adapter review findings
+- **splicing**: address ViterbiDecoder review findings (mask parity, IR pass scaling, sparse splice_any)
+- **splicing**: use 5'->3' sense strand orientation in SpliceAI2 and GeneReg adapters
+- **splicing**: handle boolean masks and deterministic region match in AltSpliceMap
+- **pairs**: share BED coordinate validation and int32 bounds check (#492)
+- reject bad pair tables and keep landmarks with their regions
+- keep strand and landmarks exact for merged pair regions
+- **dataset**: validate BED coordinates in from_svar3 and write (#492)
+- **dataloader**: preserve full ragged shape through shm layout (#491)
+- **tracks**: shift tracks of variant-free haplotypes (changes deterministic=False fixed-length track output)
+- reshuffle StratifiedSampler every epoch
+- **dataloader**: return indices into the full dataset from subsets
+- **dataloader**: count padding when sizing buffered chunks
+- **dataloader**: fresh epoch orders, indices, transforms and samplers in every mode
+- accept array columns and keep masks in with_landmarks
+- **svar3**: raise ValueError for a read-only or aliased landmark_pos
+
+### Refactor
+
+- **splicing**: port Numba kernels to Rust/PyO3 and guard optional triton test
+
+### Perf
+
+- **splicing**: implement Rust-native .gvlsplice v2 codec and streaming batch writes
+- **splicing**: optimize Viterbi/lifting hot paths and add .gvlsplice binary store
+- **svar3**: write multi-contig rows directly to output buffer (#490)
+
 ## v0.46.0 (2026-12-18)
 
 ### Feat
