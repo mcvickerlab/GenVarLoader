@@ -108,6 +108,73 @@ def _sites_to_frame(
     return pl.DataFrame(cols)
 
 
+_RC_TABLE = bytes.maketrans(
+    b"ACGTNacgtn",
+    b"TGCANtgcan",
+)
+
+
+def _revcomp_bytes(seq: bytes) -> bytes:
+    return seq.translate(_RC_TABLE)[::-1]
+
+
+def _extract_flank(reference: Any, chrom: str, start: int, end: int) -> bytes:
+    """Extract ``[start, end)`` from ``reference``, N-padding outside contig bounds."""
+    length = end - start
+    if length <= 0:
+        return b""
+    if reference is None:
+        return b"N" * length
+    ref_contigs = list(reference.contigs)
+    if chrom in ref_contigs:
+        ci = ref_contigs.index(chrom)
+    else:
+        norm = reference.c_map.norm(chrom)
+        if norm is not None and norm in ref_contigs:
+            ci = ref_contigs.index(norm)
+        else:
+            return b"N" * length
+    c_start = int(reference.offsets[ci])
+    c_end = int(reference.offsets[ci + 1])
+    c_len = c_end - c_start
+    clamped_s = max(0, min(start, c_len))
+    clamped_e = max(0, min(end, c_len))
+    left_pad = max(0, clamped_s - start)
+    right_pad = max(0, end - clamped_e)
+    core = bytes(reference.reference[c_start + clamped_s : c_start + clamped_e])
+    return (b"N" * left_pad) + core + (b"N" * right_pad)
+
+
+def _pad_with_flanks(
+    seqs: list[bytes],
+    *,
+    chroms: Sequence[str],
+    starts: NDArray[np.int64],
+    ends: NDArray[np.int64],
+    strand_vals: NDArray[np.int8],
+    n_samples: int,
+    ploidy: int,
+    flank: int,
+    reference: Any,
+    rc_neg: bool,
+) -> list[bytes]:
+    if flank <= 0:
+        return seqs
+    per_hap = n_samples * ploidy
+    out: list[bytes] = []
+    for local_r, chrom in enumerate(chroms):
+        reg_s = int(starts[local_r])
+        reg_e = int(ends[local_r])
+        left_f = _extract_flank(reference, chrom, reg_s - flank, reg_s)
+        right_f = _extract_flank(reference, chrom, reg_e, reg_e + flank)
+        if rc_neg and int(strand_vals[local_r]) == -1:
+            left_f, right_f = _revcomp_bytes(right_f), _revcomp_bytes(left_f)
+        base = local_r * per_hap
+        for offset in range(per_hap):
+            out.append(left_f + seqs[base + offset] + right_f)
+    return out
+
+
 def _write_zarr(
     out_path: Path,
     metadata: SpliceMetadata,
@@ -141,11 +208,11 @@ def _write_zarr(
         for col in df.columns:
             series = df[col]
             if series.dtype == pl.String:
-                grp.create_dataset(
-                    col,
-                    data=np.asarray(series.to_list(), dtype=object),
-                    object_codec=None,
+                values = series.to_list()
+                arr = (
+                    np.asarray(values, dtype=str) if values else np.empty(0, dtype="U1")
                 )
+                grp.create_dataset(col, data=arr)
             else:
                 grp.create_dataset(col, data=series.to_numpy())
 
@@ -155,11 +222,11 @@ def _write_zarr(
         for col in df.columns:
             series = df[col]
             if series.dtype == pl.String:
-                grp.create_dataset(
-                    col,
-                    data=np.asarray(series.to_list(), dtype=object),
-                    object_codec=None,
+                values = series.to_list()
+                arr = (
+                    np.asarray(values, dtype=str) if values else np.empty(0, dtype="U1")
                 )
+                grp.create_dataset(col, data=arr)
             else:
                 grp.create_dataset(col, data=series.to_numpy())
 
@@ -198,13 +265,19 @@ def predict_splicing(
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    work_ds = ds.with_seqs("haplotypes").with_len("ragged")
+    base_ds = ds.with_tracks(False) if ds.active_tracks is not None else ds
+    work_ds = base_ds.with_seqs("haplotypes").with_len("ragged")
     regions_df = work_ds.regions
     n_regions = int(work_ds.n_regions)
     samples = list(work_ds.samples)
     n_samples = len(samples)
     ploidy = int(work_ds.ploidy or 1)
     chroms = regions_df["chrom"].to_list()
+    starts = regions_df["chromStart"].to_numpy().astype(np.int64)
+    ends = regions_df["chromEnd"].to_numpy().astype(np.int64)
+    flank = int(predictor.context_flank)
+    rc_neg = bool(work_ds.rc_neg)
+    reference = work_ds.reference
     if "strand" in regions_df.columns:
         strand_strs = [str(s) for s in regions_df["strand"].to_list()]
         strand_vals: NDArray[np.int8] = np.array(
@@ -222,6 +295,19 @@ def predict_splicing(
         r_end = min(r_start + batch_size, n_regions)
         batch_haps = work_ds[r_start:r_end, :]
         flat_seqs = _flatten_ragged_bytes(batch_haps)
+        if flank > 0:
+            flat_seqs = _pad_with_flanks(
+                flat_seqs,
+                chroms=chroms[r_start:r_end],
+                starts=starts[r_start:r_end],
+                ends=ends[r_start:r_end],
+                strand_vals=strand_vals[r_start:r_end],
+                n_samples=n_samples,
+                ploidy=ploidy,
+                flank=flank,
+                reference=reference,
+                rc_neg=rc_neg,
+            )
         batch_strands = np.repeat(
             strand_vals[r_start:r_end], n_samples * ploidy
         ).astype(np.int8)

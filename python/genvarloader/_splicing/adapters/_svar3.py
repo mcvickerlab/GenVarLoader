@@ -48,6 +48,10 @@ _EVENT_SPECS: tuple[tuple[str, str, str], ...] = (
     ("ds_al", "dp_al", "acceptor_loss"),
 )
 
+_VALID_LOGICAL_KEYS: frozenset[str] = frozenset(
+    {k for ds_k, dp_k, _ in _EVENT_SPECS for k in (ds_k, dp_k)}
+)
+
 _EMPTY_DELTA_SCHEMA: dict[str, Any] = {
     "chrom": pl.String,
     "pos": pl.Int32,
@@ -139,6 +143,13 @@ class Svar3SpliceSource:
             raise ValueError(
                 f"Unknown preset {preset!r}. Expected one of {sorted(_PRESETS)}."
             )
+        if field_map is not None:
+            unknown_keys = sorted(set(field_map.keys()) - _VALID_LOGICAL_KEYS)
+            if unknown_keys:
+                raise ValueError(
+                    f"Unknown field_map key(s): {unknown_keys}. "
+                    f"Valid keys: {sorted(_VALID_LOGICAL_KEYS)}."
+                )
 
         requested_map: dict[str, str] = {}
         if preset is not None:

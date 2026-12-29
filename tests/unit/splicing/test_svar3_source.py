@@ -348,3 +348,96 @@ def test_predict_splicing_sites_parquet(
     df = pl.read_parquet(out_path)
     assert df.height == 4 * 10  # 1 region * 2 samples * 2 ploids * 10 bp
     assert {"donor", "acceptor", "pos", "condition"}.issubset(df.columns)
+
+
+def test_svar3_source_invalid_field_map_key_raises(
+    mini_svar3: tuple[Path, Path],
+) -> None:
+    svar3_path, _ = mini_svar3
+    with pytest.raises(ValueError, match="ds_typo"):
+        Svar3SpliceSource(svar3_path, field_map={"ds_typo": "INFO/DS_DG"})
+
+
+def test_predict_splicing_pads_context_flank(
+    mini_svar3: tuple[Path, Path], tmp_path: Path
+) -> None:
+    svar3_path, fasta = mini_svar3
+    bed = pl.DataFrame(
+        {
+            "chrom": ["chr1", "chr1"],
+            "chromStart": [2, 10],
+            "chromEnd": [12, 20],
+            "strand": ["+", "-"],
+        }
+    )
+    ds = gvl.Dataset.from_svar3(svar3_path, bed, reference=fasta)
+    seen_seqs: list[bytes] = []
+
+    class _FlankRecordingPredictor(_MockDeltaPredictor):
+        @property
+        def context_flank(self) -> int:
+            return 5
+
+        def predict(
+            self,
+            seqs: Sequence[bytes] | Ragged[np.bytes_],
+            strands: NDArray[np.int8],
+            *,
+            conditions: Sequence[str] | None = None,
+        ) -> list[SplicePrediction]:
+            seen_seqs.extend(bytes(s) for s in seqs)  # type: ignore[arg-type]
+            return super().predict(seqs, strands, conditions=conditions)
+
+    out_path = tmp_path / "flank_preds.parquet"
+    predict_splicing(ds, _FlankRecordingPredictor(), out_path, format="parquet")
+    assert len(seen_seqs) == 8
+    # Region 0 [2, 12) with flank 5 -> left flank [-3, 2) has 3 N's + 2 A's
+    assert len(seen_seqs[0]) == 10 + 2 * 5
+    assert seen_seqs[0].startswith(b"NNNAA")
+    assert seen_seqs[0].endswith(b"AAAAA")
+    # Region 1 [10, 20) '-' strand (rc_neg=True) -> revcomp of A ref is T
+    assert len(seen_seqs[4]) == 10 + 2 * 5
+    assert seen_seqs[4].startswith(b"TTTTT")
+    assert seen_seqs[4].endswith(b"TTTTT")
+
+
+def test_predict_splicing_zarr_missing_raises_import_error(
+    mini_svar3: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _block_zarr(name: str, *args: object, **kwargs: object) -> object:
+        if name == "zarr" or name.startswith("zarr."):
+            raise ImportError("No module named 'zarr'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_zarr)
+    svar3_path, fasta = mini_svar3
+    bed = pl.DataFrame(
+        {"chrom": ["chr1"], "chromStart": [0], "chromEnd": [10], "strand": ["+"]}
+    )
+    ds = gvl.Dataset.from_svar3(svar3_path, bed, reference=fasta)
+    with pytest.raises(ImportError, match="zarr"):
+        predict_splicing(
+            ds, _MockDeltaPredictor(), tmp_path / "out.zarr", format="zarr"
+        )
+
+
+def test_predict_splicing_writes_zarr(
+    mini_svar3: tuple[Path, Path], tmp_path: Path
+) -> None:
+    zarr = pytest.importorskip("zarr")
+    svar3_path, fasta = mini_svar3
+    bed = pl.DataFrame(
+        {"chrom": ["chr1"], "chromStart": [0], "chromEnd": [10], "strand": ["+"]}
+    )
+    ds = gvl.Dataset.from_svar3(svar3_path, bed, reference=fasta)
+    out_path = tmp_path / "preds.zarr"
+    res = predict_splicing(ds, _MockDeltaPredictor(), out_path, format="zarr")
+    assert res == out_path
+    root = zarr.open_group(str(out_path), mode="r")
+    assert "metadata" in root.attrs
+    assert "deltas" in root
+    assert len(root["deltas"]["chrom"]) == 4
