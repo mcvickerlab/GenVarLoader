@@ -51,16 +51,33 @@ def _extract_ref_slice(
     return (b"N" * left_pad) + core + (b"N" * right_pad)
 
 
-def _match_contig_idx(reference: Any, chrom: str) -> int:
-    if reference is None:
-        return -1
-    contigs = list(reference.contigs)
-    if chrom in contigs:
-        return contigs.index(chrom)
-    norm = reference.c_map.norm(chrom)
-    if norm is not None and norm in contigs:
-        return contigs.index(norm)
-    return -1
+def _slice_hap_span(
+    reg_hap_bytes: bytes,
+    vs: NDArray[np.int32],
+    vi: NDArray[np.int32],
+    eff_s: int,
+    eff_e: int,
+    q_s: int,
+    q_e: int,
+) -> bytes:
+    """Slice genomic ``[q_s, q_e)`` out of a haplotype spanning ``[eff_s, eff_e)``."""
+    if q_e <= q_s:
+        return b""
+    if q_s == eff_s and q_e == eff_e:
+        return reg_hap_bytes
+    bounds = lift_ref_to_hap(
+        np.array([q_s, q_e - 1], dtype=np.int32),
+        vs,
+        vi,
+        eff_s,
+        eff_e,
+        reverse=False,
+    )
+    ls = int(bounds[0]) if int(bounds[0]) >= 0 else 0
+    le = int(bounds[1]) + 1 if int(bounds[1]) >= 0 else len(reg_hap_bytes)
+    if ls >= le:
+        return b""
+    return reg_hap_bytes[ls:le]
 
 
 def dispatch_predictions(
@@ -385,17 +402,50 @@ def _pack_ragged_int32(
 
 
 def _parse_sample_idx(
-    idx_s: StrIdx, n_samples: int
+    idx_s: StrIdx,
+    n_samples: int,
+    s2i_map: Any = None,
+    sample_subset_idxs: NDArray[np.integer] | None = None,
 ) -> tuple[NDArray[np.intp], tuple[int, ...] | None, bool]:
+    from .._dataset._indexing import is_str_arr, s2i
+
+    if s2i_map is not None and (isinstance(idx_s, str) or is_str_arr(idx_s)):
+        resolved = s2i(idx_s, s2i_map)
+        if sample_subset_idxs is not None:
+            from .._dataset._indexing import _global_input_idxs_to_subset_positions
+
+            resolved = _global_input_idxs_to_subset_positions(
+                resolved,
+                sample_subset_idxs,
+                int(len(s2i_map.keys)),
+                "Sample",
+            )
+        idx_s = resolved
+
     if isinstance(idx_s, (int, np.integer)):
-        return np.atleast_1d(np.asarray(idx_s, dtype=np.intp)), None, True
+        val = int(idx_s)
+        if val < 0:
+            val += n_samples
+        if val < 0 or val >= n_samples:
+            raise IndexError(
+                f"Sample index {int(idx_s)} out of bounds for axis with size {n_samples}."
+            )
+        return np.array([val], dtype=np.intp), None, True
     if isinstance(idx_s, slice):
         return np.arange(n_samples, dtype=np.intp)[idx_s], None, False
     arr = np.asarray(idx_s)
     if arr.dtype == np.bool_:
+        if arr.ndim != 1 or arr.shape[0] != n_samples:
+            raise IndexError(
+                f"Boolean sample mask must be 1-D of length {n_samples}, got shape {arr.shape}."
+            )
         return np.flatnonzero(arr).astype(np.intp), None, False
     reshape = arr.shape if arr.ndim > 1 else None
-    return arr.ravel().astype(np.intp), reshape, False
+    flat = arr.ravel().astype(np.intp)
+    flat = np.where(flat < 0, flat + n_samples, flat)
+    if flat.size > 0 and (int(flat.min()) < 0 or int(flat.max()) >= n_samples):
+        raise IndexError(f"Sample index out of bounds for axis with size {n_samples}.")
+    return flat, reshape, False
 
 
 def _run_alt_splice_decode(
@@ -612,7 +662,13 @@ def getitem_alt_spliced(
 
     tx_abs_idxs, out_reshape_tx, squeeze_tx = alt.map.parse_rows(r_raw)
     all_samples = view.idxer.samples
-    s_local, _out_reshape_s, squeeze_s = _parse_sample_idx(s_raw, len(all_samples))
+    sample_subset = view.idxer.sample_subset_idxs
+    s_local, _out_reshape_s, squeeze_s = _parse_sample_idx(
+        s_raw,
+        len(all_samples),
+        s2i_map=view.idxer.s2i_map,
+        sample_subset_idxs=sample_subset,
+    )
     sel_samples = [all_samples[int(i)] for i in s_local]
     n_tx = int(len(tx_abs_idxs))
     n_s = len(sel_samples)
@@ -650,17 +706,39 @@ def getitem_alt_spliced(
             np.asarray(full_map.ref_exon_ends.data[s_off2:e_off2], dtype=np.int32)
         )
 
-    # Build flat (region, sample) indices into the FULL dataset
-    sample_subset = view.idxer.sample_subset_idxs
+    # Map input BED/sample indices through on-disk index tables.
+    disk_reg = np.asarray(view.idxer.full_region_idxs[tx_to_reg], dtype=np.intp)
     abs_s_idxs = s_local if sample_subset is None else sample_subset[s_local]
+    disk_s = np.asarray(view.idxer.full_sample_idxs[abs_s_idxs], dtype=np.intp)
     full_n_s = view.idxer.full_shape[1]
-    reg_grid = np.repeat(tx_to_reg, n_s)
-    s_grid = np.tile(abs_s_idxs, n_tx)
+    reg_grid = np.repeat(disk_reg, n_s)
+    s_grid = np.tile(disk_s, n_tx)
     flat_idx = (reg_grid * full_n_s + s_grid).astype(np.intp)
-    reg_arr = view.full_regions[reg_grid]
+    reg_arr = view.full_regions[reg_grid].copy()
+
+    # On SVAR3, expand the query window to cover [tx_start - flank, tx_end + flank)
+    # clamped to [0, contig_len) so variants inside the flank are reconstructed.
+    query_haps = haps
+    if is_svar3 and flank > 0:
+        exp_input = haps.input_regions.copy()
+        for t in range(n_tx):
+            dr = int(disk_reg[t])
+            ci = int(view.full_regions[dr, 0])
+            c_len = int(reference.offsets[ci + 1] - reference.offsets[ci])
+            reg_s = int(view.full_regions[dr, 1])
+            reg_e = int(view.full_regions[dr, 2])
+            eff_s = max(0, min(reg_s, int(tx_starts[t]) - flank))
+            eff_e = min(c_len, max(reg_e, int(tx_ends[t]) + flank))
+            row_start = t * n_s
+            row_end = row_start + n_s
+            reg_arr[row_start:row_end, 1] = np.int32(eff_s)
+            reg_arr[row_start:row_end, 2] = np.int32(eff_e)
+            exp_input[dr, 1] = np.int32(min(int(exp_input[dr, 1]), eff_s))
+            exp_input[dr, 2] = np.int32(max(int(exp_input[dr, 2]), eff_e))
+        query_haps = replace(haps, input_regions=exp_input, windows=None)
 
     # Reconstruct containing region haplotypes in genomic '+' orientation (to_rc=None)
-    raw_haps, *_ = haps.get_haps_and_shifts(
+    raw_haps, *_ = query_haps.get_haps_and_shifts(
         idx=flat_idx,
         regions=reg_arr,
         output_length="ragged",
@@ -670,18 +748,18 @@ def getitem_alt_spliced(
         to_rc=None,
     )
     var_starts_per_hap, var_ilens_per_hap = _extract_svar_hap_variants(
-        haps, flat_idx, reg_arr, is_svar3, ploidy
+        query_haps, flat_idx, reg_arr, is_svar3, ploidy
     )
 
     # Extract contig metadata
     contigs = list(reference.contigs)
-    tx_contig_idxs = view.full_regions[tx_to_reg, 0].astype(np.int32)
+    tx_contig_idxs = view.full_regions[disk_reg, 0].astype(np.int32)
     tx_contig_names = [
         contigs[int(ci)] if 0 <= int(ci) < len(contigs) else str(int(ci))
         for ci in tx_contig_idxs
     ]
 
-    # Slice transcript span [tx_start, tx_end) from containing region haplotype & pad flanks
+    # Slice transcript span [tx_start, tx_end) + variant-aware flanks from reg_hap_bytes
     raw_data = np.asarray(raw_haps.data)
     raw_offsets = np.asarray(raw_haps.offsets, dtype=np.int64).reshape(-1)
     hap_seqs: list[bytes] = []
@@ -689,26 +767,31 @@ def getitem_alt_spliced(
     warned_this_call = False
 
     for t in range(n_tx):
-        reg_i = int(tx_to_reg[t])
+        disk_reg_i = int(disk_reg[t])
         ci = int(tx_contig_idxs[t])
-        reg_s = int(view.full_regions[reg_i, 1])
-        reg_e = int(view.full_regions[reg_i, 2])
+        orig_reg_s = int(view.full_regions[disk_reg_i, 1])
+        orig_reg_e = int(view.full_regions[disk_reg_i, 2])
+        eff_s = int(reg_arr[t * n_s, 1])
+        eff_e = int(reg_arr[t * n_s, 2])
         tx_s = int(tx_starts[t])
         tx_e = int(tx_ends[t])
         rev = view.rc_neg and int(tx_strands[t]) == -1
 
-        # Outer flanks needed beyond the transcript span
-        left_flank_seq = (
-            _extract_ref_slice(reference, ci, tx_s - flank, tx_s) if flank > 0 else b""
+        left_pad_ref = (
+            _extract_ref_slice(reference, ci, tx_s - flank, eff_s)
+            if flank > 0 and tx_s - flank < eff_s
+            else b""
         )
-        right_flank_seq = (
-            _extract_ref_slice(reference, ci, tx_e, tx_e + flank) if flank > 0 else b""
+        right_pad_ref = (
+            _extract_ref_slice(reference, ci, eff_e, tx_e + flank)
+            if flank > 0 and tx_e + flank > eff_e
+            else b""
         )
 
         if (
             not is_svar3
             and flank > 0
-            and (tx_s - flank < reg_s or tx_e + flank > reg_e)
+            and (tx_s - flank < orig_reg_s or tx_e + flank > orig_reg_e)
             and not alt._warned_narrow_flank[0]
             and not warned_this_call
         ):
@@ -723,6 +806,9 @@ def getitem_alt_spliced(
             alt._warned_narrow_flank[0] = True
             warned_this_call = True
 
+        left_hap_s = max(eff_s, tx_s - flank)
+        right_hap_e = min(eff_e, tx_e + flank)
+
         for s_i in range(n_s):
             q_idx = t * n_s + s_i
             for p_i in range(ploidy):
@@ -731,28 +817,25 @@ def getitem_alt_spliced(
                 b_e = int(raw_offsets[cell + 1])
                 reg_hap_bytes = raw_data[b_s:b_e].tobytes()
 
-                # Compute local [tx_start, tx_end) bounds inside reg_hap_bytes via lift_ref_to_hap
-                # (exact even with indels in [reg_start, tx_start) or inside [tx_start, tx_end)).
                 vs = var_starts_per_hap[cell]
                 vi = var_ilens_per_hap[cell]
-                if tx_s == reg_s and tx_e == reg_e:
-                    inner = reg_hap_bytes
-                else:
-                    bounds = lift_ref_to_hap(
-                        np.array([tx_s, tx_e - 1], dtype=np.int32),
-                        vs,
-                        vi,
-                        reg_s,
-                        reg_e,
-                        reverse=False,
+                inner = _slice_hap_span(reg_hap_bytes, vs, vi, eff_s, eff_e, tx_s, tx_e)
+                left_hap_seq = (
+                    _slice_hap_span(
+                        reg_hap_bytes, vs, vi, eff_s, eff_e, left_hap_s, tx_s
                     )
-                    ls = int(bounds[0]) if int(bounds[0]) >= 0 else 0
-                    le = (
-                        int(bounds[1]) + 1
-                        if int(bounds[1]) >= 0
-                        else len(reg_hap_bytes)
+                    if flank > 0
+                    else b""
+                )
+                right_hap_seq = (
+                    _slice_hap_span(
+                        reg_hap_bytes, vs, vi, eff_s, eff_e, tx_e, right_hap_e
                     )
-                    inner = reg_hap_bytes[ls:le]
+                    if flank > 0
+                    else b""
+                )
+                left_flank_seq = left_pad_ref + left_hap_seq
+                right_flank_seq = right_hap_seq + right_pad_ref
 
                 if rev:
                     inner_5p = _revcomp_bytes(inner)

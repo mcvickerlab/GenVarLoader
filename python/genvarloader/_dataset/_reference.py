@@ -413,6 +413,7 @@ class RefDataset(Generic[T]):
                 )
 
         out = replace(self, output_length=output_length)
+        out._alt_splice = self._alt_splice
         out._check_valid_state()
         return out
 
@@ -459,6 +460,7 @@ class RefDataset(Generic[T]):
                 to_evolve["splice_info"] = splice_info
 
         out = replace(self, **to_evolve)
+        out._alt_splice = self._alt_splice
 
         if splice_info is not None:
             out._splice_map = new_sm
@@ -469,6 +471,10 @@ class RefDataset(Generic[T]):
 
     def subset_to(self, regions: StrIdx):
         """Subset the dataset to a subset of regions (or transcripts, when spliced)."""
+        if self._alt_splice is not None:
+            self._alt_splice = self._alt_splice.subset_to(regions)
+            return self
+
         if self._splice_map is not None:
             new_map = self._splice_map.subset_to(regions)
             flat = new_map.splice_map.to_packed().data
@@ -500,6 +506,8 @@ class RefDataset(Generic[T]):
 
     def to_full_dataset(self) -> Self:
         """Reset the dataset to the full dataset."""
+        if self._alt_splice is not None:
+            self._alt_splice = self._alt_splice.to_full()
         if self._splice_map is not None:
             self._splice_map = self._splice_map.to_full()
         self._subset_bed = self.full_bed

@@ -394,11 +394,6 @@ def test_indel_deleted_donor_plus_and_minus_strand(alt_splice_env):
     )
     # + strand: S0 hap 0 has 3bp deletion removing genomic 39..41 (donor 39).
     # Remaining exon1 is [10, 39) -> 29 'C's. Cryptic donor at local 28 (genomic 38) splices to 70/140.
-    pred_pos = FakePredictor(
-        donors={28: [0.99], 29: [0.95], 96: [0.95], 99: [0.95]},
-        acceptors={67: [0.95], 70: [0.95], 137: [0.95], 140: [0.95]},
-        conditions=("heart",),
-    )
 
     def _d_fn(idx, inner, strand, cond_idxs, d_arr):
         if len(inner) == 167:
@@ -575,6 +570,220 @@ def test_order_independent_compatibility_guards(alt_splice_env):
     # to_dataloader(mode="double_buffered")
     with pytest.raises(ValueError):
         alt_ds.to_dataloader(mode="double_buffered")
+
+    # with_tracks order-independent guard (when a track exists on the dataset)
+    bw_bed = alt_splice_env["region_bed"]
+    tmp = alt_splice_env["tmp_path"]
+    trk_gvl = tmp / "trk_ds.gvl"
+    trk_df = pl.DataFrame(
+        {
+            "sample_id": ["S0", "S1"],
+            "chrom": ["chr1", "chr1"],
+            "start": [10, 10],
+            "end": [180, 180],
+            "value": [1.0, 2.0],
+        }
+    )
+    gvl.write(
+        trk_gvl,
+        bw_bed,
+        variants=alt_splice_env["vcf_gz"],
+        tracks=[gvl.Table("trk", trk_df)],
+        overwrite=True,
+    )
+    ds_trk = gvl.Dataset.open(trk_gvl, reference=alt_splice_env["ref"])
+    with pytest.raises(ValueError):
+        ds_trk.with_alt_splicing(alt_splice_env["gtf_pos"], pred)
+    with pytest.raises(ValueError):
+        ds_trk.with_tracks(False).with_alt_splicing(
+            alt_splice_env["gtf_pos"], pred
+        ).with_tracks(["trk"])
+
+
+def test_ref_dataset_preserves_alt_splice_and_guards(alt_splice_env):
+    ref_ds = gvl.RefDataset(
+        alt_splice_env["ref"],
+        alt_splice_env["region_bed"],
+        rc_neg=True,
+    )
+    pred = FakePredictor(
+        donors={29: [0.95], 99: [0.95]},
+        acceptors={70: [0.95], 140: [0.95]},
+        conditions=("heart",),
+    )
+    alt_ref = ref_ds.with_alt_splicing(alt_splice_env["gtf_neg"], pred, top_k=1)
+
+    with pytest.raises(ValueError):
+        alt_ref.with_len(50)
+    with pytest.raises(ValueError):
+        alt_ref.with_settings(jitter=2)
+
+    # Valid setting change preserves _alt_splice
+    alt_ref_fwd = alt_ref.with_settings(rc_neg=False)
+    assert alt_ref_fwd._alt_splice is not None
+    out_fwd = alt_ref_fwd[:]
+    assert out_fwd.shape == (1, None)
+
+    # subset_to & to_full_dataset on RefDataset with alt splicing
+    gtf_two = pl.concat(
+        [
+            alt_splice_env["gtf_neg"],
+            alt_splice_env["gtf_neg"].with_columns(
+                pl.lit("TX_NEG2").alias("transcript_id")
+            ),
+        ]
+    )
+    alt_two = ref_ds.with_alt_splicing(gtf_two, pred, top_k=1)
+    assert alt_two.shape == (2,)
+    alt_two.subset_to(["TX_NEG2"])
+    assert alt_two.shape == (1,)
+    assert alt_two[:].shape == (1, None)
+    alt_two.to_full_dataset()
+    assert alt_two.shape == (2,)
+
+
+def test_variant_aware_flank_slicing_svar3_and_widened_svar1(tmp_path: Path):
+    # 200 bp contig with an SNP at 0-based 5 (1-based POS=6: A->G) in left flank
+    # for transcript TX1 [10, 180) with context_flank=10.
+    ref_seq = _make_ref_seq()
+    assert ref_seq[5] == "A"
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(f">chr1\n{ref_seq}\n")
+    ref = gvl.Reference.from_path(fasta)
+
+    vcf = tmp_path / "flank_vars.vcf"
+    vcf.write_text(
+        "\n".join(
+            [
+                "##fileformat=VCFv4.2",
+                "##contig=<ID=chr1,length=200>",
+                '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\tS1",
+                "chr1\t6\t.\tA\tG\t.\t.\t.\tGT\t1|0\t0|0",
+            ]
+        )
+        + "\n"
+    )
+    gz = _bgzip_and_index(vcf)
+    svar3_path = tmp_path / "flank_vars.svar3"
+    SparseVar3.from_vcf(svar3_path, gz, overwrite=True)
+
+    gtf_pos = pl.DataFrame(
+        {
+            "chrom": ["chr1", "chr1", "chr1"],
+            "chromStart": [10, 80, 150],
+            "chromEnd": [40, 110, 180],
+            "strand": ["+", "+", "+"],
+            "transcript_id": ["TX1", "TX1", "TX1"],
+            "exon_number": [1, 2, 3],
+        }
+    )
+
+    # 1) SVAR3 with narrow BED [10, 180) expands window to [0, 190) and sees SNP at pos 5
+    narrow_bed = pl.DataFrame(
+        {"chrom": ["chr1"], "chromStart": [10], "chromEnd": [180], "strand": ["+"]}
+    )
+    ds_svar3 = gvl.Dataset.from_svar3(svar3_path, narrow_bed, ref)
+    pred_svar3 = FakePredictor(conditions=("heart",), context_flank=10)
+    ds_svar3.with_alt_splicing(gtf_pos, pred_svar3, top_k=1)[:]
+    # S0 hap 0 carries G at index 5; S0 hap 1 carries A
+    assert chr(pred_svar3.last_seqs[0][5]) == "G"
+    assert chr(pred_svar3.last_seqs[1][5]) == "A"
+
+    # 2) Widened SVAR1 BED [0, 200) includes the flank variant without warning
+    wide_bed = pl.DataFrame(
+        {"chrom": ["chr1"], "chromStart": [0], "chromEnd": [200], "strand": ["+"]}
+    )
+    gvl_dir = tmp_path / "wide.gvl"
+    gvl.write(gvl_dir, wide_bed, variants=gz, overwrite=True)
+    ds_svar1 = gvl.Dataset.open(gvl_dir, reference=ref)
+    pred_svar1 = FakePredictor(conditions=("heart",), context_flank=10)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ds_svar1.with_alt_splicing(gtf_pos, pred_svar1, top_k=1)[:]
+    assert not [w for w in caught if issubclass(w.category, UserWarning)]
+    assert chr(pred_svar1.last_seqs[0][5]) == "G"
+    assert chr(pred_svar1.last_seqs[1][5]) == "A"
+
+
+def test_unsorted_input_bed_rows_map_correctly(tmp_path: Path):
+    # 700 bp contig with distinct bases in [100, 150) (all 'C') and [500, 550) (all 'G')
+    seq = ["A"] * 700
+    for i in range(100, 150):
+        seq[i] = "C"
+    for i in range(500, 550):
+        seq[i] = "G"
+    fasta = tmp_path / "unsorted.fa"
+    fasta.write_text(f">chr1\n{''.join(seq)}\n")
+    ref = gvl.Reference.from_path(fasta)
+
+    vcf = tmp_path / "empty.vcf"
+    vcf.write_text(
+        "\n".join(
+            [
+                "##fileformat=VCFv4.2",
+                "##contig=<ID=chr1,length=700>",
+                '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\tS1",
+                "chr1\t101\t.\tC\tT\t.\t.\t.\tGT\t1|0\t0|0",
+            ]
+        )
+        + "\n"
+    )
+    gz = _bgzip_and_index(vcf)
+
+    # Region at start=500 listed BEFORE start=100 (unsorted input BED!)
+    unsorted_bed = pl.DataFrame(
+        {
+            "chrom": ["chr1", "chr1"],
+            "chromStart": [500, 100],
+            "chromEnd": [550, 150],
+            "strand": ["+", "+"],
+        }
+    )
+    gvl_dir = tmp_path / "unsorted.gvl"
+    gvl.write(gvl_dir, unsorted_bed, variants=gz, overwrite=True)
+
+    gtf = pl.DataFrame(
+        {
+            "chrom": ["chr1", "chr1"],
+            "chromStart": [500, 100],
+            "chromEnd": [550, 150],
+            "strand": ["+", "+"],
+            "transcript_id": ["TX_G", "TX_C"],
+            "exon_number": [1, 1],
+        }
+    )
+    ds = gvl.Dataset.open(gvl_dir, reference=ref)
+    pred = FakePredictor(conditions=("heart",))
+    alt_ds = ds.with_alt_splicing(gtf, pred, top_k=1)
+
+    out = alt_ds[:]
+    assert _to_bytes(out[0, 0, 0]) == b"G" * 50
+    assert _to_bytes(out[1, 0, 0]) == b"T" + (b"C" * 49)
+    assert _to_bytes(out[1, 0, 1]) == b"C" * 50
+
+
+def test_sample_indexing_negative_and_string_names(alt_splice_env):
+    ds = gvl.Dataset.from_svar3(
+        alt_splice_env["svar3_path"],
+        alt_splice_env["region_bed"],
+        alt_splice_env["ref"],
+    )
+    pred = FakePredictor(
+        donors={29: [0.95], 99: [0.95]},
+        acceptors={70: [0.95], 140: [0.95]},
+        conditions=("heart",),
+    )
+    alt_ds = ds.with_alt_splicing(alt_splice_env["gtf_pos"], pred, top_k=1)
+
+    # S0 hap 0 has the 3bp deletion (87 bp); S1 hap 0 is ref (90 bp)
+    last_sample = alt_ds[:, -1]
+    assert len(_to_bytes(last_sample[0, 0])) == 90
+
+    s0 = alt_ds[:, "S0"]
+    assert len(_to_bytes(s0[0, 0])) == 87
+    assert len(_to_bytes(s0[0, 1])) == 90
 
 
 def test_lazy_imports_clean_subprocess():
