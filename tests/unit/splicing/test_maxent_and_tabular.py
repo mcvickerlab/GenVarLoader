@@ -613,3 +613,139 @@ class TestFromZarr:
                     ["sA"],
                     ploidy=1,
                 )
+
+    def test_columnar_zarr_roundtrip_haplotype_coords_nonzero_offset(
+        self, tmp_path: Path
+    ) -> None:
+        from types import SimpleNamespace
+
+        from genvarloader._splicing._ir import (
+            JunctionEdges,
+            SiteSignals,
+            SplicePrediction,
+        )
+        from genvarloader._splicing._materialize import (
+            _junctions_to_frame,
+            _sites_to_frame,
+            _write_zarr,
+        )
+
+        class _MemGroup(dict):  # type: ignore[type-arg]
+            def __init__(self) -> None:
+                super().__init__()
+                self.attrs: dict[str, object] = {}
+
+            def create_group(self, name: str) -> "_MemGroup":
+                sub = _MemGroup()
+                self[name] = sub
+                return sub
+
+            def create_dataset(self, name: str, data: np.ndarray) -> np.ndarray:
+                arr = np.asarray(data)
+                self[name] = arr
+                return arr
+
+        stores: dict[str, _MemGroup] = {}
+
+        def _open_group(path: str, mode: str = "r") -> _MemGroup:
+            if mode == "w":
+                stores[path] = _MemGroup()
+            return stores[path]
+
+        fake_zarr = SimpleNamespace(open_group=_open_group)
+
+        meta = SpliceMetadata(
+            model_id="hap_model",
+            score_scale=ScoreScale.LOGIT,
+            conditions=("condA",),
+            coord_space="haplotype",
+            site_anchor=SiteAnchor.EXONIC_BOUNDARY,
+        )
+        # Two regions on chr2 at non-zero genomic offsets (start >= L=100)
+        pred_r0 = SplicePrediction(
+            metadata=meta,
+            sites=SiteSignals(
+                donor=np.array([[2.5]], dtype=np.float32),
+                acceptor=np.array([[1.5]], dtype=np.float32),
+                positions=np.array([20], dtype=np.int32),
+            ),
+            junctions=JunctionEdges(
+                intron_starts=np.array([21], dtype=np.int32),
+                intron_ends=np.array([60], dtype=np.int32),
+                scores=np.array([[3.2]], dtype=np.float32),
+            ),
+        )
+        pred_r1 = SplicePrediction(
+            metadata=meta,
+            sites=SiteSignals(
+                donor=np.array([[4.5]], dtype=np.float32),
+                acceptor=np.array([[3.5]], dtype=np.float32),
+                positions=np.array([15], dtype=np.int32),
+            ),
+            junctions=JunctionEdges(
+                intron_starts=np.array([16], dtype=np.int32),
+                intron_ends=np.array([70], dtype=np.int32),
+                scores=np.array([[5.1]], dtype=np.float32),
+            ),
+        )
+
+        s0 = _sites_to_frame(
+            pred_r0,
+            region_idx=0,
+            region_start=1000,
+            region_end=1100,
+            sample="s0",
+            ploid=0,
+            chrom="chr2",
+            strand_str="+",
+        )
+        s1 = _sites_to_frame(
+            pred_r1,
+            region_idx=1,
+            region_start=2000,
+            region_end=2100,
+            sample="s0",
+            ploid=0,
+            chrom="chr2",
+            strand_str="+",
+        )
+        j0 = _junctions_to_frame(
+            pred_r0,
+            region_idx=0,
+            region_start=1000,
+            region_end=1100,
+            sample="s0",
+            ploid=0,
+            chrom="chr2",
+            strand_str="+",
+        )
+        j1 = _junctions_to_frame(
+            pred_r1,
+            region_idx=1,
+            region_start=2000,
+            region_end=2100,
+            sample="s0",
+            ploid=0,
+            chrom="chr2",
+            strand_str="+",
+        )
+        assert s0 is not None and s1 is not None and j0 is not None and j1 is not None
+
+        out_path = tmp_path / "hap_preds.zarr"
+        with patch.dict(sys.modules, {"zarr": fake_zarr}):
+            _write_zarr(out_path, meta, [], [s0, s1], [j0, j1])
+            src = from_zarr(out_path)
+            assert src.metadata.coord_space == "haplotype"
+            # Query region 1 alone (chr2:2000-2100) — must not be dropped or mixed with region 0
+            regions = np.array([[1, 2000, 2100, 1]], dtype=np.int32)
+            fetched = src.fetch(regions, ["chr1", "chr2"], ["s0"], ploidy=1)
+            assert len(fetched) == 1
+            p = fetched[0]
+            assert p.sites is not None and p.sites.positions is not None
+            np.testing.assert_array_equal(p.sites.positions, [15])
+            assert p.sites.donor is not None
+            np.testing.assert_allclose(p.sites.donor, [[4.5]])
+            assert p.junctions is not None
+            np.testing.assert_array_equal(p.junctions.intron_starts, [16])
+            np.testing.assert_array_equal(p.junctions.intron_ends, [70])
+            np.testing.assert_allclose(p.junctions.scores, [[5.1]])

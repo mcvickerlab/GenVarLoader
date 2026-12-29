@@ -875,6 +875,7 @@ class _ColumnarZarrSource:
     def _slice_cell(
         self,
         df: pl.DataFrame | None,
+        region_pos: int,
         chrom: str,
         start: int,
         end: int,
@@ -886,7 +887,18 @@ class _ColumnarZarrSource:
     ) -> pl.DataFrame | None:
         if df is None:
             return None
-        if is_junction:
+        if self._metadata.coord_space == "haplotype":
+            if "region_start" in df.columns and "region_end" in df.columns:
+                mask = (
+                    (pl.col("chrom") == chrom)
+                    & (pl.col("region_start") == start)
+                    & (pl.col("region_end") == end)
+                )
+            elif "region_idx" in df.columns:
+                mask = (pl.col("chrom") == chrom) & (pl.col("region_idx") == region_pos)
+            else:
+                mask = pl.col("chrom") == chrom
+        elif is_junction:
             mask = (
                 (pl.col("chrom") == chrom)
                 & (pl.col("intron_start") >= start)
@@ -941,6 +953,7 @@ class _ColumnarZarrSource:
             if self._is_sample_agnostic:
                 s_sub = self._slice_cell(
                     self._sites,
+                    i,
                     chrom,
                     start,
                     end,
@@ -951,6 +964,7 @@ class _ColumnarZarrSource:
                 )
                 j_sub = self._slice_cell(
                     self._junctions,
+                    i,
                     chrom,
                     start,
                     end,
@@ -961,6 +975,7 @@ class _ColumnarZarrSource:
                 )
                 d_sub = self._slice_cell(
                     self._deltas,
+                    i,
                     chrom,
                     start,
                     end,
@@ -990,6 +1005,7 @@ class _ColumnarZarrSource:
                     for p in range(ploidy):
                         s_sub = self._slice_cell(
                             self._sites,
+                            i,
                             chrom,
                             start,
                             end,
@@ -1000,6 +1016,7 @@ class _ColumnarZarrSource:
                         )
                         j_sub = self._slice_cell(
                             self._junctions,
+                            i,
                             chrom,
                             start,
                             end,
@@ -1010,6 +1027,7 @@ class _ColumnarZarrSource:
                         )
                         d_sub = self._slice_cell(
                             self._deltas,
+                            i,
                             chrom,
                             start,
                             end,

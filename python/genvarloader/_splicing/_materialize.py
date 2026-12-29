@@ -48,6 +48,8 @@ def _sites_to_frame(
     pred: SplicePrediction,
     *,
     region_idx: int,
+    region_start: int,
+    region_end: int,
     sample: str,
     ploid: int,
     chrom: str,
@@ -79,6 +81,12 @@ def _sites_to_frame(
     cols: dict[str, pl.Series] = {
         "region_idx": pl.Series(
             np.full(n_cond * seq_len, region_idx, dtype=np.int32), dtype=pl.Int32
+        ),
+        "region_start": pl.Series(
+            np.full(n_cond * seq_len, region_start, dtype=np.int32), dtype=pl.Int32
+        ),
+        "region_end": pl.Series(
+            np.full(n_cond * seq_len, region_end, dtype=np.int32), dtype=pl.Int32
         ),
         "sample": pl.Series([sample] * (n_cond * seq_len), dtype=pl.String),
         "ploid": pl.Series(
@@ -178,6 +186,8 @@ def _junctions_to_frame(
     pred: SplicePrediction,
     *,
     region_idx: int,
+    region_start: int,
+    region_end: int,
     sample: str,
     ploid: int,
     chrom: str,
@@ -194,6 +204,12 @@ def _junctions_to_frame(
         {
             "region_idx": pl.Series(
                 np.full(total, region_idx, dtype=np.int32), dtype=pl.Int32
+            ),
+            "region_start": pl.Series(
+                np.full(total, region_start, dtype=np.int32), dtype=pl.Int32
+            ),
+            "region_end": pl.Series(
+                np.full(total, region_end, dtype=np.int32), dtype=pl.Int32
             ),
             "sample": pl.Series([sample] * total, dtype=pl.String),
             "ploid": pl.Series(np.full(total, ploid, dtype=np.int32), dtype=pl.Int32),
@@ -356,6 +372,8 @@ def predict_splicing(
         for local_r in range(r_end - r_start):
             global_r = r_start + local_r
             chrom = chroms[global_r]
+            reg_start = int(starts[global_r])
+            reg_end = int(ends[global_r])
             strand_str = strand_strs[global_r]
             for s_idx, sample in enumerate(samples):
                 for p_idx in range(ploidy):
@@ -372,6 +390,16 @@ def predict_splicing(
                                     np.full(h, global_r, dtype=np.int32),
                                     dtype=pl.Int32,
                                 ),
+                                pl.Series(
+                                    "region_start",
+                                    np.full(h, reg_start, dtype=np.int32),
+                                    dtype=pl.Int32,
+                                ),
+                                pl.Series(
+                                    "region_end",
+                                    np.full(h, reg_end, dtype=np.int32),
+                                    dtype=pl.Int32,
+                                ),
                                 pl.Series("sample", [sample] * h, dtype=pl.String),
                                 pl.Series(
                                     "ploid",
@@ -384,6 +412,8 @@ def predict_splicing(
                         s_df = _sites_to_frame(
                             pred,
                             region_idx=global_r,
+                            region_start=reg_start,
+                            region_end=reg_end,
                             sample=sample,
                             ploid=p_idx,
                             chrom=chrom,
@@ -395,6 +425,8 @@ def predict_splicing(
                         j_df = _junctions_to_frame(
                             pred,
                             region_idx=global_r,
+                            region_start=reg_start,
+                            region_end=reg_end,
                             sample=sample,
                             ploid=p_idx,
                             chrom=chrom,
