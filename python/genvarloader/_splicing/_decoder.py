@@ -263,6 +263,67 @@ def _combine_deltas(
     return min(max(_sigmoid_scalar(base_logit + delta_logit), _EPS), 1.0 - _EPS)
 
 
+class _IRMeanLookup:
+    """Fast O(1) dense / O(log S) sparse intron-retention mean lookup."""
+
+    __slots__ = ("_is_dense", "_prefix_sum", "_prefix_cnt", "_pos", "_vals", "_ir_len")
+
+    def __init__(self, sites: SiteSignals | None, condition_idx: int) -> None:
+        self._is_dense = False
+        self._prefix_sum: NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        self._prefix_cnt: NDArray[np.int64] = np.empty(0, dtype=np.int64)
+        self._pos: NDArray[np.int32] = np.empty(0, dtype=np.int32)
+        self._vals: NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        self._ir_len = 0
+
+        if sites is None or sites.intron_retention is None:
+            return
+        ir_row = sites.intron_retention[condition_idx]
+        if sites.positions is None:
+            self._is_dense = True
+            self._ir_len = int(ir_row.shape[0])
+            finite = np.isfinite(ir_row)
+            clean = np.where(finite, ir_row.astype(np.float64), 0.0)
+            self._prefix_sum = np.empty(self._ir_len + 1, dtype=np.float64)
+            self._prefix_sum[0] = 0.0
+            np.cumsum(clean, out=self._prefix_sum[1:])
+            self._prefix_cnt = np.empty(self._ir_len + 1, dtype=np.int64)
+            self._prefix_cnt[0] = 0
+            np.cumsum(finite.astype(np.int64), out=self._prefix_cnt[1:])
+        else:
+            pos = sites.positions
+            finite = np.isfinite(ir_row)
+            if np.any(finite):
+                p_f = pos[finite]
+                v_f = ir_row[finite].astype(np.float64)
+                order = np.argsort(p_f, kind="mergesort")
+                self._pos = p_f[order]
+                self._vals = v_f[order]
+                self._prefix_sum = np.empty(self._vals.shape[0] + 1, dtype=np.float64)
+                self._prefix_sum[0] = 0.0
+                np.cumsum(self._vals, out=self._prefix_sum[1:])
+
+    def mean(self, intron_start: int, intron_end: int) -> float:
+        if intron_end <= intron_start:
+            return 0.0
+        if self._is_dense:
+            a = max(intron_start, 0)
+            b = min(intron_end, self._ir_len)
+            if b <= a:
+                return 0.0
+            cnt = int(self._prefix_cnt[b] - self._prefix_cnt[a])
+            if cnt == 0:
+                return 0.0
+            return float((self._prefix_sum[b] - self._prefix_sum[a]) / float(cnt))
+        if self._pos.shape[0] == 0:
+            return 0.0
+        lo = int(np.searchsorted(self._pos, intron_start, side="left"))
+        hi = int(np.searchsorted(self._pos, intron_end, side="left"))
+        if hi <= lo:
+            return 0.0
+        return float((self._prefix_sum[hi] - self._prefix_sum[lo]) / float(hi - lo))
+
+
 def _compute_pass_scores(
     nodes: list[int],
     sites: SiteSignals | None,
@@ -270,52 +331,17 @@ def _compute_pass_scores(
     base_pass_score: float,
     ir_weight: float,
 ) -> NDArray[np.float32]:
+    """Return flat pass-edge scores.
+
+    IR modulation is applied directly as ``-ir_weight * mean_ir(intron)`` on
+    intron edges in ``_build_graph`` so pass scores remain strictly invariant
+    to internal candidate nodes and immune to multi-intron / background dilution.
+    """
+    del sites, condition_idx, ir_weight
     m = len(nodes)
     if m <= 1:
         return np.empty(0, dtype=np.float32)
-    pass_scores = np.full(m - 1, np.float32(base_pass_score), dtype=np.float32)
-    if sites is None or sites.intron_retention is None or ir_weight == 0.0:
-        return pass_scores
-
-    ir_row = sites.intron_retention[condition_idx]
-    if sites.positions is None:
-        ir_len = ir_row.shape[0]
-        # Compute contiguous nonzero finite run lengths so splitting an intron
-        # at intermediate candidate nodes preserves the total IR pass score.
-        active = np.isfinite(ir_row) & (ir_row != 0.0)
-        contrib = np.zeros(ir_len, dtype=np.float64)
-        start = 0
-        while start < ir_len:
-            if not active[start]:
-                start += 1
-                continue
-            end = start + 1
-            while end < ir_len and active[end]:
-                end += 1
-            run_len = float(end - start)
-            contrib[start:end] = ir_row[start:end].astype(np.float64) / run_len
-            start = end
-        for idx in range(m - 1):
-            a = max(nodes[idx], 0)
-            b = min(nodes[idx + 1], ir_len)
-            if b > a:
-                total = float(np.sum(contrib[a:b]))
-                if total != 0.0:
-                    pass_scores[idx] = np.float32(base_pass_score + ir_weight * total)
-    else:
-        pos = sites.positions
-        finite_vals = np.isfinite(ir_row) & (ir_row != 0.0)
-        n_active = int(np.sum(finite_vals))
-        if n_active > 0:
-            denom = float(n_active)
-            for idx in range(m - 1):
-                lo = nodes[idx]
-                hi = nodes[idx + 1]
-                mask = (pos >= lo) & (pos < hi) & finite_vals
-                if np.any(mask):
-                    total = float(np.sum(ir_row[mask].astype(np.float64))) / denom
-                    pass_scores[idx] = np.float32(base_pass_score + ir_weight * total)
-    return pass_scores
+    return np.full(m - 1, np.float32(base_pass_score), dtype=np.float32)
 
 
 def _extract_ref_sites(
@@ -523,6 +549,12 @@ class ViterbiDecoder:
             node_set.update(ref_donors)
             node_set.update(ref_acceptors)
 
+        ir_lookup = (
+            _IRMeanLookup(prediction.sites, condition_idx)
+            if self.ir_weight != 0.0
+            else None
+        )
+
         # Mode 1: Junction-native (and hybrid with SiteSignals.intron_retention)
         if prediction.junctions is not None:
             jxn = prediction.junctions
@@ -541,6 +573,8 @@ class ViterbiDecoder:
                     continue
                 if (d, a) in ref_junctions:
                     sc += self.ref_anchor_bonus
+                if ir_lookup is not None:
+                    sc -= self.ir_weight * ir_lookup.mean(d + 1, a)
                 node_set.add(d)
                 node_set.add(a)
                 valid_edges.append((d, a, sc))
@@ -766,6 +800,8 @@ class ViterbiDecoder:
                 sc = d_logit + _logit_scalar(acceptor_probs[a])
                 if (d, a) in ref_junctions:
                     sc += self.ref_anchor_bonus
+                if ir_lookup is not None:
+                    sc -= self.ir_weight * ir_lookup.mean(d + 1, a)
                 edge_scores[di, pos_to_idx[a]] = np.float32(sc)
 
         # Apply exon_psi deltas to skipping edges (prev_donor -> next_acceptor).

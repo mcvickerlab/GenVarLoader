@@ -349,6 +349,29 @@ class TestHybridAndDeltaModes:
         )
         np.testing.assert_allclose(float(split.sum()), float(unsplit.sum()), atol=1e-5)
 
+    def test_ir_with_nonzero_exon_background_no_dilution(self) -> None:
+        hap_seq, es, ee = _make_3exon_hap()
+        # Nonzero background across the entire transcript (0.01), strong IR only on intron 1 (10.0)
+        ir = np.full((1, len(hap_seq)), 0.01, dtype=np.float32)
+        ir[0, 220:320] = 10.0
+        jxn = JunctionEdges(
+            intron_starts=np.array([60, 220], dtype=np.int32),
+            intron_ends=np.array([160, 320], dtype=np.int32),
+            scores=np.array([[5.0, 5.0]], dtype=np.float32),
+        )
+        pred = SplicePrediction(
+            metadata=SpliceMetadata(model_id="hybrid", score_scale=ScoreScale.LOGIT),
+            sites=SiteSignals(intron_retention=ir),
+            junctions=jxn,
+        )
+        seqs, _, starts, ends = ViterbiDecoder(ir_weight=1.0).decode(
+            hap_seq, es, ee, pred, top_k=1
+        )
+        # Intron 0 is spliced; intron 1 is retained (exons 1 & 2 merge -> [160, 400))
+        assert seqs[0] == hap_seq[0:60] + hap_seq[160:400]
+        np.testing.assert_array_equal(starts[0], [0, 160])
+        np.testing.assert_array_equal(ends[0], [60, 400])
+
     def test_exon_psi_delta_shifts_skipping_vs_inclusion(self) -> None:
         hap_seq, es, ee = _make_3exon_hap()
         df_skip = pl.DataFrame(
