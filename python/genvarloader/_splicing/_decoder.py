@@ -280,29 +280,41 @@ def _compute_pass_scores(
     ir_row = sites.intron_retention[condition_idx]
     if sites.positions is None:
         ir_len = ir_row.shape[0]
+        # Compute contiguous nonzero finite run lengths so splitting an intron
+        # at intermediate candidate nodes preserves the total IR pass score.
+        active = np.isfinite(ir_row) & (ir_row != 0.0)
+        contrib = np.zeros(ir_len, dtype=np.float64)
+        start = 0
+        while start < ir_len:
+            if not active[start]:
+                start += 1
+                continue
+            end = start + 1
+            while end < ir_len and active[end]:
+                end += 1
+            run_len = float(end - start)
+            contrib[start:end] = ir_row[start:end].astype(np.float64) / run_len
+            start = end
         for idx in range(m - 1):
-            a = max(nodes[idx] + 1, 0)
+            a = max(nodes[idx], 0)
             b = min(nodes[idx + 1], ir_len)
             if b > a:
-                span = ir_row[a:b]
-                finite = span[np.isfinite(span)]
-                if finite.size > 0:
-                    pass_scores[idx] = np.float32(
-                        base_pass_score + ir_weight * float(np.mean(finite))
-                    )
+                total = float(np.sum(contrib[a:b]))
+                if total != 0.0:
+                    pass_scores[idx] = np.float32(base_pass_score + ir_weight * total)
     else:
         pos = sites.positions
-        for idx in range(m - 1):
-            lo = nodes[idx]
-            hi = nodes[idx + 1]
-            mask = (pos > lo) & (pos < hi)
-            if np.any(mask):
-                span = ir_row[mask]
-                finite = span[np.isfinite(span)]
-                if finite.size > 0:
-                    pass_scores[idx] = np.float32(
-                        base_pass_score + ir_weight * float(np.mean(finite))
-                    )
+        finite_vals = np.isfinite(ir_row) & (ir_row != 0.0)
+        n_active = int(np.sum(finite_vals))
+        if n_active > 0:
+            denom = float(n_active)
+            for idx in range(m - 1):
+                lo = nodes[idx]
+                hi = nodes[idx + 1]
+                mask = (pos >= lo) & (pos < hi) & finite_vals
+                if np.any(mask):
+                    total = float(np.sum(ir_row[mask].astype(np.float64))) / denom
+                    pass_scores[idx] = np.float32(base_pass_score + ir_weight * total)
     return pass_scores
 
 
@@ -646,7 +658,15 @@ class ViterbiDecoder:
                         and np.isfinite(probs[p])
                     ]
                 else:
-                    iter_items = list(any_map.items())
+                    iter_items = [
+                        (p, prob)
+                        for p, prob in any_map.items()
+                        if prob >= self.site_threshold
+                        or (
+                            self.anchor_to_reference
+                            and (p in ref_donors or p in ref_acceptors)
+                        )
+                    ]
 
                 for p, prob in iter_items:
                     in_ref_d = self.anchor_to_reference and p in ref_donors

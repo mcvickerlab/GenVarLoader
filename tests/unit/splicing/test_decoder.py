@@ -4,7 +4,12 @@ import numpy as np
 import polars as pl
 import pytest
 
-from genvarloader._splicing._decoder import ViterbiDecoder, _viterbi_topk_dp
+from genvarloader._splicing._decoder import (
+    ViterbiDecoder,
+    _backtrack_topk,
+    _compute_pass_scores,
+    _viterbi_topk_dp,
+)
 from genvarloader._splicing._ir import (
     JunctionEdges,
     ScoreScale,
@@ -94,11 +99,25 @@ class TestViterbiTopKDP:
         pass_scores = np.zeros(m - 1, dtype=np.float32)
 
         dp_scores, back_node, back_rank = _viterbi_topk_dp(edge_scores, pass_scores, k)
-        ref_scores, _ = _reference_decode_topk_tx(edge_scores, pass_scores, k)
+        got_introns = _backtrack_topk(dp_scores, back_node, back_rank, k)
+        ref_scores, ref_introns = _reference_decode_topk_tx(edge_scores, pass_scores, k)
 
         np.testing.assert_allclose(dp_scores[m - 1], ref_scores, atol=1e-5, rtol=1e-5)
         assert back_node.shape == (m, k)
         assert back_rank.shape == (m, k)
+
+        # Build exon/intron masks matching SpliceAI2 decode_topk_tx and assert bit-identical
+        for r in range(k):
+            got_mask = np.zeros(m, dtype=np.int8)
+            ref_mask = np.zeros(m, dtype=np.int8)
+            got_path = got_introns[r]
+            if got_path is not None:
+                for i, j in got_path:
+                    got_mask[i:j] = 1
+            for i, j in ref_introns[r]:
+                ref_mask[i:j] = 1
+            np.testing.assert_array_equal(got_mask, ref_mask)
+            assert (got_path if got_path is not None else []) == ref_introns[r]
 
     def test_single_node_dp(self) -> None:
         edge_scores = np.full((1, 1), -np.inf, dtype=np.float32)
@@ -269,20 +288,21 @@ class TestHybridAndDeltaModes:
         np.testing.assert_array_equal(starts_ir[0], [0, 320])
         np.testing.assert_array_equal(ends_ir[0], [220, 400])
 
-    @pytest.mark.parametrize("combine", ["logit_sum", "prob_sum", "max_abs"])
-    def test_in_cis_variant_deltas_combine_modes(self, combine: str) -> None:
+    def test_in_cis_variant_deltas_combine_modes(self) -> None:
         hap_seq, es, ee = _make_3exon_hap()
+        # Two weak in-cis donor_gain deltas of 0.25 at cryptic site 74, plus a
+        # partial loss at canonical donor 59 so site 74 competes with site 59.
         df = pl.DataFrame(
             {
-                "chrom": ["chr1", "chr1"],
-                "pos": [70, 72],
-                "ref": ["C", "C"],
-                "alt": ["G", "T"],
-                "strand": ["+", "+"],
-                "condition": ["agnostic", "agnostic"],
-                "event_type": ["donor_gain", "donor_gain"],
-                "delta_score": [0.4, 0.4],
-                "delta_pos": [4, 2],  # both map to position 74
+                "chrom": ["chr1", "chr1", "chr1"],
+                "pos": [59, 70, 72],
+                "ref": ["G", "C", "C"],
+                "alt": ["A", "G", "T"],
+                "strand": ["+", "+", "+"],
+                "condition": ["agnostic", "agnostic", "agnostic"],
+                "event_type": ["donor_loss", "donor_gain", "donor_gain"],
+                "delta_score": [-0.55, 0.25, 0.25],
+                "delta_pos": [0, 4, 2],
             }
         )
         pred = SplicePrediction(
@@ -292,11 +312,42 @@ class TestHybridAndDeltaModes:
             ),
             deltas=VariantDeltas(df),
         )
-        decoder = ViterbiDecoder(delta_combine=combine, site_threshold=0.05)
-        seqs, weights, _, _ = decoder.decode(hap_seq, es, ee, pred, top_k=2)
-        assert len(seqs) == 2
-        assert np.all(np.isfinite(weights))
-        np.testing.assert_allclose(weights.sum(), 1.0, atol=1e-5)
+
+        # prob_sum: 0.25 + 0.25 = 0.50 at site 74 > (0.95 - 0.55 = 0.40) at site 59
+        _, w_prob, s_prob, e_prob = ViterbiDecoder(
+            delta_combine="prob_sum", site_threshold=0.05
+        ).decode(hap_seq, es, ee, pred, top_k=2)
+        np.testing.assert_array_equal(s_prob[0], [0, 160, 320])
+        np.testing.assert_array_equal(e_prob[0], [75, 220, 400])
+        assert w_prob[0] > w_prob[1]
+
+        # logit_sum: two +0.25 shifts combine strongly -> site 74 wins at rank 0
+        _, w_logit, s_logit, e_logit = ViterbiDecoder(
+            delta_combine="logit_sum", site_threshold=0.05
+        ).decode(hap_seq, es, ee, pred, top_k=2)
+        np.testing.assert_array_equal(s_logit[0], [0, 160, 320])
+        np.testing.assert_array_equal(e_logit[0], [75, 220, 400])
+        assert w_logit[0] > w_logit[1]
+
+        # max_abs: only single 0.25 applies at site 74 < 0.40 at site 59 -> site 59 wins
+        _, w_max, s_max, e_max = ViterbiDecoder(
+            delta_combine="max_abs", site_threshold=0.05
+        ).decode(hap_seq, es, ee, pred, top_k=2)
+        np.testing.assert_array_equal(s_max[0], [0, 160, 320])
+        np.testing.assert_array_equal(e_max[0], [60, 220, 400])
+        assert np.all(np.isfinite(w_max))
+        np.testing.assert_allclose(w_max.sum(), 1.0, atol=1e-5)
+        assert w_logit[0] > w_prob[0]
+
+    def test_ir_pass_score_invariant_to_node_splitting(self) -> None:
+        ir = np.zeros((1, 400), dtype=np.float32)
+        ir[0, 60:160] = 10.0
+        sites = SiteSignals(intron_retention=ir)
+        unsplit = _compute_pass_scores([0, 59, 160, 399], sites, 0, 0.0, 1.0)
+        split = _compute_pass_scores(
+            [0, 59, 80, 110, 135, 160, 399], sites, 0, 0.0, 1.0
+        )
+        np.testing.assert_allclose(float(split.sum()), float(unsplit.sum()), atol=1e-5)
 
     def test_exon_psi_delta_shifts_skipping_vs_inclusion(self) -> None:
         hap_seq, es, ee = _make_3exon_hap()
@@ -378,6 +429,33 @@ class TestScalesAndEdgeCases:
         assert seqs == [expected]
         np.testing.assert_array_equal(starts[0], [0, 160, 320])
         np.testing.assert_array_equal(ends[0], [60, 220, 400])
+
+    def test_sparse_splice_any_respects_site_threshold(self) -> None:
+        hap_seq, _, _ = _make_3exon_hap()
+        # Sparse splice_any with a weak noise site at 74 (0.01 < threshold 0.05)
+        # and canonical sites at 59, 160, 219, 320 (0.99).
+        positions = np.array([59, 74, 160, 219, 320], dtype=np.int32)
+        splice_any = np.array([[0.99, 0.01, 0.99, 0.99, 0.99]], dtype=np.float32)
+        pred = SplicePrediction(
+            metadata=SpliceMetadata(
+                model_id="pangolin",
+                score_scale=ScoreScale.PROBABILITY,
+            ),
+            sites=SiteSignals(splice_any=splice_any, positions=positions),
+        )
+        decoder = ViterbiDecoder(anchor_to_reference=False, site_threshold=0.05)
+        seqs, _, starts, ends = decoder.decode(
+            hap_seq,
+            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.int32),
+            pred,
+            top_k=2,
+        )
+        # Rank 0 uses canonical sites; sub-threshold site 74 must not create a spurious edge
+        assert seqs[0] == hap_seq[0:60] + hap_seq[160:220] + hap_seq[320:400]
+        np.testing.assert_array_equal(starts[0], [0, 160, 320])
+        np.testing.assert_array_equal(ends[0], [60, 220, 400])
+        assert 75 not in ends[1]
 
     def test_deleted_ref_exon_boundary_triggers_skip_safely(self) -> None:
         hap_seq, es, ee = _make_3exon_hap()
