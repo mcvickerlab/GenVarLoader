@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -32,7 +33,7 @@ def test_import_neural_adapters_is_lazy_without_torch() -> None:
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
-        cwd="/root/GenVarLoader/.claude/worktrees/alt-splicing",
+        cwd=Path(__file__).resolve().parents[3],
         capture_output=True,
         text=True,
         check=False,
@@ -164,12 +165,12 @@ def test_genereg_adapter_emits_sites_and_junctions() -> None:
         p0.junctions.scores, np.array([[2.5, 1.2]], dtype=np.float32)
     )
 
-    # Minus-strand item selects D- / A- channels
+    # Minus-strand item is already 5'->3' sense, so it still extracts D+ / A+
     p1 = out[1]
     assert p1.sites is not None
     assert p1.sites.donor is not None and p1.sites.acceptor is not None
-    assert p1.sites.donor[0, 2] == pytest.approx(2.5)
-    assert p1.sites.acceptor[0, 6] == pytest.approx(2.0)
+    assert p1.sites.donor[0, 1] == pytest.approx(4.0)
+    assert p1.sites.acceptor[0, 5] == pytest.approx(3.5)
 
     # DAG marginals switch
     pred_dag = GeneRegSplicePredictor(model, context_flank=2, use_dag_marginals=True)
@@ -262,12 +263,22 @@ def test_spliceai2_adapter_pads_trims_and_converts_anchor() -> None:
         p_plus.junctions.scores, np.array([[8.5]], dtype=np.float32)
     )
 
-    # On - strand (genomic + coords): donor 3 -> 4, acceptor 7 -> 6
+    # Minus-strand item is already 5'->3' sense: same d-1, a+1 and [3, 8) intron
     p_minus = out[1]
     assert p_minus.sites is not None
     assert p_minus.sites.donor is not None and p_minus.sites.acceptor is not None
-    assert p_minus.sites.donor[0, 4] == pytest.approx(3.0)
-    assert p_minus.sites.acceptor[0, 6] == pytest.approx(4.0)
+    assert p_minus.sites.donor[0, 2] == pytest.approx(3.0)
+    assert p_minus.sites.acceptor[0, 8] == pytest.approx(4.0)
+    assert p_minus.junctions is not None
+    np.testing.assert_array_equal(
+        p_minus.junctions.intron_starts, np.array([3], dtype=np.int32)
+    )
+    np.testing.assert_array_equal(
+        p_minus.junctions.intron_ends, np.array([8], dtype=np.int32)
+    )
+    np.testing.assert_allclose(
+        p_minus.junctions.scores, np.array([[8.5]], dtype=np.float32)
+    )
 
 
 class _MockOpenSpliceAIModel:

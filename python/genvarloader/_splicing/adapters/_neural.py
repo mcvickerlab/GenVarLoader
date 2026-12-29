@@ -249,7 +249,7 @@ class GeneRegSplicePredictor:
         conditions: Sequence[str] | None = None,
     ) -> list[SplicePrediction]:
         seq_list = _as_bytes_list(seqs)
-        strand_arr = _validate_predict_inputs(seq_list, strands)
+        _validate_predict_inputs(seq_list, strands)
         if not seq_list:
             return []
 
@@ -275,7 +275,6 @@ class GeneRegSplicePredictor:
             for start in range(0, len(seq_list), self._batch_size):
                 end = min(start + self._batch_size, len(seq_list))
                 chunk_seqs = seq_list[start:end]
-                chunk_strands = strand_arr[start:end]
                 encoded = [encode_dna_4ch(s) for s in chunk_seqs]
                 batch_np, orig_lengths = _pad_batch_right(encoded)
                 x_tensor = torch.from_numpy(batch_np).to(
@@ -341,10 +340,10 @@ class GeneRegSplicePredictor:
                     tx_len = hi - lo
                     sl = slice(0, tx_len) if already_trimmed else slice(lo, hi)
 
-                    is_plus = int(chunk_strands[i]) >= 0
-                    d_ch, a_ch = (1, 2) if is_plus else (3, 4)
-                    donor_1d = site_logits[i, d_ch, sl].copy()
-                    acceptor_1d = site_logits[i, a_ch, sl].copy()
+                    # Input sequences are already in 5'->3' sense orientation, so
+                    # always extract sense-strand donor/acceptor channels (D+, A+).
+                    donor_1d = site_logits[i, 1, sl].copy()
+                    acceptor_1d = site_logits[i, 2, sl].copy()
                     donor_arr = np.tile(donor_1d[None, :], (n_cond, 1))
                     acceptor_arr = np.tile(acceptor_1d[None, :], (n_cond, 1))
 
@@ -504,7 +503,7 @@ class SpliceAI2Predictor:
         conditions: Sequence[str] | None = None,
     ) -> list[SplicePrediction]:
         seq_list = _as_bytes_list(seqs)
-        strand_arr = _validate_predict_inputs(seq_list, strands)
+        _validate_predict_inputs(seq_list, strands)
         if not seq_list:
             return []
         _resolve_conditions(self._metadata.conditions, conditions)
@@ -517,7 +516,6 @@ class SpliceAI2Predictor:
             for start in range(0, len(seq_list), self._batch_size):
                 end = min(start + self._batch_size, len(seq_list))
                 chunk_seqs = seq_list[start:end]
-                chunk_strands = strand_arr[start:end]
                 encoded = [encode_dna_14ch(s) for s in chunk_seqs]
                 batch_np, orig_lengths = _pad_batch_right(encoded, multiple=16)
                 x_tensor = torch.from_numpy(batch_np).to(
@@ -544,23 +542,24 @@ class SpliceAI2Predictor:
                     orig_len = orig_lengths[i]
                     lo, hi = _trim_slice(orig_len, flank)
                     tx_len = hi - lo
-                    strand_val = 1 if int(chunk_strands[i]) >= 0 else -1
 
                     d_intronic = out_1d[i, 0, lo:hi].copy()
                     a_intronic = out_1d[i, 1, lo:hi].copy()
 
+                    # Input sequences are already in 5'->3' sense orientation
+                    # and outputs are in 5'->3' haplotype-local [0, L_tx) coords.
                     raw_pos = np.arange(tx_len, dtype=np.int32)
                     d_mapped = normalize_site_positions(
                         raw_pos,
                         is_donor=True,
                         source_anchor=SiteAnchor.INTRONIC_BOUNDARY,
-                        strand=strand_val,
+                        strand=1,
                     )
                     a_mapped = normalize_site_positions(
                         raw_pos,
                         is_donor=False,
                         source_anchor=SiteAnchor.INTRONIC_BOUNDARY,
-                        strand=strand_val,
+                        strand=1,
                     )
 
                     d_canon = np.full((1, tx_len), -np.inf, dtype=np.float32)
@@ -604,12 +603,8 @@ class SpliceAI2Predictor:
                         d_grid, a_grid = np.meshgrid(d_cand, a_cand, indexing="ij")
                         d_flat = d_grid.ravel()
                         a_flat = a_grid.ravel()
-                        if strand_val >= 0:
-                            intron_starts = d_flat
-                            intron_ends = a_flat + np.int32(1)
-                        else:
-                            intron_starts = a_flat
-                            intron_ends = d_flat + np.int32(1)
+                        intron_starts = d_flat
+                        intron_ends = a_flat + np.int32(1)
 
                         keep = (
                             (intron_starts >= 0)
