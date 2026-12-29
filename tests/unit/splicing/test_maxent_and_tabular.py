@@ -354,9 +354,123 @@ class TestFromTable:
         sites = preds[0].sites
         assert sites is not None
         assert sites.positions is not None
-        # 1-based 101 -> 0-based 100 -> INTRONIC_BOUNDARY donor on +1 -> 99
-        # 1-based 201 -> 0-based 200 -> INTRONIC_BOUNDARY acceptor on +1 -> 201
-        assert sites.positions.tolist() == [99, 201]
+        # Both donor and acceptor channels shift independently from INTRONIC_BOUNDARY:
+        # 1-based 101 -> 0-based 100 -> donor 99 (0.9), acceptor 101 (0.0)
+        # 1-based 201 -> 0-based 200 -> donor 199 (0.0), acceptor 201 (0.8)
+        assert sites.positions.tolist() == [99, 101, 199, 201]
+        assert sites.donor is not None and sites.acceptor is not None
+        assert sites.donor[0, 0] == pytest.approx(0.9)
+        assert sites.acceptor[0, 3] == pytest.approx(0.8)
+
+    def test_sites_intronic_boundary_independent_channels_and_minus_strand(
+        self,
+    ) -> None:
+        df = pl.DataFrame(
+            {
+                "chrom": ["chr1", "chr1"],
+                "pos": [100, 100],
+                "condition": ["agnostic", "agnostic"],
+                "donor": [0.9, 0.7],
+                "acceptor": [0.8, 0.6],
+                "strand": ["+", "-"],
+            }
+        )
+        meta = SpliceMetadata(
+            model_id="custom",
+            score_scale=ScoreScale.PROBABILITY,
+            conditions=("agnostic",),
+            coord_space="genomic",
+            site_anchor=SiteAnchor.INTRONIC_BOUNDARY,
+        )
+        src = from_table(df, kind="sites", metadata=meta)
+        regions = np.array([[0, 50, 150, 1]], dtype=np.int32)
+        preds = src.fetch(regions, ["chr1"], ["s1"], ploidy=1)
+        sites = preds[0].sites
+        assert sites is not None and sites.positions is not None
+        assert sites.donor is not None and sites.acceptor is not None
+        pos_list = sites.positions.tolist()
+        assert pos_list == [99, 101]
+        # On + strand: donor(0.9)->99, acceptor(0.8)->101
+        # On - strand: donor(0.7)->101, acceptor(0.6)->99
+        assert sites.donor[0, 0] == pytest.approx(0.9)
+        assert sites.donor[0, 1] == pytest.approx(0.7)
+        assert sites.acceptor[0, 0] == pytest.approx(0.6)
+        assert sites.acceptor[0, 1] == pytest.approx(0.8)
+
+    def test_deltas_intronic_boundary_shifts_delta_and_jxn_positions(self) -> None:
+        df = pl.DataFrame(
+            {
+                "chrom": ["chr1", "chr1", "chr1"],
+                "pos": [100, 100, 100],
+                "ref": ["A", "A", "A"],
+                "alt": ["G", "G", "G"],
+                "strand": ["+", "-", "+"],
+                "condition": ["agnostic", "agnostic", "agnostic"],
+                "event_type": ["donor_gain", "acceptor_loss", "jxn_gain"],
+                "delta_score": [0.5, -0.4, 0.7],
+                "delta_pos": [10, 10, 10],
+                "donor_pos": [110, 110, 110],
+                "acceptor_pos": [210, 210, 210],
+            }
+        )
+        meta = SpliceMetadata(
+            model_id="custom_deltas",
+            score_scale=ScoreScale.PROBABILITY,
+            conditions=("agnostic",),
+            coord_space="genomic",
+            site_anchor=SiteAnchor.INTRONIC_BOUNDARY,
+        )
+        src = from_table(df, kind="deltas", metadata=meta)
+        assert src.metadata.site_anchor is SiteAnchor.EXONIC_BOUNDARY
+        regions = np.array([[0, 50, 250, 1]], dtype=np.int32)
+        out = src.fetch(regions, ["chr1"], ["s1"], ploidy=1)[0].deltas.table  # type: ignore[union-attr]
+        rows = {r["event_type"]: r for r in out.iter_rows(named=True)}
+        # donor_gain on +: delta_pos -1 => 9
+        assert rows["donor_gain"]["delta_pos"] == 9
+        assert rows["donor_gain"]["donor_pos"] == 109
+        assert rows["donor_gain"]["acceptor_pos"] == 211
+        # acceptor_loss on -: +1 * (-1) = -1 => delta_pos 9
+        assert rows["acceptor_loss"]["delta_pos"] == 9
+        assert rows["acceptor_loss"]["donor_pos"] == 111
+        assert rows["acceptor_loss"]["acceptor_pos"] == 209
+        # jxn_gain on +: delta_pos unshifted, donor_pos -1, acceptor_pos +1
+        assert rows["jxn_gain"]["delta_pos"] == 10
+        assert rows["jxn_gain"]["donor_pos"] == 109
+        assert rows["jxn_gain"]["acceptor_pos"] == 211
+
+    def test_per_sample_and_ploid_table_fetch_contract(self) -> None:
+        df = pl.DataFrame(
+            {
+                "chrom": ["chr1", "chr1", "chr1"],
+                "pos": [100, 100, 100],
+                "condition": ["agnostic", "agnostic", "agnostic"],
+                "donor": [0.9, 0.2, 0.5],
+                "sample": ["s0", "s0", "s1"],
+                "ploid": [0, 1, 0],
+            }
+        )
+        meta = SpliceMetadata(
+            model_id="per_hap",
+            score_scale=ScoreScale.PROBABILITY,
+            conditions=("agnostic",),
+            coord_space="genomic",
+        )
+        src = from_table(df, kind="sites", metadata=meta)
+        assert src.is_sample_agnostic is False
+        regions = np.array([[0, 50, 150, 1], [0, 200, 300, 1]], dtype=np.int32)
+        preds = src.fetch(regions, ["chr1"], ["s0", "s1"], ploidy=2)
+        # B=2, S=2, P=2 -> 8 predictions in (region, sample, ploid) C-order
+        assert len(preds) == 8
+        assert preds[0].sites is not None and preds[0].sites.donor is not None
+        assert preds[0].sites.donor[0, 0] == pytest.approx(0.9)  # r0, s0, p0
+        assert preds[1].sites is not None and preds[1].sites.donor is not None
+        assert preds[1].sites.donor[0, 0] == pytest.approx(0.2)  # r0, s0, p1
+        assert preds[2].sites is not None and preds[2].sites.donor is not None
+        assert preds[2].sites.donor[0, 0] == pytest.approx(0.5)  # r0, s1, p0
+        assert preds[3].sites is not None and preds[3].sites.positions is not None
+        assert preds[3].sites.positions.size == 0  # r0, s1, p1 empty
+        assert preds[4].sites is not None and preds[4].sites.positions is not None
+        assert preds[4].sites.positions.size == 0  # r1 out of range
 
     def test_junctions_table(self) -> None:
         df = pl.DataFrame(
@@ -427,3 +541,75 @@ class TestFromZarr:
         assert preds[0].sites is not None and preds[0].sites.donor is not None
         assert preds[0].sites.donor.shape == (2, 8)
         np.testing.assert_allclose(preds[1].sites.donor, arr[0, 1, 0])  # type: ignore[union-attr]
+
+    def test_rejects_intronic_boundary_metadata(self, tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        fake_group = {
+            "donor": np.zeros((1, 1, 8), dtype=np.float32),
+        }
+
+        class FakeGroup(dict):  # type: ignore[type-arg]
+            def __init__(self, data: dict[str, np.ndarray], attrs: dict[str, object]):
+                super().__init__(data)
+                self.attrs = attrs
+
+        grp = FakeGroup(
+            fake_group,
+            {
+                "metadata": {
+                    "model_id": "bad_zarr",
+                    "score_scale": "probability",
+                    "conditions": ["agnostic"],
+                    "site_anchor": "intronic_boundary",
+                },
+                "is_sample_agnostic": True,
+            },
+        )
+        fake_zarr = SimpleNamespace(open_group=lambda p, mode="r": grp)
+        with patch.dict(sys.modules, {"zarr": fake_zarr}):
+            with pytest.raises(ValueError, match="intronic_boundary"):
+                from_zarr(tmp_path / "bad.zarr")
+
+    def test_validates_bounds_and_maps_sample_names(self, tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        arr = np.arange(1 * 2 * 1 * 1 * 4, dtype=np.float32).reshape(1, 2, 1, 1, 4)
+
+        class FakeGroup(dict):  # type: ignore[type-arg]
+            def __init__(self, data: dict[str, np.ndarray], attrs: dict[str, object]):
+                super().__init__(data)
+                self.attrs = attrs
+
+        grp = FakeGroup(
+            {"donor": arr},
+            {
+                "metadata": {
+                    "model_id": "mapped_zarr",
+                    "score_scale": "probability",
+                    "conditions": ["agnostic"],
+                    "site_anchor": "exonic_boundary",
+                },
+                "is_sample_agnostic": False,
+                "samples": ["sA", "sB"],
+            },
+        )
+        fake_zarr = SimpleNamespace(open_group=lambda p, mode="r": grp)
+        with patch.dict(sys.modules, {"zarr": fake_zarr}):
+            src = from_zarr(tmp_path / "mapped.zarr")
+            regions = np.array([[0, 0, 4, 1]], dtype=np.int32)
+            # Reversed sample order should map via attrs["samples"]
+            preds = src.fetch(regions, ["chr1"], ["sB", "sA"], ploidy=1)
+            np.testing.assert_allclose(preds[0].sites.donor, arr[0, 1, 0])  # type: ignore[union-attr]
+            np.testing.assert_allclose(preds[1].sites.donor, arr[0, 0, 0])  # type: ignore[union-attr]
+            with pytest.raises(ValueError, match="not found"):
+                src.fetch(regions, ["chr1"], ["sMissing"], ploidy=1)
+            with pytest.raises(ValueError, match="ploidy"):
+                src.fetch(regions, ["chr1"], ["sA"], ploidy=2)
+            with pytest.raises(ValueError, match="region"):
+                src.fetch(
+                    np.array([[0, 0, 4, 1], [0, 4, 8, 1]], dtype=np.int32),
+                    ["chr1"],
+                    ["sA"],
+                    ploidy=1,
+                )

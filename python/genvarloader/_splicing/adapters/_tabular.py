@@ -21,7 +21,6 @@ from .._ir import (
     SpliceMetadata,
     SplicePrediction,
     VariantDeltas,
-    normalize_site_positions,
 )
 from .._protocols import SplicePredictionSource
 
@@ -254,6 +253,24 @@ class _TabularSource:
     def is_sample_agnostic(self) -> bool:
         return self._is_sample_agnostic
 
+    def _build_prediction(
+        self,
+        sub: pl.DataFrame,
+        meta: SpliceMetadata,
+        active_conditions: tuple[str, ...],
+    ) -> SplicePrediction:
+        if self._kind == "deltas":
+            return SplicePrediction(metadata=meta, deltas=VariantDeltas(sub))
+        if self._kind == "sites":
+            return SplicePrediction(
+                metadata=meta,
+                sites=_build_site_signals(sub, active_conditions),
+            )
+        return SplicePrediction(
+            metadata=meta,
+            junctions=_build_junction_edges(sub, active_conditions),
+        )
+
     def fetch(
         self,
         regions: NDArray[np.int32],
@@ -263,7 +280,6 @@ class _TabularSource:
         *,
         conditions: Sequence[str] | None = None,
     ) -> list[SplicePrediction]:
-        del samples, ploidy
         active_conditions = (
             tuple(conditions) if conditions is not None else self._metadata.conditions
         )
@@ -281,6 +297,7 @@ class _TabularSource:
             )
         )
 
+        has_ploid = "ploid" in self._table.columns
         preds: list[SplicePrediction] = []
         for i in range(regions.shape[0]):
             contig_idx = int(regions[i, 0])
@@ -288,32 +305,7 @@ class _TabularSource:
             end = int(regions[i, 2])
             chrom = contig_names[contig_idx]
 
-            if self._kind == "deltas":
-                sub = _filter_region(
-                    self._table,
-                    chrom,
-                    start,
-                    end,
-                    pos_col="pos",
-                    conditions=conditions,
-                )
-                preds.append(SplicePrediction(metadata=meta, deltas=VariantDeltas(sub)))
-            elif self._kind == "sites":
-                sub = _filter_region(
-                    self._table,
-                    chrom,
-                    start,
-                    end,
-                    pos_col="pos",
-                    conditions=conditions,
-                )
-                preds.append(
-                    SplicePrediction(
-                        metadata=meta,
-                        sites=_build_site_signals(sub, active_conditions),
-                    )
-                )
-            else:
+            if self._kind == "junctions":
                 mask = (
                     (pl.col("chrom") == chrom)
                     & (pl.col("intron_start") >= start)
@@ -321,13 +313,33 @@ class _TabularSource:
                 )
                 if conditions is not None and "condition" in self._table.columns:
                     mask = mask & pl.col("condition").is_in(list(conditions))
-                sub = self._table.filter(mask)
-                preds.append(
-                    SplicePrediction(
-                        metadata=meta,
-                        junctions=_build_junction_edges(sub, active_conditions),
-                    )
+                region_sub = self._table.filter(mask)
+            else:
+                region_sub = _filter_region(
+                    self._table,
+                    chrom,
+                    start,
+                    end,
+                    pos_col="pos",
+                    conditions=conditions,
                 )
+
+            if self._is_sample_agnostic:
+                preds.append(
+                    self._build_prediction(region_sub, meta, active_conditions)
+                )
+            else:
+                for sample in samples:
+                    sample_sub = region_sub.filter(pl.col("sample") == sample)
+                    for ploid in range(ploidy):
+                        sub = (
+                            sample_sub.filter(pl.col("ploid") == ploid)
+                            if has_ploid
+                            else sample_sub
+                        )
+                        preds.append(
+                            self._build_prediction(sub, meta, active_conditions)
+                        )
         return preds
 
 
@@ -580,10 +592,40 @@ def from_table(
             raise ValueError(
                 f"from_table(kind='deltas') is missing required columns: {missing}."
             )
+        pos_expr = pl.col("pos").cast(pl.Int32)
         if one_based:
-            df = df.with_columns((pl.col("pos").cast(pl.Int32) - 1).alias("pos"))
-        else:
-            df = df.with_columns(pl.col("pos").cast(pl.Int32))
+            pos_expr = pos_expr - 1
+        df = df.with_columns(pos_expr.alias("pos"))
+
+        if metadata.site_anchor is SiteAnchor.INTRONIC_BOUNDARY and df.height > 0:
+            strand_sign = (
+                pl.when(pl.col("strand") == "-")
+                .then(pl.lit(-1, dtype=pl.Int32))
+                .otherwise(pl.lit(1, dtype=pl.Int32))
+            )
+            delta_shift = (
+                pl.when(pl.col("event_type").is_in(["donor_gain", "donor_loss"]))
+                .then(-strand_sign)
+                .when(pl.col("event_type").is_in(["acceptor_gain", "acceptor_loss"]))
+                .then(strand_sign)
+                .otherwise(pl.lit(0, dtype=pl.Int32))
+            )
+            shift_exprs = [
+                (pl.col("delta_pos").cast(pl.Int32) + delta_shift).alias("delta_pos")
+            ]
+            if "donor_pos" in df.columns:
+                shift_exprs.append(
+                    (pl.col("donor_pos").cast(pl.Int32) - strand_sign).alias(
+                        "donor_pos"
+                    )
+                )
+            if "acceptor_pos" in df.columns:
+                shift_exprs.append(
+                    (pl.col("acceptor_pos").cast(pl.Int32) + strand_sign).alias(
+                        "acceptor_pos"
+                    )
+                )
+            df = df.with_columns(shift_exprs)
     elif kind == "sites":
         required = ("chrom", "pos", "condition")
         missing = [c for c in required if c not in df.columns]
@@ -602,29 +644,45 @@ def from_table(
         df = df.with_columns(pos_expr.alias("pos"))
 
         if metadata.site_anchor is SiteAnchor.INTRONIC_BOUNDARY and df.height > 0:
-            new_pos = np.empty(df.height, dtype=np.int32)
-            raw_pos = df["pos"].to_numpy().astype(np.int32, copy=False)
-            has_strand = "strand" in df.columns
-            has_donor = "donor" in df.columns
-            has_acc = "acceptor" in df.columns
-            strands = df["strand"].to_list() if has_strand else ["+"] * df.height
-            donors = df["donor"].to_list() if has_donor else [None] * df.height
-            accs = df["acceptor"].to_list() if has_acc else [None] * df.height
-
-            for i in range(df.height):
-                st = -1 if strands[i] == "-" else 1
-                d_val = donors[i]
-                a_val = accs[i]
-                is_donor = True
-                if a_val is not None and (d_val is None or float(a_val) > float(d_val)):
-                    is_donor = False
-                new_pos[i] = normalize_site_positions(
-                    np.array([raw_pos[i]], dtype=np.int32),
-                    is_donor=is_donor,
-                    source_anchor=SiteAnchor.INTRONIC_BOUNDARY,
-                    strand=st,
-                )[0]
-            df = df.with_columns(pl.Series("pos", new_pos))
+            strand_sign = (
+                pl.when(pl.col("strand") == "-")
+                .then(pl.lit(-1, dtype=pl.Int32))
+                .otherwise(pl.lit(1, dtype=pl.Int32))
+                if "strand" in df.columns
+                else pl.lit(1, dtype=pl.Int32)
+            )
+            base_cols = [
+                c
+                for c in ("chrom", "pos", "condition", "strand", "sample", "ploid")
+                if c in df.columns
+            ]
+            donor_cols = {"donor", "donor_usage"}
+            acceptor_cols = {"acceptor", "acceptor_usage"}
+            split_frames: list[pl.DataFrame] = []
+            for col in _SITE_SIGNAL_COLUMNS:
+                if col not in df.columns:
+                    continue
+                valid = (
+                    pl.col(col).is_not_null()
+                    & pl.col(col).cast(pl.Float64).is_not_nan()
+                )
+                sub = df.filter(valid).select([*base_cols, col])
+                if sub.height == 0:
+                    continue
+                if col in donor_cols:
+                    sub = sub.with_columns(
+                        (pl.col("pos") - strand_sign).cast(pl.Int32).alias("pos")
+                    )
+                elif col in acceptor_cols:
+                    sub = sub.with_columns(
+                        (pl.col("pos") + strand_sign).cast(pl.Int32).alias("pos")
+                    )
+                split_frames.append(sub)
+            df = (
+                pl.concat(split_frames, how="diagonal_relaxed")
+                if split_frames
+                else df.clear()
+            )
     elif kind == "junctions":
         required = ("chrom", "intron_start", "intron_end", "condition", "score")
         missing = [c for c in required if c not in df.columns]
@@ -674,6 +732,7 @@ class _ZarrSource:
     _group: Any
     _channels: tuple[str, ...]
     _is_sample_agnostic: bool
+    _sample_names: tuple[str, ...] | None = None
 
     @property
     def metadata(self) -> SpliceMetadata:
@@ -720,9 +779,20 @@ class _ZarrSource:
             else None
         )
 
+        ref_shape = self._group[self._channels[0]].shape
         n_regions = regions.shape[0]
         preds: list[SplicePrediction] = []
         if self._is_sample_agnostic:
+            if len(ref_shape) != 3:
+                raise ValueError(
+                    f"Sample-agnostic Zarr channel {self._channels[0]!r} must have "
+                    f"shape (B, C, L), got {ref_shape}."
+                )
+            if n_regions > ref_shape[0]:
+                raise ValueError(
+                    f"Requested {n_regions} region(s) but Zarr store only has "
+                    f"{ref_shape[0]}."
+                )
             for r in range(n_regions):
                 kwargs: dict[str, Any] = {}
                 for ch in self._channels:
@@ -734,14 +804,44 @@ class _ZarrSource:
                     SplicePrediction(metadata=meta, sites=SiteSignals(**kwargs))
                 )
         else:
-            n_samples = len(samples)
+            if len(ref_shape) != 5:
+                raise ValueError(
+                    f"Per-sample Zarr channel {self._channels[0]!r} must have "
+                    f"shape (B, S, P, C, L), got {ref_shape}."
+                )
+            if n_regions > ref_shape[0]:
+                raise ValueError(
+                    f"Requested {n_regions} region(s) but Zarr store only has "
+                    f"{ref_shape[0]}."
+                )
+            if ploidy > ref_shape[2]:
+                raise ValueError(
+                    f"Requested ploidy={ploidy} but Zarr store only has "
+                    f"ploidy={ref_shape[2]}."
+                )
+            if self._sample_names is not None:
+                sample_to_idx = {s: idx for idx, s in enumerate(self._sample_names)}
+                sample_idxs: list[int] = []
+                for s in samples:
+                    if s not in sample_to_idx:
+                        raise ValueError(
+                            f"Sample {s!r} not found in Zarr store samples attr."
+                        )
+                    sample_idxs.append(sample_to_idx[s])
+            else:
+                if len(samples) > ref_shape[1]:
+                    raise ValueError(
+                        f"Requested {len(samples)} sample(s) but Zarr store only has "
+                        f"{ref_shape[1]}."
+                    )
+                sample_idxs = list(range(len(samples)))
             for r in range(n_regions):
-                for s in range(n_samples):
+                for s_idx in sample_idxs:
                     for p in range(ploidy):
                         kwargs = {}
                         for ch in self._channels:
                             arr = np.asarray(
-                                self._group[ch][r, s, p, cond_idxs, :],
+                                self._group[ch][r, s_idx, p, cond_idxs, :],
                                 dtype=np.float32,
                             )
                             kwargs[ch] = arr
@@ -758,7 +858,8 @@ def from_zarr(path: str | Path) -> SplicePredictionSource:
 
     Lazy-imports ``zarr`` and raises an actionable ``ImportError`` if absent.
     Expects ``group.attrs["metadata"]`` carrying serialized
-    :class:`SpliceMetadata` fields and one or more channel arrays named from
+    :class:`SpliceMetadata` fields with canonical
+    ``site_anchor="exonic_boundary"`` and one or more channel arrays named from
     ``("donor", "acceptor", "splice_any", "donor_usage", "acceptor_usage",
     "intron_retention")`` shaped ``(B, S, P, C, L)`` (or ``(B, C, L)`` when
     ``group.attrs["is_sample_agnostic"]`` is ``True``).
@@ -785,17 +886,26 @@ def from_zarr(path: str | Path) -> SplicePredictionSource:
         assembly=raw_meta.get("assembly"),
         annotation_version=raw_meta.get("annotation_version"),
     )
+    if metadata.site_anchor is SiteAnchor.INTRONIC_BOUNDARY:
+        raise ValueError(
+            f"Zarr group at {path} declares site_anchor='intronic_boundary'; "
+            "convert arrays to canonical SiteAnchor.EXONIC_BOUNDARY before storing."
+        )
     channels = tuple(ch for ch in _SITE_SIGNAL_COLUMNS if ch in grp)
     if not channels:
         raise ValueError(
             f"Zarr group at {path} contains no recognized site signal arrays."
         )
     is_sample_agnostic = bool(grp.attrs.get("is_sample_agnostic", False))
+    sample_names = (
+        tuple(str(s) for s in grp.attrs["samples"]) if "samples" in grp.attrs else None
+    )
     return _ZarrSource(
         _metadata=metadata,
         _group=grp,
         _channels=channels,
         _is_sample_agnostic=is_sample_agnostic,
+        _sample_names=sample_names,
     )
 
 
