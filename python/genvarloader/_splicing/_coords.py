@@ -174,14 +174,52 @@ def lift_ref_to_hap(
 
 
 def _encode_strands(values: pl.Series) -> NDArray[np.int8]:
-    arr = values.to_numpy()
-    out = np.zeros(len(arr), dtype=np.int8)
-    for i, val in enumerate(arr):
-        if val in ("+", 1):
-            out[i] = 1
-        elif val in ("-", -1):
-            out[i] = -1
-    return out
+    if values.dtype.is_numeric():
+        cond_pos = values == 1
+        cond_neg = values == -1
+    else:
+        str_vals = values.cast(pl.Utf8)
+        cond_pos = str_vals == "+"
+        cond_neg = str_vals == "-"
+    return (
+        pl.select(
+            pl.when(cond_pos)
+            .then(pl.lit(1, dtype=pl.Int8))
+            .when(cond_neg)
+            .then(pl.lit(-1, dtype=pl.Int8))
+            .otherwise(pl.lit(0, dtype=pl.Int8))
+            .alias("s")
+        )["s"]
+        .to_numpy()
+        .astype(np.int8, copy=False)
+    )
+
+
+def _normalize_local_idx(
+    r_idx_raw: Idx, n_items: int
+) -> tuple[NDArray[np.intp], tuple[int, ...] | None, bool]:
+    out_reshape: tuple[int, ...] | None = None
+    squeeze = False
+
+    if isinstance(r_idx_raw, (int, np.integer)):
+        squeeze = True
+        local = np.atleast_1d(np.asarray(r_idx_raw, dtype=np.intp))
+    elif isinstance(r_idx_raw, slice):
+        local = np.arange(n_items, dtype=np.intp)[r_idx_raw]
+    else:
+        arr = np.asarray(r_idx_raw)
+        if arr.dtype == np.bool_:
+            if arr.ndim != 1 or arr.shape[0] != n_items:
+                raise IndexError(
+                    f"Boolean mask must be 1-D of length {n_items}, got shape {arr.shape}."
+                )
+            local = np.flatnonzero(arr).astype(np.intp)
+        else:
+            if arr.ndim > 1:
+                out_reshape = arr.shape
+            local = arr.ravel().astype(np.intp)
+
+    return local, out_reshape, squeeze
 
 
 def _build_name_table(names: NDArray[np.str_]) -> HashTable:
@@ -206,8 +244,8 @@ class AltSpliceMap:
     tx_to_region: NDArray[np.intp]
     tx_spans: NDArray[np.int32]
     tx_strands: NDArray[np.int8]
-    ref_exon_starts: Ragged
-    ref_exon_ends: Ragged
+    ref_exon_starts: Ragged[np.int32]
+    ref_exon_ends: Ragged[np.int32]
     row_subset_idxs: NDArray[np.intp] | None = None
     _full: AltSpliceMap | None = field(default=None, repr=False, compare=False)
 
@@ -304,7 +342,7 @@ class AltSpliceMap:
                     & (pl.col("_tx_end") <= pl.col("_reg_end"))
                 )
                 .group_by("_tx_idx", maintain_order=True)
-                .agg(pl.col("_reg_idx").first())
+                .agg(pl.col("_reg_idx").min())
             )
         else:
             matched = (
@@ -322,7 +360,7 @@ class AltSpliceMap:
                     & (pl.col("_tx_end") <= pl.col("_reg_end"))
                 )
                 .group_by("_tx_idx", maintain_order=True)
-                .agg(pl.col("_reg_idx").first())
+                .agg(pl.col("_reg_idx").min())
             )
 
         resolved = tx_df.select("_tx_idx", transcript_col).join(
@@ -384,11 +422,7 @@ class AltSpliceMap:
         """Return a new ``AltSpliceMap`` restricted to the given transcripts."""
         if rows is None:
             return self
-        r_idx_raw = self.row2idx(rows)
-        if isinstance(r_idx_raw, slice):
-            local = np.arange(self.n_transcripts, dtype=np.intp)[r_idx_raw]
-        else:
-            local = np.atleast_1d(np.asarray(r_idx_raw, dtype=np.intp))
+        local, _, _ = _normalize_local_idx(self.row2idx(rows), self.n_transcripts)
         abs_idxs = self._r_idx[local]
         full_ref = self._full if self._full is not None else self
         sub_ids = full_ref.transcript_ids[abs_idxs]
@@ -412,20 +446,8 @@ class AltSpliceMap:
         self, rows: Idx | StrIdx
     ) -> tuple[NDArray[np.intp], tuple[int, ...] | None, bool]:
         """Parse a transcript index into full transcript indices, reshape, and squeeze flag."""
-        out_reshape: tuple[int, ...] | None = None
-        squeeze = False
-
-        r_idx_raw = self.row2idx(rows)
-        if isinstance(r_idx_raw, (int, np.integer)):
-            squeeze = True
-            local = np.atleast_1d(np.asarray(r_idx_raw, dtype=np.intp))
-        elif isinstance(r_idx_raw, slice):
-            local = np.arange(self.n_transcripts, dtype=np.intp)[r_idx_raw]
-        else:
-            arr = np.asarray(r_idx_raw)
-            if arr.ndim > 1:
-                out_reshape = arr.shape
-            local = arr.ravel().astype(np.intp)
-
+        local, out_reshape, squeeze = _normalize_local_idx(
+            self.row2idx(rows), self.n_transcripts
+        )
         abs_idx = self._r_idx[local]
         return abs_idx, out_reshape, squeeze

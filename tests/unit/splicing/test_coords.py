@@ -271,3 +271,43 @@ class TestAltSpliceMap:
         np.testing.assert_array_equal(idxs, np.array([1]))
         assert out_reshape is None
         assert squeeze is True
+
+    def test_boolean_mask_subset_to_and_parse_rows(self):
+        gtf_bed, region_bed = self._make_sample_beds()
+        smap = AltSpliceMap.from_gtf_bed(gtf_bed, region_bed)
+
+        mask = np.array([False, True], dtype=np.bool_)
+        sub = smap.subset_to(mask)
+        assert sub.n_transcripts == 1
+        np.testing.assert_array_equal(sub.transcript_ids, np.array(["tx2"]))
+
+        sub_list = smap.subset_to([False, True])
+        np.testing.assert_array_equal(sub_list.transcript_ids, np.array(["tx2"]))
+
+        idxs, out_reshape, squeeze = smap.parse_rows(mask)
+        np.testing.assert_array_equal(idxs, np.array([1]))
+        assert out_reshape is None
+        assert squeeze is False
+
+        idxs_list, out_reshape, squeeze = smap.parse_rows([True, False])
+        np.testing.assert_array_equal(idxs_list, np.array([0]))
+        assert out_reshape is None
+        assert squeeze is False
+
+        with pytest.raises(IndexError, match="Boolean mask"):
+            smap.subset_to(np.array([True], dtype=np.bool_))
+
+        with pytest.raises(IndexError, match="Boolean mask"):
+            smap.parse_rows(np.array([True, False, True], dtype=np.bool_))
+
+    def test_multiple_containing_regions_picks_first_deterministically(self):
+        gtf_bed, _ = self._make_sample_beds()
+        region_bed = pl.DataFrame(
+            {
+                "chrom": ["chr1", "chr1", "chr1"],
+                "chromStart": [900, 1000, 1050],
+                "chromEnd": [2100, 2000, 1900],
+            }
+        )
+        smap = AltSpliceMap.from_gtf_bed(gtf_bed, region_bed)
+        np.testing.assert_array_equal(smap.tx_to_region, np.array([0, 0]))
