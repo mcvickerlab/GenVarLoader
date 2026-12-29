@@ -23,29 +23,37 @@ from ._protocols import SpliceDecoder, SplicePredictionSource, SplicePredictor
 if TYPE_CHECKING:
     from .adapters import (
         GeneRegSplicePredictor,
+        GvlSpliceSource,
         MaxEntScanPredictor,
         OpenSpliceAIPredictor,
         PangolinPredictor,
         SpliceAI2Predictor,
         Svar3SpliceSource,
+        from_gvlsplice,
         from_spliceai2_tsv,
         from_table,
         from_vcf,
         from_zarr,
+        write_gvlsplice_deltas,
+        write_gvlsplice_predictions,
     )
 
 _LAZY_ADAPTERS: frozenset[str] = frozenset(
     {
         "GeneRegSplicePredictor",
+        "GvlSpliceSource",
         "MaxEntScanPredictor",
         "OpenSpliceAIPredictor",
         "PangolinPredictor",
         "SpliceAI2Predictor",
         "Svar3SpliceSource",
+        "from_gvlsplice",
         "from_spliceai2_tsv",
         "from_table",
         "from_vcf",
         "from_zarr",
+        "write_gvlsplice_deltas",
+        "write_gvlsplice_predictions",
     }
 )
 
@@ -69,6 +77,7 @@ __all__ = [
     "VALID_EVENT_TYPES",
     "AltSpliceMap",
     "GeneRegSplicePredictor",
+    "GvlSpliceSource",
     "JunctionEdges",
     "MaxEntScanPredictor",
     "OpenSpliceAIPredictor",
@@ -86,6 +95,7 @@ __all__ = [
     "Svar3SpliceSource",
     "VariantDeltas",
     "ViterbiDecoder",
+    "from_gvlsplice",
     "from_spliceai2_tsv",
     "from_table",
     "from_vcf",
@@ -93,4 +103,6 @@ __all__ = [
     "lift_ref_to_hap",
     "normalize_site_positions",
     "predict_splicing",
+    "write_gvlsplice_deltas",
+    "write_gvlsplice_predictions",
 ]

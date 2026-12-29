@@ -14,6 +14,7 @@ import polars as pl
 from numpy.typing import NDArray
 
 from .._ir import (
+    _EMPTY_COMPILED_DELTAS,
     REQUIRED_DELTA_COLUMNS,
     JunctionEdges,
     ScoreScale,
@@ -22,6 +23,7 @@ from .._ir import (
     SpliceMetadata,
     SplicePrediction,
     VariantDeltas,
+    _CompiledDeltas,
 )
 from .._protocols import SplicePredictionSource
 
@@ -239,12 +241,68 @@ def _build_junction_edges(
     return JunctionEdges(intron_starts=starts, intron_ends=ends, scores=scores)
 
 
+def _slice_compiled_deltas(
+    cd: _CompiledDeltas,
+    lo: int,
+    hi: int,
+    allowed_cids: set[int] | None,
+) -> _CompiledDeltas:
+    if hi <= lo:
+        return _EMPTY_COMPILED_DELTAS
+    if allowed_cids is None:
+        return _CompiledDeltas(
+            pos=cd.pos[lo:hi],
+            delta_pos=cd.delta_pos[lo:hi],
+            delta_score=cd.delta_score[lo:hi],
+            event_code=cd.event_code[lo:hi],
+            cond_names=cd.cond_names,
+            cond_idx=cd.cond_idx[lo:hi],
+            donor_pos=None if cd.donor_pos is None else cd.donor_pos[lo:hi],
+            acceptor_pos=None if cd.acceptor_pos is None else cd.acceptor_pos[lo:hi],
+            ref_score=None if cd.ref_score is None else cd.ref_score[lo:hi],
+            alt_score=None if cd.alt_score is None else cd.alt_score[lo:hi],
+        )
+    sub_ci = cd.cond_idx[lo:hi]
+    mask = np.isin(sub_ci, list(allowed_cids))
+    if not np.any(mask):
+        return _EMPTY_COMPILED_DELTAS
+    idx = np.flatnonzero(mask) + lo
+    return _CompiledDeltas(
+        pos=cd.pos[idx],
+        delta_pos=cd.delta_pos[idx],
+        delta_score=cd.delta_score[idx],
+        event_code=cd.event_code[idx],
+        cond_names=cd.cond_names,
+        cond_idx=cd.cond_idx[idx],
+        donor_pos=None if cd.donor_pos is None else cd.donor_pos[idx],
+        acceptor_pos=None if cd.acceptor_pos is None else cd.acceptor_pos[idx],
+        ref_score=None if cd.ref_score is None else cd.ref_score[idx],
+        alt_score=None if cd.alt_score is None else cd.alt_score[idx],
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _TabularSource:
     _metadata: SpliceMetadata
     _table: pl.DataFrame
     _kind: Literal["sites", "junctions", "deltas"]
     _is_sample_agnostic: bool = True
+    _delta_chrom_index: dict[str, _CompiledDeltas] | None = None
+
+    def _get_delta_chrom_index(self) -> dict[str, _CompiledDeltas]:
+        idx = self._delta_chrom_index
+        if idx is not None:
+            return idx
+        built: dict[str, _CompiledDeltas] = {}
+        if self._table.height > 0:
+            _ = VariantDeltas(self._table)
+            for (chrom_val,), part in self._table.partition_by(
+                "chrom", as_dict=True
+            ).items():
+                sorted_part = part.sort("pos")
+                built[str(chrom_val)] = VariantDeltas(sorted_part).compiled()
+        object.__setattr__(self, "_delta_chrom_index", built)
+        return built
 
     @property
     def metadata(self) -> SpliceMetadata:
@@ -298,8 +356,43 @@ class _TabularSource:
             )
         )
 
+        if self._kind == "deltas" and self._is_sample_agnostic:
+            chrom_idx = self._get_delta_chrom_index()
+            cond_set = set(conditions) if conditions is not None else None
+            preds: list[SplicePrediction] = []
+            for i in range(regions.shape[0]):
+                contig_i = int(regions[i, 0])
+                start = int(regions[i, 1])
+                end = int(regions[i, 2])
+                chrom = contig_names[contig_i]
+                cd = chrom_idx.get(chrom)
+                if cd is None or cd.n_rows == 0:
+                    preds.append(
+                        SplicePrediction(
+                            metadata=meta,
+                            deltas=VariantDeltas.from_compiled(_EMPTY_COMPILED_DELTAS),
+                        )
+                    )
+                    continue
+                lo = int(np.searchsorted(cd.pos, start, side="left"))
+                hi = int(np.searchsorted(cd.pos, end, side="left"))
+                allowed_cids: set[int] | None = None
+                if cond_set is not None:
+                    allowed_cids = {
+                        cid
+                        for cid, cname in enumerate(cd.cond_names)
+                        if cname in cond_set
+                    }
+                sliced = _slice_compiled_deltas(cd, lo, hi, allowed_cids)
+                preds.append(
+                    SplicePrediction(
+                        metadata=meta, deltas=VariantDeltas.from_compiled(sliced)
+                    )
+                )
+            return preds
+
         has_ploid = "ploid" in self._table.columns
-        preds: list[SplicePrediction] = []
+        preds = []
         for i in range(regions.shape[0]):
             contig_idx = int(regions[i, 0])
             start = int(regions[i, 1])

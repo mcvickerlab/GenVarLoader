@@ -286,7 +286,7 @@ def predict_splicing(
     predictor: SplicePredictor,
     out_path: str | Path,
     *,
-    format: Literal["parquet", "zarr"] = "parquet",
+    format: Literal["parquet", "zarr", "gvlsplice"] = "parquet",
     batch_size: int = 32,
     conditions: Sequence[str] | None = None,
 ) -> Path:
@@ -295,17 +295,17 @@ def predict_splicing(
     Args:
         ds: Unspliced ``Dataset`` with a reference / haplotype source.
         predictor: Sequence-native :class:`SplicePredictor`.
-        out_path: Output Parquet file or Zarr store directory.
-        format: ``"parquet"`` or ``"zarr"``.
+        out_path: Output Parquet file, Zarr store directory, or ``.gvlsplice`` store directory.
+        format: ``"parquet"``, ``"zarr"``, or ``"gvlsplice"``.
         batch_size: Number of regions per prediction batch.
         conditions: Optional subset/ordering of predictor conditions.
 
     Returns:
         Resolved output :class:`Path`.
     """
-    if format not in ("parquet", "zarr"):
+    if format not in ("parquet", "zarr", "gvlsplice"):
         raise ValueError(
-            f"Unsupported format {format!r}. Expected 'parquet' or 'zarr'."
+            f"Unsupported format {format!r}. Expected 'parquet', 'zarr', or 'gvlsplice'."
         )
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
@@ -340,6 +340,7 @@ def predict_splicing(
     delta_frames: list[pl.DataFrame] = []
     site_frames: list[pl.DataFrame] = []
     junction_frames: list[pl.DataFrame] = []
+    all_preds: list[SplicePrediction] = []
     last_meta = predictor.metadata
 
     for r_start in range(0, n_regions, batch_size):
@@ -368,6 +369,12 @@ def predict_splicing(
             raise ValueError(
                 f"Predictor returned {len(preds)} predictions, expected {expected}."
             )
+
+        if format == "gvlsplice":
+            if preds:
+                last_meta = preds[-1].metadata
+            all_preds.extend(preds)
+            continue
 
         for local_r in range(r_end - r_start):
             global_r = r_start + local_r
@@ -435,7 +442,32 @@ def predict_splicing(
                         if j_df is not None and j_df.height > 0:
                             junction_frames.append(j_df)
 
-    if format == "parquet":
+    if format == "gvlsplice":
+        from .adapters._gvlsplice import write_gvlsplice_predictions
+
+        unique_contigs: list[str] = []
+        contig_map: dict[str, int] = {}
+        reg_c = np.empty(n_regions, dtype=np.int32)
+        for i, c in enumerate(chroms):
+            cid = contig_map.get(c)
+            if cid is None:
+                cid = len(unique_contigs)
+                contig_map[c] = cid
+                unique_contigs.append(c)
+            reg_c[i] = np.int32(cid)
+        write_gvlsplice_predictions(
+            out,
+            all_preds,
+            last_meta,
+            contigs=unique_contigs,
+            region_contigs=reg_c,
+            region_starts=starts.astype(np.int32),
+            region_ends=ends.astype(np.int32),
+            samples=samples,
+            ploidy=ploidy,
+            overwrite=True,
+        )
+    elif format == "parquet":
         parts = [
             pl.concat(fs, how="vertical")
             for fs in (delta_frames, site_frames, junction_frames)

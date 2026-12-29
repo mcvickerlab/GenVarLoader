@@ -128,6 +128,14 @@ def _lift_sorted_kernel(
     return out
 
 
+@nb.njit(cache=True)
+def _is_sorted_int32(arr: NDArray[np.int32]) -> bool:
+    for i in range(arr.shape[0] - 1):
+        if arr[i] > arr[i + 1]:
+            return False
+    return True
+
+
 def lift_ref_to_hap(
     ref_positions: NDArray[np.int32],
     var_starts: NDArray[np.int32],
@@ -149,19 +157,31 @@ def lift_ref_to_hap(
     Positions outside ``[tx_start, tx_end)`` or deleted by a variant return ``-1``.
     When ``reverse=True``, valid positions are flipped to ``hap_len - 1 - pos``.
     """
-    pos_arr = np.asarray(ref_positions, dtype=np.int32)
-    vs = np.asarray(var_starts, dtype=np.int32)
-    vi = np.asarray(var_ilens, dtype=np.int32)
+    pos_arr = (
+        ref_positions
+        if isinstance(ref_positions, np.ndarray) and ref_positions.dtype == np.int32
+        else np.asarray(ref_positions, dtype=np.int32)
+    )
+    vs = (
+        var_starts
+        if isinstance(var_starts, np.ndarray) and var_starts.dtype == np.int32
+        else np.asarray(var_starts, dtype=np.int32)
+    )
+    vi = (
+        var_ilens
+        if isinstance(var_ilens, np.ndarray) and var_ilens.dtype == np.int32
+        else np.asarray(var_ilens, dtype=np.int32)
+    )
     if vs.shape != vi.shape:
         raise ValueError(
             f"var_starts and var_ilens must have matching shapes, got {vs.shape} and {vi.shape}."
         )
-    if vs.shape[0] > 1 and not bool(np.all(vs[:-1] <= vs[1:])):
+    if vs.shape[0] > 1 and not _is_sorted_int32(vs):
         v_order = np.argsort(vs, kind="mergesort")
         vs = vs[v_order]
         vi = vi[v_order]
 
-    if pos_arr.shape[0] > 1 and not bool(np.all(pos_arr[:-1] <= pos_arr[1:])):
+    if pos_arr.shape[0] > 1 and not _is_sorted_int32(pos_arr):
         q_order = np.argsort(pos_arr, kind="mergesort")
         lifted_sorted = _lift_sorted_kernel(
             pos_arr[q_order], vs, vi, int(tx_start), int(tx_end), reverse

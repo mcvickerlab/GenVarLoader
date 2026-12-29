@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import numba as nb
 import numpy as np
 import polars as pl
 from numpy.typing import NDArray
@@ -13,14 +14,19 @@ from seqpro.rag import Ragged
 
 from .._flat import _Flat as FlatRagged
 from .._types import Idx, StrIdx
-from ._coords import AltSpliceMap, lift_ref_to_hap
+from ._coords import AltSpliceMap, _lift_sorted_kernel, lift_ref_to_hap
 from ._decoder import ViterbiDecoder
 from ._ir import (
+    _EMPTY_COMPILED_DELTAS,
+    EV_JXN_GAIN,
+    EV_JXN_LOSS,
     JunctionEdges,
     SiteSignals,
     SplicedIsoforms,
+    SpliceMetadata,
     SplicePrediction,
     VariantDeltas,
+    _CompiledDeltas,
 )
 from ._protocols import SpliceDecoder, SplicePredictionSource, SplicePredictor
 
@@ -28,10 +34,24 @@ if TYPE_CHECKING:
     from .._dataset._query import QueryView
 
 _RC_TABLE = bytes.maketrans(b"ACGTNacgtn", b"TGCANtgcan")
+_RC_LUT_U8 = np.frombuffer(bytes(range(256)).translate(_RC_TABLE), dtype=np.uint8)
+
+
+@nb.njit(cache=True)
+def _revcomp_u8_numba(
+    src: NDArray[np.uint8], lut: NDArray[np.uint8]
+) -> NDArray[np.uint8]:
+    n = src.shape[0]
+    out = np.empty(n, dtype=np.uint8)
+    for i in range(n):
+        out[i] = lut[src[n - 1 - i]]
+    return out
 
 
 def _revcomp_bytes(seq: bytes) -> bytes:
-    return seq.translate(_RC_TABLE)[::-1]
+    if not seq:
+        return b""
+    return _revcomp_u8_numba(np.frombuffer(seq, dtype=np.uint8), _RC_LUT_U8).tobytes()
 
 
 def _extract_ref_slice(
@@ -57,7 +77,8 @@ def _extract_ref_slice(
     return (b"N" * left_pad) + core + (b"N" * right_pad)
 
 
-def _ref_boundary_to_hap_offset(
+@nb.njit(cache=True)
+def _ref_boundary_to_hap_offset_numba(
     g: int,
     eff_s: int,
     eff_e: int,
@@ -65,22 +86,11 @@ def _ref_boundary_to_hap_offset(
     vi: NDArray[np.int32],
     hap_len: int,
 ) -> int:
-    """Map a genomic boundary coordinate ``g`` to its haplotype offset.
-
-    Uses VCF-normalized ``(start, ilen)`` semantics for half-open ``[q_s, q_e)``
-    within a haplotype spanning ``[eff_s, eff_e)``. A deletion covering ``g``
-    collapses cleanly to the haplotype offset of that deletion's start, keeping
-    adjacent half-open spans strictly contiguous and non-overlapping.
-    """
+    """Numba-accelerated mapping of genomic boundary ``g`` to haplotype offset."""
     if g <= eff_s:
         return 0
     if g >= eff_e:
         return hap_len
-
-    if vs.shape[0] > 1 and not bool(np.all(vs[:-1] <= vs[1:])):
-        order = np.argsort(vs, kind="mergesort")
-        vs = vs[order]
-        vi = vi[order]
 
     cum_ilen = 0
     max_del_end = eff_s
@@ -110,7 +120,11 @@ def _ref_boundary_to_hap_offset(
             eff_del_s = d_start if d_start > max_del_end else max_del_end
             if d_start <= g < d_end:
                 pos = (eff_del_s - eff_s) + cum_ilen
-                return max(0, min(pos, hap_len))
+                if pos < 0:
+                    return 0
+                if pos > hap_len:
+                    return hap_len
+                return pos
             if d_end <= g:
                 if d_end > eff_del_s:
                     cum_ilen -= d_end - eff_del_s
@@ -119,7 +133,47 @@ def _ref_boundary_to_hap_offset(
                 break
 
     pos = (g - eff_s) + cum_ilen
-    return max(0, min(pos, hap_len))
+    if pos < 0:
+        return 0
+    if pos > hap_len:
+        return hap_len
+    return pos
+
+
+@nb.njit(cache=True)
+def _is_sorted_i32(arr: NDArray[np.int32]) -> bool:
+    for i in range(arr.shape[0] - 1):
+        if arr[i] > arr[i + 1]:
+            return False
+    return True
+
+
+def _ref_boundary_to_hap_offset(
+    g: int,
+    eff_s: int,
+    eff_e: int,
+    vs: NDArray[np.int32],
+    vi: NDArray[np.int32],
+    hap_len: int,
+) -> int:
+    """Map a genomic boundary coordinate ``g`` to its haplotype offset.
+
+    Uses VCF-normalized ``(start, ilen)`` semantics for half-open ``[q_s, q_e)``
+    within a haplotype spanning ``[eff_s, eff_e)``. A deletion covering ``g``
+    collapses cleanly to the haplotype offset of that deletion's start, keeping
+    adjacent half-open spans strictly contiguous and non-overlapping.
+    """
+    if g <= eff_s:
+        return 0
+    if g >= eff_e:
+        return hap_len
+
+    if vs.shape[0] > 1 and not _is_sorted_i32(vs):
+        order = np.argsort(vs, kind="mergesort")
+        vs = vs[order]
+        vi = vi[order]
+
+    return int(_ref_boundary_to_hap_offset_numba(g, eff_s, eff_e, vs, vi, hap_len))
 
 
 def _slice_hap_span(
@@ -161,10 +215,12 @@ def dispatch_predictions(
             return None, adapters.from_spliceai2_tsv(path)
         if name.endswith(".zarr"):
             return None, adapters.from_zarr(path)
+        if name.endswith(".gvlsplice"):
+            return None, adapters.from_gvlsplice(path)
         raise ValueError(
             f"Cannot infer splicing prediction adapter for path {path!r}. "
             "Supported auto-dispatch extensions: .svar3, .vcf/.vcf.gz/.bcf, "
-            ".spliceai2, .zarr. For generic Parquet/TSV/CSV tables, pass "
+            ".spliceai2, .zarr, .gvlsplice. For generic Parquet/TSV/CSV tables, pass "
             "genvarloader.splicing.from_table(path, kind=..., metadata=...) explicitly."
         )
 
@@ -279,6 +335,221 @@ def build_alt_splice_state(
     )
 
 
+@nb.njit(cache=True)
+def _lift_exon_boundaries_numba(
+    ref_exon_starts: NDArray[np.int32],
+    ref_exon_ends: NDArray[np.int32],
+    var_starts: NDArray[np.int32],
+    var_ilens: NDArray[np.int32],
+    tx_start: int,
+    tx_end: int,
+    reverse: bool,
+) -> tuple[NDArray[np.int32], NDArray[np.int32]]:
+    """Single-call Numba lifting of ref exon boundaries to 5'->3' hap coords."""
+    n_s = ref_exon_starts.shape[0]
+    n_e = ref_exon_ends.shape[0]
+    n_exons = n_s if n_s < n_e else n_e
+    if n_exons == 0:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty
+
+    # Sort (start, end - 1) ascending by start if not already sorted
+    s_sorted = np.empty(n_exons, dtype=np.int32)
+    e_sorted = np.empty(n_exons, dtype=np.int32)
+    for i in range(n_exons):
+        s_sorted[i] = ref_exon_starts[i]
+        e_sorted[i] = np.int32(ref_exon_ends[i] - 1)
+    for i in range(1, n_exons):
+        ks = s_sorted[i]
+        ke = e_sorted[i]
+        j = i - 1
+        while j >= 0 and s_sorted[j] > ks:
+            s_sorted[j + 1] = s_sorted[j]
+            e_sorted[j + 1] = e_sorted[j]
+            j -= 1
+        s_sorted[j + 1] = ks
+        e_sorted[j + 1] = ke
+
+    lifted_starts = _lift_sorted_kernel(
+        s_sorted, var_starts, var_ilens, tx_start, tx_end, reverse
+    )
+    # Check if e_sorted is sorted (always true for non-overlapping exons)
+    e_is_sorted = True
+    for i in range(n_exons - 1):
+        if e_sorted[i] > e_sorted[i + 1]:
+            e_is_sorted = False
+            break
+    if e_is_sorted:
+        lifted_last = _lift_sorted_kernel(
+            e_sorted, var_starts, var_ilens, tx_start, tx_end, reverse
+        )
+    else:
+        e_order = np.argsort(e_sorted)
+        e_tmp = np.empty(n_exons, dtype=np.int32)
+        for i in range(n_exons):
+            e_tmp[i] = e_sorted[e_order[i]]
+        l_tmp = _lift_sorted_kernel(
+            e_tmp, var_starts, var_ilens, tx_start, tx_end, reverse
+        )
+        lifted_last = np.empty(n_exons, dtype=np.int32)
+        for i in range(n_exons):
+            lifted_last[e_order[i]] = l_tmp[i]
+
+    out_s = np.empty(n_exons, dtype=np.int32)
+    out_e = np.empty(n_exons, dtype=np.int32)
+    w = 0
+    for i in range(n_exons):
+        ls = int(lifted_starts[i])
+        le = int(lifted_last[i])
+        if ls < 0 or le < 0:
+            continue
+        if ls <= le:
+            out_s[w] = np.int32(ls)
+            out_e[w] = np.int32(le + 1)
+        else:
+            out_s[w] = np.int32(le)
+            out_e[w] = np.int32(ls + 1)
+        w += 1
+
+    if w <= 1:
+        return out_s[:w], out_e[:w]
+
+    # Insertion sort by out_s (stable, n_exons is tiny ~5-30)
+    res_s = out_s[:w]
+    res_e = out_e[:w]
+    for i in range(1, w):
+        ks = res_s[i]
+        ke = res_e[i]
+        j = i - 1
+        while j >= 0 and res_s[j] > ks:
+            res_s[j + 1] = res_s[j]
+            res_e[j + 1] = res_e[j]
+            j -= 1
+        res_s[j + 1] = ks
+        res_e[j + 1] = ke
+    return res_s, res_e
+
+
+@nb.njit(cache=True)
+def _lift_compiled_deltas_numba(
+    pos_in: NDArray[np.int32],
+    dp_in: NDArray[np.int32],
+    ds_in: NDArray[np.float32],
+    ev_in: NDArray[np.int8],
+    ci_in: NDArray[np.int16],
+    rs_in: NDArray[np.float32],
+    as_in: NDArray[np.float32],
+    has_rs: bool,
+    has_as: bool,
+    var_starts: NDArray[np.int32],
+    var_ilens: NDArray[np.int32],
+    tx_start: int,
+    tx_end: int,
+    hap_len: int,
+    reverse: bool,
+    filter_active: bool,
+) -> tuple[
+    NDArray[np.int32],
+    NDArray[np.float32],
+    NDArray[np.int8],
+    NDArray[np.int16],
+    NDArray[np.float32],
+    NDArray[np.float32],
+]:
+    """Filter active variants + lift site delta targets + compact in one Numba pass."""
+    n = pos_in.shape[0]
+    nv = var_starts.shape[0]
+    empty_i32 = np.empty(0, dtype=np.int32)
+    empty_f32 = np.empty(0, dtype=np.float32)
+    empty_i8 = np.empty(0, dtype=np.int8)
+    empty_i16 = np.empty(0, dtype=np.int16)
+    if n == 0 or (filter_active and nv == 0):
+        return empty_i32, empty_f32, empty_i8, empty_i16, empty_f32, empty_f32
+
+    # 1. Select active rows and build target_genomic = pos + dp
+    sel_idx = np.empty(n, dtype=np.int32)
+    targets = np.empty(n, dtype=np.int32)
+    m = 0
+    for i in range(n):
+        p = pos_in[i]
+        if filter_active:
+            # Binary search p in sorted var_starts
+            lo = 0
+            hi = nv - 1
+            found = False
+            while lo <= hi:
+                mid = (lo + hi) >> 1
+                vm = var_starts[mid]
+                if vm < p:
+                    lo = mid + 1
+                elif vm > p:
+                    hi = mid - 1
+                else:
+                    found = True
+                    break
+            if not found:
+                continue
+        sel_idx[m] = np.int32(i)
+        targets[m] = np.int32(p + dp_in[i])
+        m += 1
+
+    if m == 0:
+        return empty_i32, empty_f32, empty_i8, empty_i16, empty_f32, empty_f32
+
+    t_sub = targets[:m]
+    is_sorted = True
+    for i in range(m - 1):
+        if t_sub[i] > t_sub[i + 1]:
+            is_sorted = False
+            break
+    if is_sorted:
+        lifted = _lift_sorted_kernel(
+            t_sub, var_starts, var_ilens, tx_start, tx_end, reverse
+        )
+    else:
+        order = np.argsort(t_sub)
+        t_ord = np.empty(m, dtype=np.int32)
+        for i in range(m):
+            t_ord[i] = t_sub[order[i]]
+        l_ord = _lift_sorted_kernel(
+            t_ord, var_starts, var_ilens, tx_start, tx_end, reverse
+        )
+        lifted = np.empty(m, dtype=np.int32)
+        for i in range(m):
+            lifted[order[i]] = l_ord[i]
+
+    # 2. Compact rows with 0 <= lifted[i] < hap_len
+    k = 0
+    for i in range(m):
+        lp = lifted[i]
+        if 0 <= lp < hap_len:
+            k += 1
+    if k == 0:
+        return empty_i32, empty_f32, empty_i8, empty_i16, empty_f32, empty_f32
+
+    out_pos = np.empty(k, dtype=np.int32)
+    out_ds = np.empty(k, dtype=np.float32)
+    out_ev = np.empty(k, dtype=np.int8)
+    out_ci = np.empty(k, dtype=np.int16)
+    out_rs = np.empty(k, dtype=np.float32) if has_rs else empty_f32
+    out_as = np.empty(k, dtype=np.float32) if has_as else empty_f32
+    w = 0
+    for i in range(m):
+        lp = lifted[i]
+        if 0 <= lp < hap_len:
+            src = int(sel_idx[i])
+            out_pos[w] = lp
+            out_ds[w] = ds_in[src]
+            out_ev[w] = ev_in[src]
+            out_ci[w] = ci_in[src]
+            if has_rs:
+                out_rs[w] = rs_in[src]
+            if has_as:
+                out_as[w] = as_in[src]
+            w += 1
+    return out_pos, out_ds, out_ev, out_ci, out_rs, out_as
+
+
 def _lift_exon_boundaries(
     ref_exon_starts: NDArray[np.int32],
     ref_exon_ends: NDArray[np.int32],
@@ -295,51 +566,15 @@ def _lift_exon_boundaries(
         empty = np.empty(0, dtype=np.int32)
         return empty, empty
 
-    lifted_starts = lift_ref_to_hap(
-        ref_exon_starts,
-        var_starts,
-        var_ilens,
-        tx_start,
-        tx_end,
-        reverse=reverse,
+    vs = var_starts
+    vi = var_ilens
+    if vs.shape[0] > 1 and not _is_sorted_i32(vs):
+        order = np.argsort(vs, kind="mergesort")
+        vs = vs[order]
+        vi = vi[order]
+    return _lift_exon_boundaries_numba(
+        ref_exon_starts, ref_exon_ends, vs, vi, tx_start, tx_end, reverse
     )
-    last_bases = (ref_exon_ends - np.int32(1)).astype(np.int32, copy=False)
-    lifted_last = lift_ref_to_hap(
-        last_bases,
-        var_starts,
-        var_ilens,
-        tx_start,
-        tx_end,
-        reverse=reverse,
-    )
-
-    out_s: list[int] = []
-    out_e: list[int] = []
-    for i in range(n_exons):
-        ls = int(lifted_starts[i])
-        le = int(lifted_last[i])
-        if ls < 0 and le < 0:
-            # Entire exon boundaries deleted
-            continue
-        if ls < 0 or le < 0:
-            # One boundary deleted: skip that exon anchor so ViterbiDecoder
-            # either skips the exon or uses a cryptic site without OOB slicing.
-            continue
-        if ls <= le:
-            out_s.append(ls)
-            out_e.append(le + 1)
-        else:
-            out_s.append(le)
-            out_e.append(ls + 1)
-
-    if not out_s:
-        empty = np.empty(0, dtype=np.int32)
-        return empty, empty
-
-    order = np.argsort(np.asarray(out_s, dtype=np.int32), kind="mergesort")
-    arr_s = np.asarray(out_s, dtype=np.int32)[order]
-    arr_e = np.asarray(out_e, dtype=np.int32)[order]
-    return arr_s, arr_e
 
 
 def _lift_genomic_prediction_to_hap(
@@ -359,21 +594,89 @@ def _lift_genomic_prediction_to_hap(
 
     new_deltas = pred.deltas
     if pred.deltas is not None:
-        df = pred.deltas.table
-        if filter_active_variants and var_starts.size == 0:
-            new_deltas = VariantDeltas(table=df.head(0))
-        elif df.height > 0:
-            if filter_active_variants:
-                active_pos = [int(p) for p in var_starts.tolist()]
-                df = df.filter(pl.col("pos").is_in(active_pos))
-            if df.height == 0:
-                new_deltas = VariantDeltas(table=df)
-            else:
-                has_jxn_cols = (
-                    "donor_pos" in df.columns and "acceptor_pos" in df.columns
+        cd = pred.deltas.compiled()
+        if cd.n_rows == 0 or (filter_active_variants and var_starts.size == 0):
+            new_deltas = VariantDeltas.from_compiled(_EMPTY_COMPILED_DELTAS)
+        elif cd.donor_pos is None or cd.acceptor_pos is None:
+            vs = var_starts
+            vi = var_ilens
+            if vs.shape[0] > 1 and not _is_sorted_i32(vs):
+                order = np.argsort(vs, kind="mergesort")
+                vs = vs[order]
+                vi = vi[order]
+            empty_f32 = np.empty(0, dtype=np.float32)
+            out_pos, out_ds, out_ev, out_ci, out_rs, out_as = (
+                _lift_compiled_deltas_numba(
+                    cd.pos,
+                    cd.delta_pos,
+                    cd.delta_score,
+                    cd.event_code,
+                    cd.cond_idx,
+                    cd.ref_score if cd.ref_score is not None else empty_f32,
+                    cd.alt_score if cd.alt_score is not None else empty_f32,
+                    cd.ref_score is not None,
+                    cd.alt_score is not None,
+                    vs,
+                    vi,
+                    tx_start,
+                    tx_end,
+                    hap_len,
+                    reverse,
+                    filter_active_variants,
                 )
-                pos_arr = df["pos"].to_numpy().astype(np.int32)
-                dp_arr = df["delta_pos"].to_numpy().astype(np.int32)
+            )
+            if out_pos.shape[0] == 0:
+                new_deltas = VariantDeltas.from_compiled(_EMPTY_COMPILED_DELTAS)
+            else:
+                new_deltas = VariantDeltas.from_compiled(
+                    _CompiledDeltas(
+                        pos=out_pos,
+                        delta_pos=np.zeros(out_pos.shape[0], dtype=np.int32),
+                        delta_score=out_ds,
+                        event_code=out_ev,
+                        cond_names=cd.cond_names,
+                        cond_idx=out_ci,
+                        ref_score=out_rs if cd.ref_score is not None else None,
+                        alt_score=out_as if cd.alt_score is not None else None,
+                    )
+                )
+        else:
+            if filter_active_variants:
+                vs_sorted = (
+                    var_starts
+                    if var_starts.size <= 1
+                    or bool(np.all(var_starts[:-1] <= var_starts[1:]))
+                    else np.sort(var_starts)
+                )
+                idx = np.searchsorted(vs_sorted, cd.pos)
+                in_bounds = idx < vs_sorted.size
+                idx_safe = np.where(in_bounds, idx, 0)
+                active_mask = in_bounds & (vs_sorted[idx_safe] == cd.pos)
+                if not np.any(active_mask):
+                    new_deltas = VariantDeltas.from_compiled(_EMPTY_COMPILED_DELTAS)
+                    sub_idx = None
+                else:
+                    sub_idx = np.flatnonzero(active_mask)
+            else:
+                sub_idx = None
+
+            if not (filter_active_variants and sub_idx is None):
+                pos_arr = cd.pos if sub_idx is None else cd.pos[sub_idx]
+                dp_arr = cd.delta_pos if sub_idx is None else cd.delta_pos[sub_idx]
+                ev_arr = cd.event_code if sub_idx is None else cd.event_code[sub_idx]
+                ds_arr = cd.delta_score if sub_idx is None else cd.delta_score[sub_idx]
+                ci_arr = cd.cond_idx if sub_idx is None else cd.cond_idx[sub_idx]
+                rs_arr = (
+                    None
+                    if cd.ref_score is None
+                    else (cd.ref_score if sub_idx is None else cd.ref_score[sub_idx])
+                )
+                as_arr = (
+                    None
+                    if cd.alt_score is None
+                    else (cd.alt_score if sub_idx is None else cd.alt_score[sub_idx])
+                )
+
                 target_genomic = (pos_arr + dp_arr).astype(np.int32)
                 lifted_site = lift_ref_to_hap(
                     target_genomic,
@@ -383,24 +686,11 @@ def _lift_genomic_prediction_to_hap(
                     tx_end,
                     reverse=reverse,
                 )
-                if has_jxn_cols:
-                    ev_list = df["event_type"].to_list()
-                    is_jxn = np.fromiter(
-                        (e in ("jxn_gain", "jxn_loss") for e in ev_list),
-                        dtype=bool,
-                        count=df.height,
-                    )
-                    d_raw = (
-                        df["donor_pos"]
-                        .fill_null(-1)
-                        .to_numpy()
-                        .astype(np.int32, copy=False)
-                    )
+                if cd.donor_pos is not None and cd.acceptor_pos is not None:
+                    is_jxn = (ev_arr == EV_JXN_GAIN) | (ev_arr == EV_JXN_LOSS)
+                    d_raw = cd.donor_pos if sub_idx is None else cd.donor_pos[sub_idx]
                     a_raw = (
-                        df["acceptor_pos"]
-                        .fill_null(-1)
-                        .to_numpy()
-                        .astype(np.int32, copy=False)
+                        cd.acceptor_pos if sub_idx is None else cd.acceptor_pos[sub_idx]
                     )
                     lifted_d = lift_ref_to_hap(
                         d_raw,
@@ -428,12 +718,11 @@ def _lift_genomic_prediction_to_hap(
                     keep_site = (~is_jxn) & (lifted_site >= 0) & (lifted_site < hap_len)
                     keep = keep_jxn | keep_site
                     if not np.any(keep):
-                        new_deltas = VariantDeltas(table=df.head(0))
+                        new_deltas = VariantDeltas.from_compiled(_EMPTY_COMPILED_DELTAS)
                     else:
                         new_pos_all = np.where(is_jxn, lifted_d, lifted_site).astype(
                             np.int32
                         )
-                        sub_kept = df.filter(pl.Series(keep))
                         kept_pos = new_pos_all[keep]
                         kept_d = np.where(is_jxn[keep], lifted_d[keep], -1).astype(
                             np.int32
@@ -441,27 +730,38 @@ def _lift_genomic_prediction_to_hap(
                         kept_a = np.where(is_jxn[keep], lifted_a[keep], -1).astype(
                             np.int32
                         )
-                        zeros = np.zeros(kept_pos.shape[0], dtype=np.int32)
-                        new_deltas = VariantDeltas(
-                            table=sub_kept.with_columns(
-                                pl.Series("pos", kept_pos, dtype=pl.Int32),
-                                pl.Series("delta_pos", zeros, dtype=pl.Int32),
-                                pl.Series("donor_pos", kept_d, dtype=pl.Int32),
-                                pl.Series("acceptor_pos", kept_a, dtype=pl.Int32),
+                        new_deltas = VariantDeltas.from_compiled(
+                            _CompiledDeltas(
+                                pos=kept_pos,
+                                delta_pos=np.zeros(kept_pos.shape[0], dtype=np.int32),
+                                delta_score=ds_arr[keep],
+                                event_code=ev_arr[keep],
+                                cond_names=cd.cond_names,
+                                cond_idx=ci_arr[keep],
+                                donor_pos=kept_d,
+                                acceptor_pos=kept_a,
+                                ref_score=None if rs_arr is None else rs_arr[keep],
+                                alt_score=None if as_arr is None else as_arr[keep],
                             )
                         )
                 else:
                     keep = (lifted_site >= 0) & (lifted_site < hap_len)
                     if not np.any(keep):
-                        new_deltas = VariantDeltas(table=df.head(0))
+                        new_deltas = VariantDeltas.from_compiled(_EMPTY_COMPILED_DELTAS)
                     else:
-                        sub_kept = df.filter(pl.Series(keep))
                         lifted_kept = lifted_site[keep]
-                        zeros = np.zeros(lifted_kept.shape[0], dtype=np.int32)
-                        new_deltas = VariantDeltas(
-                            table=sub_kept.with_columns(
-                                pl.Series("pos", lifted_kept, dtype=pl.Int32),
-                                pl.Series("delta_pos", zeros, dtype=pl.Int32),
+                        new_deltas = VariantDeltas.from_compiled(
+                            _CompiledDeltas(
+                                pos=lifted_kept,
+                                delta_pos=np.zeros(
+                                    lifted_kept.shape[0], dtype=np.int32
+                                ),
+                                delta_score=ds_arr[keep],
+                                event_code=ev_arr[keep],
+                                cond_names=cd.cond_names,
+                                cond_idx=ci_arr[keep],
+                                ref_score=None if rs_arr is None else rs_arr[keep],
+                                alt_score=None if as_arr is None else as_arr[keep],
                             )
                         )
 
@@ -546,8 +846,18 @@ def _lift_genomic_prediction_to_hap(
                 scores=jxn.scores[:, keep_j].copy(),
             )
 
+    m_in = pred.metadata
+    hap_meta = SpliceMetadata(
+        model_id=m_in.model_id,
+        score_scale=m_in.score_scale,
+        conditions=m_in.conditions,
+        coord_space="haplotype",
+        site_anchor=m_in.site_anchor,
+        assembly=m_in.assembly,
+        annotation_version=m_in.annotation_version,
+    )
     return SplicePrediction(
-        metadata=replace(pred.metadata, coord_space="haplotype"),
+        metadata=hap_meta,
         sites=new_sites,
         junctions=new_junctions,
         deltas=new_deltas,
@@ -601,15 +911,26 @@ def _pack_ragged_bytes(
     *,
     flat_output: bool,
 ) -> Ragged[np.bytes_] | FlatRagged:
-    lengths = np.fromiter(
-        (len(b) for b in seq_list), dtype=np.int64, count=len(seq_list)
-    )
-    offsets = np.empty(len(seq_list) + 1, dtype=np.int64)
+    n = len(seq_list)
+    offsets = np.empty(n + 1, dtype=np.int64)
     offsets[0] = 0
-    if len(seq_list) > 0:
+    if n > 0:
+        lengths = np.fromiter((len(b) for b in seq_list), dtype=np.int64, count=n)
         np.cumsum(lengths, out=offsets[1:])
-    joined = b"".join(seq_list)
-    data = np.frombuffer(joined, dtype=np.dtype("S1")).copy()
+        total = int(offsets[n])
+    else:
+        total = 0
+    data = np.empty(total, dtype=np.dtype("S1"))
+    if total > 0:
+        mv = memoryview(data).cast("B")
+        pos = 0
+        for b in seq_list:
+            blen = len(b)
+            if blen > 0:
+                end = pos + blen
+                mv[pos:end] = b
+                pos = end
+        mv.release()
     fr = FlatRagged.from_offsets(data, shape, offsets)  # type: ignore[arg-type]
     return fr if flat_output else fr.to_ragged()
 
@@ -715,6 +1036,7 @@ def _run_alt_splice_decode(
             np.repeat(strands, n_s * ploidy).astype(np.int8),
             conditions=conds,
         )
+        full_seqs.clear()
         expected = n_tx * n_s * ploidy
         if len(preds_per_hap) != expected:
             raise ValueError(
@@ -1023,8 +1345,10 @@ def getitem_alt_spliced(
     contigs = list(reference.contigs)
     tx_contig_idxs = view.full_regions[disk_reg, 0].astype(np.int32)
 
-    # Slice transcript span [tx_start, tx_end) + variant-aware flanks from reg_hap_bytes
-    raw_data = np.asarray(raw_haps.data)
+    # Slice transcript span [tx_start, tx_end) + variant-aware flanks from raw_data
+    need_full_seqs = alt.predictor is not None
+    raw_data = np.ascontiguousarray(raw_haps.data)
+    raw_mv = memoryview(raw_data).cast("B")
     raw_offsets = np.asarray(raw_haps.offsets, dtype=np.int64).reshape(-1)
     hap_seqs: list[bytes] = []
     full_seqs: list[bytes] = []
@@ -1040,17 +1364,6 @@ def getitem_alt_spliced(
         tx_s = int(tx_starts[t])
         tx_e = int(tx_ends[t])
         rev = view.rc_neg and int(tx_strands[t]) == -1
-
-        left_pad_ref = (
-            _extract_ref_slice(reference, ci, tx_s - flank, eff_s)
-            if flank > 0 and tx_s - flank < eff_s
-            else b""
-        )
-        right_pad_ref = (
-            _extract_ref_slice(reference, ci, eff_e, tx_e + flank)
-            if flank > 0 and tx_e + flank > eff_e
-            else b""
-        )
 
         if (
             not is_svar3
@@ -1070,6 +1383,17 @@ def getitem_alt_spliced(
             alt._warned_narrow_flank[0] = True
             warned_this_call = True
 
+        left_pad_ref = (
+            _extract_ref_slice(reference, ci, tx_s - flank, eff_s)
+            if need_full_seqs and flank > 0 and tx_s - flank < eff_s
+            else b""
+        )
+        right_pad_ref = (
+            _extract_ref_slice(reference, ci, eff_e, tx_e + flank)
+            if need_full_seqs and flank > 0 and tx_e + flank > eff_e
+            else b""
+        )
+
         left_hap_s = max(eff_s, tx_s - flank)
         right_hap_e = min(eff_e, tx_e + flank)
 
@@ -1079,57 +1403,94 @@ def getitem_alt_spliced(
                 cell = q_idx * ploidy + p_i
                 b_s = int(raw_offsets[cell])
                 b_e = int(raw_offsets[cell + 1])
-                reg_hap_bytes = raw_data[b_s:b_e].tobytes()
+                hap_len = b_e - b_s
 
                 vs = var_starts_per_hap[cell]
                 vi = var_ilens_per_hap[cell]
-                inner = _slice_hap_span(reg_hap_bytes, vs, vi, eff_s, eff_e, tx_s, tx_e)
-                left_hap_seq = (
-                    _slice_hap_span(
-                        reg_hap_bytes, vs, vi, eff_s, eff_e, left_hap_s, tx_s
-                    )
-                    if flank > 0
-                    else b""
-                )
-                right_hap_seq = (
-                    _slice_hap_span(
-                        reg_hap_bytes, vs, vi, eff_s, eff_e, tx_e, right_hap_e
-                    )
-                    if flank > 0
-                    else b""
-                )
-                left_flank_seq = left_pad_ref + left_hap_seq
-                right_flank_seq = right_hap_seq + right_pad_ref
-                if flank > 0:
-                    # Anchor left flank to tx_s and right flank to tx_e so flank
-                    # indels never shift predictor trim offsets relative to hap_seq.
-                    if len(left_flank_seq) > flank:
-                        left_flank_seq = left_flank_seq[-flank:]
-                    elif len(left_flank_seq) < flank:
-                        left_flank_seq = (
-                            b"N" * (flank - len(left_flank_seq))
-                        ) + left_flank_seq
+                if vs.shape[0] > 1 and not _is_sorted_i32(vs):
+                    order = np.argsort(vs, kind="mergesort")
+                    vs = vs[order]
+                    vi = vi[order]
 
-                    if len(right_flank_seq) > flank:
-                        right_flank_seq = right_flank_seq[:flank]
-                    elif len(right_flank_seq) < flank:
-                        right_flank_seq = right_flank_seq + (
-                            b"N" * (flank - len(right_flank_seq))
-                        )
-
-                if rev:
-                    inner_5p = _revcomp_bytes(inner)
-                    full_seq = (
-                        _revcomp_bytes(right_flank_seq)
-                        + inner_5p
-                        + _revcomp_bytes(left_flank_seq)
-                    )
+                if tx_s == eff_s and tx_e == eff_e:
+                    ls_tx = 0
+                    le_tx = hap_len
                 else:
-                    inner_5p = inner
-                    full_seq = left_flank_seq + inner_5p + right_flank_seq
-
+                    ls_tx = int(
+                        _ref_boundary_to_hap_offset_numba(
+                            tx_s, eff_s, eff_e, vs, vi, hap_len
+                        )
+                    )
+                    le_tx = int(
+                        _ref_boundary_to_hap_offset_numba(
+                            tx_e, eff_s, eff_e, vs, vi, hap_len
+                        )
+                    )
+                inner = (
+                    bytes(raw_mv[b_s + ls_tx : b_s + le_tx]) if ls_tx < le_tx else b""
+                )
+                inner_5p = _revcomp_bytes(inner) if rev else inner
                 hap_seqs.append(inner_5p)
-                full_seqs.append(full_seq)
+
+                if need_full_seqs:
+                    if flank > 0:
+                        if left_hap_s < tx_s:
+                            ls_l = int(
+                                _ref_boundary_to_hap_offset_numba(
+                                    left_hap_s, eff_s, eff_e, vs, vi, hap_len
+                                )
+                            )
+                            left_hap_seq = (
+                                bytes(raw_mv[b_s + ls_l : b_s + ls_tx])
+                                if ls_l < ls_tx
+                                else b""
+                            )
+                        else:
+                            left_hap_seq = b""
+
+                        if tx_e < right_hap_e:
+                            le_r = int(
+                                _ref_boundary_to_hap_offset_numba(
+                                    right_hap_e, eff_s, eff_e, vs, vi, hap_len
+                                )
+                            )
+                            right_hap_seq = (
+                                bytes(raw_mv[b_s + le_tx : b_s + le_r])
+                                if le_tx < le_r
+                                else b""
+                            )
+                        else:
+                            right_hap_seq = b""
+
+                        left_flank_seq = left_pad_ref + left_hap_seq
+                        right_flank_seq = right_hap_seq + right_pad_ref
+                        if len(left_flank_seq) > flank:
+                            left_flank_seq = left_flank_seq[-flank:]
+                        elif len(left_flank_seq) < flank:
+                            left_flank_seq = (
+                                b"N" * (flank - len(left_flank_seq))
+                            ) + left_flank_seq
+
+                        if len(right_flank_seq) > flank:
+                            right_flank_seq = right_flank_seq[:flank]
+                        elif len(right_flank_seq) < flank:
+                            right_flank_seq = right_flank_seq + (
+                                b"N" * (flank - len(right_flank_seq))
+                            )
+                        if rev:
+                            full_seq = (
+                                _revcomp_bytes(right_flank_seq)
+                                + inner_5p
+                                + _revcomp_bytes(left_flank_seq)
+                            )
+                        else:
+                            full_seq = left_flank_seq + inner_5p + right_flank_seq
+                    else:
+                        full_seq = inner_5p
+                    full_seqs.append(full_seq)
+
+    raw_mv.release()
+    del raw_haps, raw_data, raw_mv
 
     out_seqs, out_weights, out_ex_s, out_ex_e = _run_alt_splice_decode(
         alt=alt,
