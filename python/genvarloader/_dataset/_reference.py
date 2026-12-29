@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Generic, Literal, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar, cast, overload
 
 import numpy as np
 import polars as pl
@@ -24,6 +24,14 @@ from ._splice import SpliceMap, SplicePlan, build_splice_plan
 from ._utils import bed_to_regions
 from .._threads import should_parallelize
 from ..genvarloader import get_reference as _get_reference_rust_ffi
+
+if TYPE_CHECKING:
+    from .._splicing._protocols import (
+        SpliceDecoder,
+        SplicePredictionSource,
+        SplicePredictor,
+    )
+    from .._splicing._runtime import _AltSpliceState
 
 INT64_MAX = np.iinfo(np.int64).max
 
@@ -232,6 +240,7 @@ class RefDataset(Generic[T]):
     in splice order or a (group_col, sort_col) pair applied against ``full_bed``."""
     _splice_map: SpliceMap | None = field(init=False, default=None)
     _spliced_bed: pl.DataFrame | None = field(init=False, default=None)
+    _alt_splice: _AltSpliceState | None = field(init=False, default=None)
 
     def __post_init__(self):
         if self.full_bed.height == 0:
@@ -270,6 +279,22 @@ class RefDataset(Generic[T]):
             self._spliced_bed = None
 
     def _check_valid_state(self):
+        if self._alt_splice is not None:
+            if self._splice_map is not None:
+                raise ValueError(
+                    "with_alt_splicing is incompatible with static splice_info."
+                )
+            if self.jitter > 0:
+                raise ValueError(
+                    f"with_alt_splicing is incompatible with jitter > 0 (got {self.jitter})."
+                )
+            if not self.deterministic:
+                raise ValueError("with_alt_splicing requires deterministic=True.")
+            if isinstance(self.output_length, int):
+                raise ValueError(
+                    "with_alt_splicing is incompatible with fixed integer output_length"
+                    f" ({self.output_length})."
+                )
         if self._splice_map is None:
             return
         if self.jitter > 0:
@@ -306,15 +331,56 @@ class RefDataset(Generic[T]):
             return self._spliced_bed
         return self._spliced_bed[subset]
 
+    def with_alt_splicing(
+        self,
+        gtf_bed: str | Path | pl.DataFrame | None,
+        predictions: SplicePredictor
+        | SplicePredictionSource
+        | str
+        | Path
+        | None = None,
+        *,
+        condition: str | Sequence[str] | None = None,
+        top_k: int = 1,
+        decoder: SpliceDecoder | None = None,
+        transcript_col: str = "transcript_id",
+        exon_order_col: str = "exon_number",
+        region_id_col: str | None = None,
+    ) -> Self:
+        """Enable or disable dynamic alternative splicing over reference sequences."""
+        out = replace(self)
+        if gtf_bed is None:
+            out._alt_splice = None
+            return out
+        from .._splicing._runtime import build_alt_splice_state
+
+        out._alt_splice = build_alt_splice_state(
+            gtf_bed,
+            self.full_bed,
+            predictions,
+            condition=condition,
+            top_k=top_k,
+            decoder=decoder,
+            transcript_col=transcript_col,
+            exon_order_col=exon_order_col,
+            region_id_col=region_id_col,
+        )
+        out._check_valid_state()
+        return out
+
     @property
     def shape(self) -> tuple[int]:
         """Shape of the dataset."""
+        if self._alt_splice is not None:
+            return (self._alt_splice.map.n_transcripts,)
         if self._splice_map is not None:
             return (self._splice_map.n_rows,)
         return (self.regions.height,)
 
     def __len__(self) -> int:
         """Length of the dataset."""
+        if self._alt_splice is not None:
+            return self._alt_splice.map.n_transcripts
         if self._splice_map is not None:
             return self._splice_map.n_rows
         return self.regions.height
@@ -441,6 +507,10 @@ class RefDataset(Generic[T]):
         return self
 
     def __getitem__(self, idx: Idx) -> T:
+        if self._alt_splice is not None:
+            from .._splicing._runtime import getitem_ref_alt_spliced
+
+            return cast(T, getitem_ref_alt_spliced(self, idx, self._alt_splice))
         if self._splice_map is not None:
             return self._getitem_spliced(idx)
         return self._getitem_unspliced(idx)

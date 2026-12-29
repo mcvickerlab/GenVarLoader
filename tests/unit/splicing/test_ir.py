@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+from numpy.typing import NDArray
 import polars as pl
 import pytest
 import seqpro as sp
@@ -313,18 +314,19 @@ class TestProtocols:
         class DummyDecoder:
             def decode(
                 self,
-                seqs,
-                predictions,
+                hap_seq: bytes,
+                ref_exon_starts: NDArray[np.int32],
+                ref_exon_ends: NDArray[np.int32],
+                prediction: SplicePrediction,
                 *,
-                top_k=1,
-                ref_exon_starts=None,
-                ref_exon_ends=None,
-                var_starts=None,
-                var_ilens=None,
-                tx_starts=None,
-                rc_neg=True,
-                strands=None,
-            ) -> SplicedIsoforms:
+                top_k: int = 1,
+                condition_idx: int = 0,
+            ) -> tuple[
+                list[bytes],
+                NDArray[np.float32],
+                list[NDArray[np.int32]],
+                list[NDArray[np.int32]],
+            ]:
                 raise NotImplementedError
 
         assert isinstance(DummyDecoder(), SpliceDecoder)

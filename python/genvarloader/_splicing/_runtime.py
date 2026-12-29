@@ -1,0 +1,905 @@
+from __future__ import annotations
+
+import warnings
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import polars as pl
+from numpy.typing import NDArray
+from seqpro.rag import Ragged
+
+from .._flat import _Flat as FlatRagged
+from .._types import Idx, StrIdx
+from ._coords import AltSpliceMap, lift_ref_to_hap
+from ._decoder import ViterbiDecoder
+from ._ir import SplicedIsoforms, SplicePrediction, VariantDeltas
+from ._protocols import SpliceDecoder, SplicePredictionSource, SplicePredictor
+
+if TYPE_CHECKING:
+    from .._dataset._query import QueryView
+
+_RC_TABLE = bytes.maketrans(b"ACGTNacgtn", b"TGCANtgcan")
+
+
+def _revcomp_bytes(seq: bytes) -> bytes:
+    return seq.translate(_RC_TABLE)[::-1]
+
+
+def _extract_ref_slice(
+    reference: Any,
+    contig_idx: int,
+    start: int,
+    end: int,
+) -> bytes:
+    """Extract ``[start, end)`` from ``reference`` at ``contig_idx``, N-padding out of bounds."""
+    length = end - start
+    if length <= 0:
+        return b""
+    if reference is None or contig_idx < 0 or contig_idx + 1 >= len(reference.offsets):
+        return b"N" * length
+    c_start = int(reference.offsets[contig_idx])
+    c_end = int(reference.offsets[contig_idx + 1])
+    c_len = c_end - c_start
+    clamped_s = max(0, min(start, c_len))
+    clamped_e = max(0, min(end, c_len))
+    left_pad = max(0, clamped_s - start)
+    right_pad = max(0, end - clamped_e)
+    core = bytes(reference.reference[c_start + clamped_s : c_start + clamped_e])
+    return (b"N" * left_pad) + core + (b"N" * right_pad)
+
+
+def _match_contig_idx(reference: Any, chrom: str) -> int:
+    if reference is None:
+        return -1
+    contigs = list(reference.contigs)
+    if chrom in contigs:
+        return contigs.index(chrom)
+    norm = reference.c_map.norm(chrom)
+    if norm is not None and norm in contigs:
+        return contigs.index(norm)
+    return -1
+
+
+def dispatch_predictions(
+    predictions: SplicePredictor | SplicePredictionSource | str | Path,
+) -> tuple[SplicePredictor | None, SplicePredictionSource | None]:
+    """Resolve a predictor, source, or file path into ``(predictor, source)``."""
+    if isinstance(predictions, (str, Path)):
+        path = Path(predictions)
+        name = path.name.lower()
+        from . import adapters
+
+        if name.endswith(".svar3"):
+            return None, adapters.Svar3SpliceSource(path)
+        if name.endswith((".vcf", ".vcf.gz", ".bcf")):
+            return None, adapters.from_vcf(path)
+        if name.endswith(".spliceai2") or name.endswith(".spliceai2.tsv"):
+            return None, adapters.from_spliceai2_tsv(path)
+        if name.endswith(".zarr"):
+            return None, adapters.from_zarr(path)
+        raise ValueError(
+            f"Cannot infer splicing prediction adapter for path {path!r}. "
+            "Supported auto-dispatch extensions: .svar3, .vcf/.vcf.gz/.bcf, "
+            ".spliceai2, .zarr. For generic Parquet/TSV/CSV tables, pass "
+            "genvarloader.splicing.from_table(path, kind=..., metadata=...) explicitly."
+        )
+
+    if hasattr(predictions, "predict") and callable(predictions.predict):
+        return predictions, None  # type: ignore[return-value]
+    if hasattr(predictions, "fetch") and callable(predictions.fetch):
+        return None, predictions  # type: ignore[return-value]
+    raise TypeError(
+        "predictions must be a SplicePredictor, SplicePredictionSource, or file path, "
+        f"got {type(predictions).__name__}."
+    )
+
+
+def resolve_conditions(
+    condition: str | Sequence[str] | None,
+    available: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Validate and normalize requested condition(s) against available metadata."""
+    if condition is None:
+        return available
+    if isinstance(condition, str):
+        req = (condition,)
+    else:
+        req = tuple(condition)
+    if len(req) == 0:
+        raise ValueError("condition must not be empty.")
+    missing = [c for c in req if c not in available]
+    if missing:
+        raise ValueError(
+            f"Requested condition(s) {missing} not in available conditions {list(available)}."
+        )
+    return req
+
+
+@dataclass(frozen=True, slots=True)
+class _AltSpliceState:
+    """Immutable alternative-splicing configuration attached to a Dataset/RefDataset."""
+
+    map: AltSpliceMap
+    predictor: SplicePredictor | None
+    source: SplicePredictionSource | None
+    decoder: SpliceDecoder = field(default_factory=ViterbiDecoder)
+    conditions: tuple[str, ...] = ("agnostic",)
+    top_k: int = 1
+    _warned_narrow_flank: list[bool] = field(
+        default_factory=lambda: [False], repr=False, compare=False
+    )
+
+    @property
+    def metadata_conditions(self) -> tuple[str, ...]:
+        return self.conditions
+
+    @property
+    def context_flank(self) -> int:
+        if self.predictor is not None:
+            return int(self.predictor.context_flank)
+        return 0
+
+    def subset_to(self, rows: StrIdx | None) -> _AltSpliceState:
+        if rows is None:
+            return self
+        return replace(self, map=self.map.subset_to(rows))
+
+    def to_full(self) -> _AltSpliceState:
+        return replace(self, map=self.map.to_full())
+
+
+def build_alt_splice_state(
+    gtf_bed: str | Path | pl.DataFrame,
+    region_bed: pl.DataFrame,
+    predictions: SplicePredictor | SplicePredictionSource | str | Path | None,
+    *,
+    condition: str | Sequence[str] | None = None,
+    top_k: int = 1,
+    decoder: SpliceDecoder | None = None,
+    transcript_col: str = "transcript_id",
+    exon_order_col: str = "exon_number",
+    region_id_col: str | None = None,
+) -> _AltSpliceState:
+    """Build an :class:`_AltSpliceState` from a GTF BED, region BED, and predictor/source."""
+    if predictions is None:
+        raise ValueError("predictions must be provided when gtf_bed is not None.")
+    if top_k < 1:
+        raise ValueError(f"top_k must be >= 1, got {top_k}.")
+
+    if isinstance(gtf_bed, (str, Path)):
+        from seqpro.bed import read as read_bedlike
+
+        gtf_df = read_bedlike(gtf_bed)
+    else:
+        gtf_df = gtf_bed
+
+    alt_map = AltSpliceMap.from_gtf_bed(
+        gtf_df,
+        region_bed,
+        transcript_col=transcript_col,
+        exon_order_col=exon_order_col,
+        region_id_col=region_id_col,
+    )
+    predictor, source = dispatch_predictions(predictions)
+    meta = predictor.metadata if predictor is not None else source.metadata  # type: ignore[union-attr]
+    resolved_conds = resolve_conditions(condition, meta.conditions)
+    use_decoder: SpliceDecoder = ViterbiDecoder() if decoder is None else decoder
+
+    return _AltSpliceState(
+        map=alt_map,
+        predictor=predictor,
+        source=source,
+        decoder=use_decoder,
+        conditions=resolved_conds,
+        top_k=top_k,
+    )
+
+
+def _lift_exon_boundaries(
+    ref_exon_starts: NDArray[np.int32],
+    ref_exon_ends: NDArray[np.int32],
+    var_starts: NDArray[np.int32],
+    var_ilens: NDArray[np.int32],
+    tx_start: int,
+    tx_end: int,
+    *,
+    reverse: bool,
+) -> tuple[NDArray[np.int32], NDArray[np.int32]]:
+    """Lift reference exon ``[start, end)`` boundaries into 5'->3' haplotype coords."""
+    n_exons = min(ref_exon_starts.shape[0], ref_exon_ends.shape[0])
+    if n_exons == 0:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty
+
+    lifted_starts = lift_ref_to_hap(
+        ref_exon_starts,
+        var_starts,
+        var_ilens,
+        tx_start,
+        tx_end,
+        reverse=reverse,
+    )
+    last_bases = (ref_exon_ends - np.int32(1)).astype(np.int32, copy=False)
+    lifted_last = lift_ref_to_hap(
+        last_bases,
+        var_starts,
+        var_ilens,
+        tx_start,
+        tx_end,
+        reverse=reverse,
+    )
+
+    out_s: list[int] = []
+    out_e: list[int] = []
+    for i in range(n_exons):
+        ls = int(lifted_starts[i])
+        le = int(lifted_last[i])
+        if ls < 0 and le < 0:
+            # Entire exon boundaries deleted
+            continue
+        if ls < 0 or le < 0:
+            # One boundary deleted: skip that exon anchor so ViterbiDecoder
+            # either skips the exon or uses a cryptic site without OOB slicing.
+            continue
+        if ls <= le:
+            out_s.append(ls)
+            out_e.append(le + 1)
+        else:
+            out_s.append(le)
+            out_e.append(ls + 1)
+
+    if not out_s:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty
+
+    order = np.argsort(np.asarray(out_s, dtype=np.int32), kind="mergesort")
+    arr_s = np.asarray(out_s, dtype=np.int32)[order]
+    arr_e = np.asarray(out_e, dtype=np.int32)[order]
+    return arr_s, arr_e
+
+
+def _intersect_deltas_for_hap(
+    deltas: VariantDeltas,
+    var_starts: NDArray[np.int32],
+    var_ilens: NDArray[np.int32],
+    tx_start: int,
+    tx_end: int,
+    *,
+    reverse: bool,
+) -> VariantDeltas:
+    """Filter genomic ``VariantDeltas`` to variants present on this haplotype and lift coords."""
+    df = deltas.table
+    if df.height == 0 or var_starts.size == 0:
+        return VariantDeltas(table=df.head(0))
+
+    # Match genomic 0-based variant positions against active var_starts.
+    active_pos = set(int(p) for p in var_starts.tolist())
+    sub = df.filter(pl.col("pos").is_in(list(active_pos)))
+    if sub.height == 0:
+        return VariantDeltas(table=sub)
+
+    pos_arr = sub["pos"].to_numpy().astype(np.int32)
+    dp_arr = sub["delta_pos"].to_numpy().astype(np.int32)
+    target_genomic = (pos_arr + dp_arr).astype(np.int32)
+    lifted = lift_ref_to_hap(
+        target_genomic,
+        var_starts,
+        var_ilens,
+        tx_start,
+        tx_end,
+        reverse=reverse,
+    )
+    keep = lifted >= 0
+    if not np.any(keep):
+        return VariantDeltas(table=sub.head(0))
+
+    sub_kept = sub.filter(pl.Series(keep))
+    lifted_kept = lifted[keep]
+    zeros = np.zeros(lifted_kept.shape[0], dtype=np.int32)
+    return VariantDeltas(
+        table=sub_kept.with_columns(
+            pl.Series("pos", lifted_kept, dtype=pl.Int32),
+            pl.Series("delta_pos", zeros, dtype=pl.Int32),
+        )
+    )
+
+
+def _extract_svar_hap_variants(
+    haps: Any,
+    flat_idx: NDArray[np.intp],
+    regions_arr: NDArray[np.int32],
+    is_svar3: bool,
+    ploidy: int,
+) -> tuple[list[NDArray[np.int32]], list[NDArray[np.int32]]]:
+    """Extract per-query-haplotype ``(var_starts, var_ilens)`` arrays in C-order."""
+    n_q = int(len(flat_idx))
+    v_fields = list(haps.var_fields)
+    for req in ("start", "ilen"):
+        if req not in v_fields:
+            v_fields.append(req)
+    var_haps = replace(haps, var_fields=v_fields)
+
+    if is_svar3:
+        from .._dataset._svar3_variants import svar3_variants_flat
+
+        fv = svar3_variants_flat(var_haps, flat_idx, regions_arr)
+    else:
+        from .._dataset._flat_variants import get_variants_flat
+
+        fv = get_variants_flat(var_haps, flat_idx, regions_arr)
+
+    start_flat = fv.fields["start"]
+    ilen_flat = fv.fields["ilen"]
+    starts_all = np.asarray(start_flat.data, dtype=np.int32)
+    ilens_all = np.asarray(ilen_flat.data, dtype=np.int32)
+    offsets = np.asarray(start_flat.offsets, dtype=np.int64).reshape(-1)
+
+    starts_list: list[NDArray[np.int32]] = []
+    ilens_list: list[NDArray[np.int32]] = []
+    n_cells = n_q * ploidy
+    for c in range(n_cells):
+        s = int(offsets[c])
+        e = int(offsets[c + 1])
+        starts_list.append(starts_all[s:e])
+        ilens_list.append(ilens_all[s:e])
+    return starts_list, ilens_list
+
+
+def _pack_ragged_bytes(
+    seq_list: list[bytes],
+    shape: tuple[int | None, ...],
+    *,
+    flat_output: bool,
+) -> Ragged[np.bytes_] | FlatRagged:
+    lengths = np.fromiter(
+        (len(b) for b in seq_list), dtype=np.int64, count=len(seq_list)
+    )
+    offsets = np.empty(len(seq_list) + 1, dtype=np.int64)
+    offsets[0] = 0
+    if len(seq_list) > 0:
+        np.cumsum(lengths, out=offsets[1:])
+    joined = b"".join(seq_list)
+    data = np.frombuffer(joined, dtype=np.dtype("S1")).copy()
+    fr = FlatRagged.from_offsets(data, shape, offsets)  # type: ignore[arg-type]
+    return fr if flat_output else fr.to_ragged()
+
+
+def _pack_ragged_int32(
+    arr_list: list[NDArray[np.int32]],
+    shape: tuple[int | None, ...],
+) -> Ragged[np.int32]:
+    lengths = np.fromiter(
+        (int(a.shape[0]) for a in arr_list), dtype=np.int64, count=len(arr_list)
+    )
+    offsets = np.empty(len(arr_list) + 1, dtype=np.int64)
+    offsets[0] = 0
+    if len(arr_list) > 0:
+        np.cumsum(lengths, out=offsets[1:])
+        data = np.concatenate(arr_list).astype(np.int32, copy=False)
+    else:
+        data = np.empty(0, dtype=np.int32)
+    return Ragged.from_offsets(data, shape, offsets)
+
+
+def _parse_sample_idx(
+    idx_s: StrIdx, n_samples: int
+) -> tuple[NDArray[np.intp], tuple[int, ...] | None, bool]:
+    if isinstance(idx_s, (int, np.integer)):
+        return np.atleast_1d(np.asarray(idx_s, dtype=np.intp)), None, True
+    if isinstance(idx_s, slice):
+        return np.arange(n_samples, dtype=np.intp)[idx_s], None, False
+    arr = np.asarray(idx_s)
+    if arr.dtype == np.bool_:
+        return np.flatnonzero(arr).astype(np.intp), None, False
+    reshape = arr.shape if arr.ndim > 1 else None
+    return arr.ravel().astype(np.intp), reshape, False
+
+
+def _run_alt_splice_decode(
+    alt: _AltSpliceState,
+    hap_seqs: list[bytes],
+    full_seqs: list[bytes],
+    strands: NDArray[np.int8],
+    tx_starts: NDArray[np.int32],
+    tx_ends: NDArray[np.int32],
+    tx_contig_idxs: NDArray[np.int32],
+    tx_contig_names: list[str],
+    tx_ref_ex_s: list[NDArray[np.int32]],
+    tx_ref_ex_e: list[NDArray[np.int32]],
+    var_starts_per_hap: list[NDArray[np.int32]],
+    var_ilens_per_hap: list[NDArray[np.int32]],
+    samples: list[str],
+    ploidy: int,
+    *,
+    rc_neg: bool,
+) -> tuple[
+    list[bytes], NDArray[np.float32], list[NDArray[np.int32]], list[NDArray[np.int32]]
+]:
+    n_tx = len(tx_starts)
+    n_s = len(samples)
+    conds = alt.conditions
+    n_c = len(conds)
+    k = alt.top_k
+
+    # 1. Obtain predictions
+    if alt.predictor is not None:
+        preds_per_hap = alt.predictor.predict(
+            full_seqs,
+            np.repeat(strands, n_s * ploidy).astype(np.int8),
+            conditions=conds,
+        )
+        expected = n_tx * n_s * ploidy
+        if len(preds_per_hap) != expected:
+            raise ValueError(
+                f"Predictor returned {len(preds_per_hap)} predictions, expected {expected}."
+            )
+    else:
+        assert alt.source is not None
+        regions_arr = np.column_stack(
+            [tx_contig_idxs, tx_starts, tx_ends, strands.astype(np.int32)]
+        ).astype(np.int32)
+        fetched = alt.source.fetch(
+            regions_arr,
+            tx_contig_names,
+            samples,
+            ploidy,
+            conditions=conds,
+        )
+        if alt.source.is_sample_agnostic:
+            if len(fetched) != n_tx:
+                raise ValueError(
+                    f"Sample-agnostic source returned {len(fetched)} predictions, expected {n_tx}."
+                )
+            preds_per_hap = []
+            for t in range(n_tx):
+                base_pred = fetched[t]
+                tx_s = int(tx_starts[t])
+                tx_e = int(tx_ends[t])
+                rev = rc_neg and int(strands[t]) == -1
+                for s_i in range(n_s):
+                    for p_i in range(ploidy):
+                        h_idx = (t * n_s + s_i) * ploidy + p_i
+                        if (
+                            base_pred.deltas is not None
+                            and base_pred.metadata.coord_space == "genomic"
+                        ):
+                            h_deltas = _intersect_deltas_for_hap(
+                                base_pred.deltas,
+                                var_starts_per_hap[h_idx],
+                                var_ilens_per_hap[h_idx],
+                                tx_s,
+                                tx_e,
+                                reverse=rev,
+                            )
+                            h_pred = SplicePrediction(
+                                metadata=base_pred.metadata,
+                                sites=base_pred.sites,
+                                junctions=base_pred.junctions,
+                                deltas=h_deltas,
+                            )
+                        else:
+                            h_pred = base_pred
+                        preds_per_hap.append(h_pred)
+        else:
+            expected = n_tx * n_s * ploidy
+            if len(fetched) != expected:
+                raise ValueError(
+                    f"Per-haplotype source returned {len(fetched)} predictions, expected {expected}."
+                )
+            preds_per_hap = fetched
+
+    # 2. Decode each (tx, sample, ploid, cond)
+    out_seqs: list[bytes] = []
+    out_weights = np.zeros((n_tx, n_s, ploidy, n_c, k), dtype=np.float32)
+    out_ex_s: list[NDArray[np.int32]] = []
+    out_ex_e: list[NDArray[np.int32]] = []
+
+    for t in range(n_tx):
+        tx_s = int(tx_starts[t])
+        tx_e = int(tx_ends[t])
+        rev = rc_neg and int(strands[t]) == -1
+        raw_ex_s = tx_ref_ex_s[t]
+        raw_ex_e = tx_ref_ex_e[t]
+        for s_i in range(n_s):
+            for p_i in range(ploidy):
+                h_idx = (t * n_s + s_i) * ploidy + p_i
+                pred = preds_per_hap[h_idx]
+                lifted_s, lifted_e = _lift_exon_boundaries(
+                    raw_ex_s,
+                    raw_ex_e,
+                    var_starts_per_hap[h_idx],
+                    var_ilens_per_hap[h_idx],
+                    tx_s,
+                    tx_e,
+                    reverse=rev,
+                )
+                for c_i in range(n_c):
+                    seqs_k, w_k, ex_s_k, ex_e_k = alt.decoder.decode(
+                        hap_seqs[h_idx],
+                        lifted_s,
+                        lifted_e,
+                        pred,
+                        top_k=k,
+                        condition_idx=c_i,
+                    )
+                    out_seqs.extend(seqs_k)
+                    out_weights[t, s_i, p_i, c_i, :] = w_k
+                    out_ex_s.extend(ex_s_k)
+                    out_ex_e.extend(ex_e_k)
+
+    return out_seqs, out_weights, out_ex_s, out_ex_e
+
+
+def _wrap_alt_splice_output(
+    out_seqs: list[bytes],
+    out_weights: NDArray[np.float32],
+    out_ex_s: list[NDArray[np.int32]],
+    out_ex_e: list[NDArray[np.int32]],
+    *,
+    leading_shape: tuple[int, ...],
+    n_c: int,
+    top_k: int,
+    flat_output: bool,
+    squeeze_tx: bool,
+    squeeze_s: bool,
+    has_sample_axis: bool,
+) -> Ragged[np.bytes_] | FlatRagged | SplicedIsoforms:
+    if top_k == 1:
+        seq_shape: tuple[int | None, ...] = (
+            (*leading_shape, n_c, None) if n_c > 1 else (*leading_shape, None)
+        )
+        packed = _pack_ragged_bytes(out_seqs, seq_shape, flat_output=flat_output)
+        if squeeze_tx:
+            packed = packed.squeeze(0)  # type: ignore[assignment]
+        if has_sample_axis and squeeze_s:
+            ax = 0 if squeeze_tx else 1
+            packed = packed.squeeze(ax)  # type: ignore[assignment]
+        return packed
+
+    full_shape: tuple[int | None, ...] = (
+        (*leading_shape, n_c, top_k, None) if n_c > 1 else (*leading_shape, top_k, None)
+    )
+    w_shape: tuple[int, ...] = (
+        (*leading_shape, n_c, top_k) if n_c > 1 else (*leading_shape, top_k)
+    )
+    seqs_rag = _pack_ragged_bytes(out_seqs, full_shape, flat_output=False)
+    assert isinstance(seqs_rag, Ragged)
+    ex_s_rag = _pack_ragged_int32(out_ex_s, full_shape)
+    ex_e_rag = _pack_ragged_int32(out_ex_e, full_shape)
+    weights = out_weights.reshape(w_shape)
+
+    if squeeze_tx:
+        seqs_rag = seqs_rag.squeeze(0)
+        ex_s_rag = ex_s_rag.squeeze(0)
+        ex_e_rag = ex_e_rag.squeeze(0)
+        weights = np.squeeze(weights, axis=0)
+    if has_sample_axis and squeeze_s:
+        ax = 0 if squeeze_tx else 1
+        seqs_rag = seqs_rag.squeeze(ax)
+        ex_s_rag = ex_s_rag.squeeze(ax)
+        ex_e_rag = ex_e_rag.squeeze(ax)
+        weights = np.squeeze(weights, axis=ax)
+
+    return SplicedIsoforms(
+        seqs=seqs_rag,
+        weights=weights,
+        exon_starts=ex_s_rag,
+        exon_ends=ex_e_rag,
+    )
+
+
+def getitem_alt_spliced(
+    view: QueryView,
+    idx: Any,
+    alt: _AltSpliceState,
+) -> Ragged[np.bytes_] | FlatRagged | SplicedIsoforms:
+    """Execute an alt-spliced query on a :class:`Dataset`."""
+    from .._dataset._haps import Haps
+    from .._dataset._svar3_haps import Svar3Haps
+
+    if isinstance(idx, tuple):
+        if len(idx) == 1:
+            r_raw, s_raw = idx[0], slice(None)
+        elif len(idx) == 2:
+            r_raw, s_raw = idx
+        else:
+            raise IndexError(f"Too many indices for Dataset: {len(idx)}")
+    else:
+        r_raw, s_raw = idx, slice(None)
+
+    tx_abs_idxs, out_reshape_tx, squeeze_tx = alt.map.parse_rows(r_raw)
+    all_samples = view.idxer.samples
+    s_local, _out_reshape_s, squeeze_s = _parse_sample_idx(s_raw, len(all_samples))
+    sel_samples = [all_samples[int(i)] for i in s_local]
+    n_tx = int(len(tx_abs_idxs))
+    n_s = len(sel_samples)
+
+    haps = view.recon
+    if not isinstance(haps, Haps):
+        raise ValueError(
+            "with_alt_splicing on Dataset requires a haplotype/genotype source."
+        )
+    reference = haps.reference
+    if reference is None:
+        raise ValueError("with_alt_splicing requires a reference genome.")
+    is_svar3 = isinstance(haps, Svar3Haps)
+    ploidy = int(haps.stored_ploidy)
+    flank = alt.context_flank
+
+    full_map = alt.map.to_full()
+    tx_to_reg = full_map.tx_to_region[tx_abs_idxs]
+    tx_spans = full_map.tx_spans[tx_abs_idxs]
+    tx_strands = full_map.tx_strands[tx_abs_idxs]
+    tx_starts = tx_spans[:, 0].astype(np.int32)
+    tx_ends = tx_spans[:, 1].astype(np.int32)
+
+    tx_ref_ex_s: list[NDArray[np.int32]] = []
+    tx_ref_ex_e: list[NDArray[np.int32]] = []
+    for t_abs in tx_abs_idxs:
+        s_off = int(full_map.ref_exon_starts.offsets[int(t_abs)])
+        e_off = int(full_map.ref_exon_starts.offsets[int(t_abs) + 1])
+        tx_ref_ex_s.append(
+            np.asarray(full_map.ref_exon_starts.data[s_off:e_off], dtype=np.int32)
+        )
+        s_off2 = int(full_map.ref_exon_ends.offsets[int(t_abs)])
+        e_off2 = int(full_map.ref_exon_ends.offsets[int(t_abs) + 1])
+        tx_ref_ex_e.append(
+            np.asarray(full_map.ref_exon_ends.data[s_off2:e_off2], dtype=np.int32)
+        )
+
+    # Build flat (region, sample) indices into the FULL dataset
+    sample_subset = view.idxer.sample_subset_idxs
+    abs_s_idxs = s_local if sample_subset is None else sample_subset[s_local]
+    full_n_s = view.idxer.full_shape[1]
+    reg_grid = np.repeat(tx_to_reg, n_s)
+    s_grid = np.tile(abs_s_idxs, n_tx)
+    flat_idx = (reg_grid * full_n_s + s_grid).astype(np.intp)
+    reg_arr = view.full_regions[reg_grid]
+
+    # Reconstruct containing region haplotypes in genomic '+' orientation (to_rc=None)
+    raw_haps, *_ = haps.get_haps_and_shifts(
+        idx=flat_idx,
+        regions=reg_arr,
+        output_length="ragged",
+        rng=view.rng,
+        deterministic=True,
+        splice_plan=None,
+        to_rc=None,
+    )
+    var_starts_per_hap, var_ilens_per_hap = _extract_svar_hap_variants(
+        haps, flat_idx, reg_arr, is_svar3, ploidy
+    )
+
+    # Extract contig metadata
+    contigs = list(reference.contigs)
+    tx_contig_idxs = view.full_regions[tx_to_reg, 0].astype(np.int32)
+    tx_contig_names = [
+        contigs[int(ci)] if 0 <= int(ci) < len(contigs) else str(int(ci))
+        for ci in tx_contig_idxs
+    ]
+
+    # Slice transcript span [tx_start, tx_end) from containing region haplotype & pad flanks
+    raw_data = np.asarray(raw_haps.data)
+    raw_offsets = np.asarray(raw_haps.offsets, dtype=np.int64).reshape(-1)
+    hap_seqs: list[bytes] = []
+    full_seqs: list[bytes] = []
+    warned_this_call = False
+
+    for t in range(n_tx):
+        reg_i = int(tx_to_reg[t])
+        ci = int(tx_contig_idxs[t])
+        reg_s = int(view.full_regions[reg_i, 1])
+        reg_e = int(view.full_regions[reg_i, 2])
+        tx_s = int(tx_starts[t])
+        tx_e = int(tx_ends[t])
+        rev = view.rc_neg and int(tx_strands[t]) == -1
+
+        # Outer flanks needed beyond the transcript span
+        left_flank_seq = (
+            _extract_ref_slice(reference, ci, tx_s - flank, tx_s) if flank > 0 else b""
+        )
+        right_flank_seq = (
+            _extract_ref_slice(reference, ci, tx_e, tx_e + flank) if flank > 0 else b""
+        )
+
+        if (
+            not is_svar3
+            and flank > 0
+            and (tx_s - flank < reg_s or tx_e + flank > reg_e)
+            and not alt._warned_narrow_flank[0]
+            and not warned_this_call
+        ):
+            warnings.warn(
+                "One or more BED regions are narrower than [tx_start - context_flank, "
+                "tx_end + context_flank); outer flanks were padded from ds.reference "
+                "(with N-padding past contig bounds). For variant-aware flanks on "
+                "SVAR1/2, widen the BED regions.",
+                UserWarning,
+                stacklevel=3,
+            )
+            alt._warned_narrow_flank[0] = True
+            warned_this_call = True
+
+        for s_i in range(n_s):
+            q_idx = t * n_s + s_i
+            for p_i in range(ploidy):
+                cell = q_idx * ploidy + p_i
+                b_s = int(raw_offsets[cell])
+                b_e = int(raw_offsets[cell + 1])
+                reg_hap_bytes = raw_data[b_s:b_e].tobytes()
+
+                # Compute local [tx_start, tx_end) bounds inside reg_hap_bytes via lift_ref_to_hap
+                # (exact even with indels in [reg_start, tx_start) or inside [tx_start, tx_end)).
+                vs = var_starts_per_hap[cell]
+                vi = var_ilens_per_hap[cell]
+                if tx_s == reg_s and tx_e == reg_e:
+                    inner = reg_hap_bytes
+                else:
+                    bounds = lift_ref_to_hap(
+                        np.array([tx_s, tx_e - 1], dtype=np.int32),
+                        vs,
+                        vi,
+                        reg_s,
+                        reg_e,
+                        reverse=False,
+                    )
+                    ls = int(bounds[0]) if int(bounds[0]) >= 0 else 0
+                    le = (
+                        int(bounds[1]) + 1
+                        if int(bounds[1]) >= 0
+                        else len(reg_hap_bytes)
+                    )
+                    inner = reg_hap_bytes[ls:le]
+
+                if rev:
+                    inner_5p = _revcomp_bytes(inner)
+                    full_seq = (
+                        _revcomp_bytes(right_flank_seq)
+                        + inner_5p
+                        + _revcomp_bytes(left_flank_seq)
+                    )
+                else:
+                    inner_5p = inner
+                    full_seq = left_flank_seq + inner_5p + right_flank_seq
+
+                hap_seqs.append(inner_5p)
+                full_seqs.append(full_seq)
+
+    out_seqs, out_weights, out_ex_s, out_ex_e = _run_alt_splice_decode(
+        alt=alt,
+        hap_seqs=hap_seqs,
+        full_seqs=full_seqs,
+        strands=tx_strands,
+        tx_starts=tx_starts,
+        tx_ends=tx_ends,
+        tx_contig_idxs=tx_contig_idxs,
+        tx_contig_names=tx_contig_names,
+        tx_ref_ex_s=tx_ref_ex_s,
+        tx_ref_ex_e=tx_ref_ex_e,
+        var_starts_per_hap=var_starts_per_hap,
+        var_ilens_per_hap=var_ilens_per_hap,
+        samples=sel_samples,
+        ploidy=ploidy,
+        rc_neg=view.rc_neg,
+    )
+
+    lead_shape = (
+        (*out_reshape_tx, n_s, ploidy)
+        if out_reshape_tx is not None
+        else (n_tx, n_s, ploidy)
+    )
+    return _wrap_alt_splice_output(
+        out_seqs,
+        out_weights,
+        out_ex_s,
+        out_ex_e,
+        leading_shape=lead_shape,
+        n_c=len(alt.conditions),
+        top_k=alt.top_k,
+        flat_output=view.flat_output,
+        squeeze_tx=squeeze_tx,
+        squeeze_s=squeeze_s,
+        has_sample_axis=True,
+    )
+
+
+def getitem_ref_alt_spliced(
+    ref_ds: Any,
+    idx: Idx,
+    alt: _AltSpliceState,
+) -> Ragged[np.bytes_] | FlatRagged | SplicedIsoforms:
+    """Execute an alt-spliced query on a :class:`RefDataset`."""
+    tx_abs_idxs, out_reshape_tx, squeeze_tx = alt.map.parse_rows(idx)
+    n_tx = int(len(tx_abs_idxs))
+    reference = ref_ds.reference
+    full_map = alt.map.to_full()
+    tx_to_reg = full_map.tx_to_region[tx_abs_idxs]
+    tx_spans = full_map.tx_spans[tx_abs_idxs]
+    tx_strands = full_map.tx_strands[tx_abs_idxs]
+    tx_starts = tx_spans[:, 0].astype(np.int32)
+    tx_ends = tx_spans[:, 1].astype(np.int32)
+    flank = alt.context_flank
+    rc_neg = bool(ref_ds.rc_neg)
+
+    from .._dataset._utils import bed_to_regions
+
+    all_regions = bed_to_regions(ref_ds.full_bed, reference.c_map)
+    tx_contig_idxs = all_regions[tx_to_reg, 0].astype(np.int32)
+    contigs = list(reference.contigs)
+    tx_contig_names = [
+        contigs[int(ci)] if 0 <= int(ci) < len(contigs) else str(int(ci))
+        for ci in tx_contig_idxs
+    ]
+
+    tx_ref_ex_s: list[NDArray[np.int32]] = []
+    tx_ref_ex_e: list[NDArray[np.int32]] = []
+    hap_seqs: list[bytes] = []
+    full_seqs: list[bytes] = []
+    empty_i32 = np.empty(0, dtype=np.int32)
+
+    for i, t_abs in enumerate(tx_abs_idxs):
+        s_off = int(full_map.ref_exon_starts.offsets[int(t_abs)])
+        e_off = int(full_map.ref_exon_starts.offsets[int(t_abs) + 1])
+        tx_ref_ex_s.append(
+            np.asarray(full_map.ref_exon_starts.data[s_off:e_off], dtype=np.int32)
+        )
+        s_off2 = int(full_map.ref_exon_ends.offsets[int(t_abs)])
+        e_off2 = int(full_map.ref_exon_ends.offsets[int(t_abs) + 1])
+        tx_ref_ex_e.append(
+            np.asarray(full_map.ref_exon_ends.data[s_off2:e_off2], dtype=np.int32)
+        )
+
+        ci = int(tx_contig_idxs[i])
+        tx_s = int(tx_starts[i])
+        tx_e = int(tx_ends[i])
+        raw_inner = _extract_ref_slice(reference, ci, tx_s, tx_e)
+        left_f = (
+            _extract_ref_slice(reference, ci, tx_s - flank, tx_s) if flank > 0 else b""
+        )
+        right_f = (
+            _extract_ref_slice(reference, ci, tx_e, tx_e + flank) if flank > 0 else b""
+        )
+        if rc_neg and int(tx_strands[i]) == -1:
+            inner_5p = _revcomp_bytes(raw_inner)
+            full_seq = _revcomp_bytes(right_f) + inner_5p + _revcomp_bytes(left_f)
+        else:
+            inner_5p = raw_inner
+            full_seq = left_f + inner_5p + right_f
+        hap_seqs.append(inner_5p)
+        full_seqs.append(full_seq)
+
+    out_seqs, out_weights, out_ex_s, out_ex_e = _run_alt_splice_decode(
+        alt=alt,
+        hap_seqs=hap_seqs,
+        full_seqs=full_seqs,
+        strands=tx_strands,
+        tx_starts=tx_starts,
+        tx_ends=tx_ends,
+        tx_contig_idxs=tx_contig_idxs,
+        tx_contig_names=tx_contig_names,
+        tx_ref_ex_s=tx_ref_ex_s,
+        tx_ref_ex_e=tx_ref_ex_e,
+        var_starts_per_hap=[empty_i32] * n_tx,
+        var_ilens_per_hap=[empty_i32] * n_tx,
+        samples=["__ref__"],
+        ploidy=1,
+        rc_neg=rc_neg,
+    )
+
+    lead_shape = out_reshape_tx if out_reshape_tx is not None else (n_tx,)
+    return _wrap_alt_splice_output(
+        out_seqs,
+        out_weights,
+        out_ex_s,
+        out_ex_e,
+        leading_shape=lead_shape,
+        n_c=len(alt.conditions),
+        top_k=alt.top_k,
+        flat_output=False,
+        squeeze_tx=squeeze_tx,
+        squeeze_s=False,
+        has_sample_axis=False,
+    )

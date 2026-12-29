@@ -7,7 +7,7 @@ import numpy as np
 from numpy.typing import NDArray
 from seqpro.rag import Ragged
 
-from ._ir import SplicedIsoforms, SpliceMetadata, SplicePrediction
+from ._ir import SpliceMetadata, SplicePrediction
 
 
 @runtime_checkable
@@ -67,19 +67,20 @@ class SplicePredictionSource(Protocol):
 
 @runtime_checkable
 class SpliceDecoder(Protocol):
-    """Decoder turning haplotype sequences and splice predictions into isoforms."""
+    """Decoder turning a single haplotype sequence and splice prediction into isoforms."""
 
     def decode(
         self,
-        seqs: Sequence[bytes] | Ragged[np.bytes_],
-        predictions: Sequence[SplicePrediction],
+        hap_seq: bytes,
+        ref_exon_starts: NDArray[np.int32],
+        ref_exon_ends: NDArray[np.int32],
+        prediction: SplicePrediction,
         *,
         top_k: int = 1,
-        ref_exon_starts: Sequence[NDArray[np.int32]] | None = None,
-        ref_exon_ends: Sequence[NDArray[np.int32]] | None = None,
-        var_starts: Sequence[NDArray[np.int32]] | None = None,
-        var_ilens: Sequence[NDArray[np.int32]] | None = None,
-        tx_starts: NDArray[np.int32] | None = None,
-        rc_neg: bool = True,
-        strands: NDArray[np.int8] | None = None,
-    ) -> SplicedIsoforms: ...
+        condition_idx: int = 0,
+    ) -> tuple[
+        list[bytes],
+        NDArray[np.float32],
+        list[NDArray[np.int32]],
+        list[NDArray[np.int32]],
+    ]: ...
