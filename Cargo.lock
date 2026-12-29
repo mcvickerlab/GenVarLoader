@@ -634,6 +634,7 @@ dependencies = [
  "crossbeam-channel",
  "genoray",
  "itertools 0.14.0",
+ "memmap2",
  "ndarray",
  "numpy",
  "pyo3",
@@ -641,8 +642,11 @@ dependencies = [
  "rstest",
  "rust-htslib",
  "seqpro-core",
+ "serde",
+ "serde_json",
  "svar2-codec",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]

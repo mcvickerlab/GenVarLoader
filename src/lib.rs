@@ -1,6 +1,7 @@
 pub mod bigwig;
 pub mod ffi;
 pub mod genotypes;
+pub mod gvlsplice;
 pub mod intervals;
 pub mod pool;
 pub mod ragged;
@@ -33,6 +34,10 @@ fn genvarloader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ffi::svar2_stream_engine::Svar2StreamEngine>()?;
     m.add_class::<record_stream::engine::RecordStreamEngine>()?;
     m.add_class::<svar3::store::Svar3Store>()?;
+    m.add_class::<gvlsplice::GvlSpliceDeltaWriter>()?;
+    m.add_class::<gvlsplice::GvlSpliceCellWriter>()?;
+    m.add_class::<gvlsplice::GvlSpliceDeltaReader>()?;
+    m.add_class::<gvlsplice::GvlSpliceCellReader>()?;
     m.add_function(wrap_pyfunction!(svar3::extend::svar3_fetch_ends, m)?)?;
     m.add_function(wrap_pyfunction!(svar3::extend::svar3_fetch_ends_rows, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::svar3_hap_diffs, m)?)?;

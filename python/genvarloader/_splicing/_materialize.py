@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import shutil
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -289,6 +292,8 @@ def predict_splicing(
     format: Literal["parquet", "zarr", "gvlsplice"] = "parquet",
     batch_size: int = 32,
     conditions: Sequence[str] | None = None,
+    min_score: float | None = None,
+    zstd_level: int = 3,
 ) -> Path:
     """Run a :class:`SplicePredictor` over an unspliced :class:`Dataset` and persist outputs.
 
@@ -299,6 +304,9 @@ def predict_splicing(
         format: ``"parquet"``, ``"zarr"``, or ``"gvlsplice"``.
         batch_size: Number of regions per prediction batch.
         conditions: Optional subset/ordering of predictor conditions.
+        min_score: Optional score threshold below which sparse values are omitted
+            when writing ``format="gvlsplice"``.
+        zstd_level: Zstandard compression level used when writing ``format="gvlsplice"``.
 
     Returns:
         Resolved output :class:`Path`.
@@ -340,8 +348,39 @@ def predict_splicing(
     delta_frames: list[pl.DataFrame] = []
     site_frames: list[pl.DataFrame] = []
     junction_frames: list[pl.DataFrame] = []
-    all_preds: list[SplicePrediction] = []
     last_meta = predictor.metadata
+    if n_regions == 0 and conditions is not None:
+        last_meta = replace(last_meta, conditions=tuple(conditions))
+
+    unique_contigs: list[str] = []
+    reg_c = np.empty(0, dtype=np.int32)
+    gvl_writer: Any = None
+    gvl_kind: Literal["sites", "junctions"] = "sites"
+    gvl_channels: list[str] = []
+    gvl_writer_cls: Any = None
+    site_channel_names: tuple[str, ...] = ()
+
+    if format == "gvlsplice":
+        from ..genvarloader import GvlSpliceCellWriter
+        from .adapters._gvlsplice import _SITE_CHANNELS
+
+        gvl_writer_cls = GvlSpliceCellWriter
+        site_channel_names = _SITE_CHANNELS
+        if out.exists():
+            if out.is_dir():
+                shutil.rmtree(out)
+            else:
+                out.unlink()
+
+        contig_map: dict[str, int] = {}
+        reg_c = np.empty(n_regions, dtype=np.int32)
+        for i, c in enumerate(chroms):
+            cid = contig_map.get(c)
+            if cid is None:
+                cid = len(unique_contigs)
+                contig_map[c] = cid
+                unique_contigs.append(c)
+            reg_c[i] = np.int32(cid)
 
     for r_start in range(0, n_regions, batch_size):
         r_end = min(r_start + batch_size, n_regions)
@@ -373,7 +412,102 @@ def predict_splicing(
         if format == "gvlsplice":
             if preds:
                 last_meta = preds[-1].metadata
-            all_preds.extend(preds)
+            if gvl_writer is None and preds:
+                has_sites = any(p.sites is not None for p in preds)
+                has_jxns = any(p.junctions is not None for p in preds)
+                n_cond = len(last_meta.conditions)
+                if has_jxns and not has_sites:
+                    gvl_kind = "junctions"
+                    gvl_channels = []
+                    gvl_writer = gvl_writer_cls(
+                        out,
+                        n_cond=n_cond,
+                        n_channels=0,
+                        min_score=min_score,
+                        zstd_level=zstd_level,
+                    )
+                else:
+                    gvl_kind = "sites"
+                    gvl_channels = [
+                        ch
+                        for ch in site_channel_names
+                        if any(
+                            p.sites is not None and getattr(p.sites, ch) is not None
+                            for p in preds
+                        )
+                    ]
+                    gvl_writer = gvl_writer_cls(
+                        out,
+                        n_cond=n_cond,
+                        n_channels=len(gvl_channels),
+                        min_score=min_score,
+                        zstd_level=zstd_level,
+                    )
+                for r in range(n_regions):
+                    gvl_writer.add_region(int(reg_c[r]), int(starts[r]), int(ends[r]))
+
+            if gvl_writer is not None:
+                n_cond = len(last_meta.conditions)
+                if gvl_kind == "junctions":
+                    empty_i32 = np.empty(0, dtype=np.int32)
+                    empty_f32 = np.empty((n_cond, 0), dtype=np.float32)
+                    for pred in preds:
+                        jxn = pred.junctions
+                        if jxn is None or jxn.intron_starts.size == 0:
+                            gvl_writer.append_junction_cell(
+                                empty_i32, empty_i32, empty_f32
+                            )
+                        else:
+                            j_starts = np.ascontiguousarray(
+                                jxn.intron_starts, dtype=np.int32
+                            )
+                            j_ends = np.ascontiguousarray(
+                                jxn.intron_ends, dtype=np.int32
+                            )
+                            j_scores = np.ascontiguousarray(
+                                jxn.scores, dtype=np.float32
+                            )
+                            gvl_writer.append_junction_cell(j_starts, j_ends, j_scores)
+                else:
+                    empty_ch = np.empty((n_cond, 0), dtype=np.float32)
+                    for pred in preds:
+                        sites = pred.sites
+                        if sites is None:
+                            gvl_writer.append_site_cell(
+                                0, [empty_ch for _ in gvl_channels], None
+                            )
+                            continue
+                        first = next(
+                            (
+                                getattr(sites, ch)
+                                for ch in gvl_channels
+                                if getattr(sites, ch) is not None
+                            ),
+                            None,
+                        )
+                        if first is None:
+                            gvl_writer.append_site_cell(
+                                0, [empty_ch for _ in gvl_channels], None
+                            )
+                            continue
+                        seq_len = int(first.shape[1])
+                        ch_arrays: list[NDArray[np.float32]] = []
+                        for ch in gvl_channels:
+                            arr = getattr(sites, ch)
+                            if arr is None:
+                                ch_arrays.append(
+                                    np.full((n_cond, seq_len), np.nan, dtype=np.float32)
+                                )
+                            else:
+                                ch_arrays.append(
+                                    np.ascontiguousarray(arr, dtype=np.float32)
+                                )
+                        pos_arr = (
+                            np.ascontiguousarray(sites.positions, dtype=np.int32)
+                            if sites.positions is not None
+                            else None
+                        )
+                        gvl_writer.append_site_cell(seq_len, ch_arrays, pos_arr)
             continue
 
         for local_r in range(r_end - r_start):
@@ -443,30 +577,38 @@ def predict_splicing(
                             junction_frames.append(j_df)
 
     if format == "gvlsplice":
-        from .adapters._gvlsplice import write_gvlsplice_predictions
-
-        unique_contigs: list[str] = []
-        contig_map: dict[str, int] = {}
-        reg_c = np.empty(n_regions, dtype=np.int32)
-        for i, c in enumerate(chroms):
-            cid = contig_map.get(c)
-            if cid is None:
-                cid = len(unique_contigs)
-                contig_map[c] = cid
-                unique_contigs.append(c)
-            reg_c[i] = np.int32(cid)
-        write_gvlsplice_predictions(
-            out,
-            all_preds,
-            last_meta,
-            contigs=unique_contigs,
-            region_contigs=reg_c,
-            region_starts=starts.astype(np.int32),
-            region_ends=ends.astype(np.int32),
-            samples=samples,
-            ploidy=ploidy,
-            overwrite=True,
-        )
+        if gvl_writer is None:
+            gvl_writer = gvl_writer_cls(
+                out,
+                n_cond=len(last_meta.conditions),
+                n_channels=0,
+                min_score=min_score,
+                zstd_level=zstd_level,
+            )
+        header = {
+            "format": "gvlsplice",
+            "version": 2,
+            "kind": gvl_kind,
+            "is_sample_agnostic": False,
+            "metadata": {
+                "model_id": last_meta.model_id,
+                "score_scale": last_meta.score_scale.value,
+                "conditions": list(last_meta.conditions),
+                "coord_space": last_meta.coord_space,
+                "site_anchor": last_meta.site_anchor.value,
+                "assembly": last_meta.assembly,
+                "annotation_version": last_meta.annotation_version,
+            },
+            "contigs": unique_contigs,
+            "cond_names": list(last_meta.conditions),
+            "samples": samples,
+            "ploidy": int(ploidy),
+            "channels": gvl_channels,
+            "min_score": min_score,
+            "zstd_level": int(zstd_level),
+            "block_size": 0,
+        }
+        gvl_writer.finish(json.dumps(header, indent=2))
     elif format == "parquet":
         parts = [
             pl.concat(fs, how="vertical")
