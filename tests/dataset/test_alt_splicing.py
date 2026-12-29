@@ -948,21 +948,254 @@ assert not loaded_after, f"Heavy optional modules imported on lazy access: {load
     # Note: importing `genvarloader._splicing` in Python first executes
     # `genvarloader/__init__.py`, whose pre-existing `_torch` import loads
     # `torch`. Verify none of `_splicing`'s own modules import `torch`.
-    code_splicing_source = """
+    splicing_pkg_path = (
+        Path(__file__).resolve().parents[2] / "python" / "genvarloader" / "_splicing"
+    )
+    code_splicing_source = f"""
 import ast
 from pathlib import Path
 
-pkg = Path("python/genvarloader/_splicing")
-if not pkg.exists():
-    pkg = Path("/root/GenVarLoader/.claude/worktrees/alt-splicing/python/genvarloader/_splicing")
+pkg = Path({str(splicing_pkg_path)!r})
 for path in pkg.rglob("*.py"):
     if "adapters" in path.parts:
         continue
     tree = ast.parse(path.read_text())
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            assert all(alias.name != "torch" for alias in node.names), f"torch imported in {path}"
+            assert all(alias.name != "torch" for alias in node.names), f"torch imported in {{path}}"
         elif isinstance(node, ast.ImportFrom) and node.module:
-            assert node.module.split(".")[0] != "torch", f"torch imported in {path}"
+            assert node.module.split(".")[0] != "torch", f"torch imported in {{path}}"
 """
     subprocess.check_call([sys.executable, "-c", code_splicing_source])
+
+
+def test_multicontig_nonzero_offset_and_guards(tmp_path: Path):
+    """End-to-end multi-contig (chr1, chr2) + non-zero offset (>= 1000) integration test."""
+    from genvarloader._splicing._materialize import predict_splicing
+    from genvarloader._splicing.adapters._tabular import (
+        from_spliceai2_tsv,
+        from_table,
+        from_vcf,
+        from_zarr,
+    )
+
+    chr1_len = 2000
+    chr2_len = 2000
+    chr1_seq = "A" * chr1_len
+    chr2_seq = "".join(
+        [
+            "C" * 1000,
+            "A" * 60,  # [1000, 1060) exon 0
+            "G" * 100,  # [1060, 1160) intron 0
+            "T" * 60,  # [1160, 1220) exon 1
+            "G" * 100,  # [1220, 1320) intron 1
+            "C" * 80,  # [1320, 1400) exon 2
+            "A" * 600,
+        ]
+    )
+    fasta = tmp_path / "mc.fa"
+    fasta.write_text(f">chr1\n{chr1_seq}\n>chr2\n{chr2_seq}\n")
+
+    vcf = tmp_path / "mc.vcf"
+    vcf.write_text(
+        "\n".join(
+            [
+                "##fileformat=VCFv4.2",
+                f"##contig=<ID=chr1,length={chr1_len}>",
+                f"##contig=<ID=chr2,length={chr2_len}>",
+                '##INFO=<ID=DS_DG,Number=1,Type=Float,Description="dg">',
+                '##INFO=<ID=DP_DG,Number=1,Type=Integer,Description="dg pos">',
+                '##INFO=<ID=DS_DL,Number=1,Type=Float,Description="dl">',
+                '##INFO=<ID=DP_DL,Number=1,Type=Integer,Description="dl pos">',
+                '##INFO=<ID=DS_AG,Number=1,Type=Float,Description="ag">',
+                '##INFO=<ID=DP_AG,Number=1,Type=Integer,Description="ag pos">',
+                '##INFO=<ID=DS_AL,Number=1,Type=Float,Description="al">',
+                '##INFO=<ID=DP_AL,Number=1,Type=Integer,Description="al pos">',
+                '##INFO=<ID=SpliceAI,Number=.,Type=String,Description="SpliceAI">',
+                '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">',
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0\tS1",
+                "chr2\t1060\t.\tA\tG\t.\t.\tDS_DG=0.0;DP_DG=0;DS_DL=0.95;DP_DL=0;DS_AG=0.0;DP_AG=0;DS_AL=0.0;DP_AL=0;SpliceAI=G|TX2|0.0|0.0|0.0|0.95|0|0|0|0\tGT\t1|0\t0|0",
+            ]
+        )
+        + "\n"
+    )
+    gz = _bgzip_and_index(vcf)
+    svar3_path = tmp_path / "mc.svar3"
+    SparseVar3.from_vcf(
+        svar3_path,
+        gz,
+        info_fields=[
+            "DS_DG",
+            "DP_DG",
+            "DS_DL",
+            "DP_DL",
+            "DS_AG",
+            "DP_AG",
+            "DS_AL",
+            "DP_AL",
+        ],
+        overwrite=True,
+    )
+
+    bed = pl.DataFrame(
+        {
+            "chrom": ["chr1", "chr2", "chr2"],
+            "chromStart": [100, 1000, 1000],
+            "chromEnd": [500, 1400, 1400],
+            "strand": ["+", "+", "-"],
+        }
+    )
+    gtf_bed = pl.DataFrame(
+        {
+            "chrom": ["chr1", "chr2", "chr2", "chr2", "chr2", "chr2", "chr2"],
+            "chromStart": [100, 1000, 1160, 1320, 1000, 1160, 1320],
+            "chromEnd": [500, 1060, 1220, 1400, 1060, 1220, 1400],
+            "strand": ["+", "+", "+", "+", "-", "-", "-"],
+            "transcript_id": [
+                "tx1",
+                "tx2_p",
+                "tx2_p",
+                "tx2_p",
+                "tx2_m",
+                "tx2_m",
+                "tx2_m",
+            ],
+            "exon_number": [1, 1, 2, 3, 3, 2, 1],
+        }
+    )
+    ds = gvl.Dataset.from_svar3(svar3_path, bed, reference=fasta)
+
+    def _first_seq(rag) -> bytes:
+        offs = np.asarray(rag.offsets, dtype=np.int64).reshape(-1)
+        return np.asarray(rag.data[int(offs[0]) : int(offs[1])]).tobytes()
+
+    # 1. Auto-dispatch .svar3 on multi-contig chr2 (contig idx 1) + non-zero offset 1000
+    alt_svar3 = ds.with_alt_splicing(gtf_bed, svar3_path)
+    out_svar3 = alt_svar3[1, :]  # tx2_p on chr2: shape (S=2, P=2, L)
+    # S0 hap0 carries donor_loss at genomic 1059 (exon 0 end) -> intron 0 retained (len 300)
+    # S1 hap0 carries no variant -> canonical (len 200)
+    s0_h0 = _first_seq(out_svar3[0, 0])
+    s1_h0 = _first_seq(out_svar3[1, 0])
+    assert len(s0_h0) == 300
+    assert len(s1_h0) == 200
+    assert s0_h0 != s1_h0
+
+    # 2. PairDataset and predict_splicing reject alt-spliced Dataset
+    with pytest.raises(ValueError, match="spliced"):
+        gvl.PairDataset(alt_svar3, [0], [0])
+    with pytest.raises(ValueError, match="unspliced"):
+        predict_splicing(alt_svar3, _DummyJxnPredictor(), tmp_path / "nope.parquet")
+
+    # 3. subset_to updates is_region_subset / is_subset
+    sub_alt = alt_svar3.subset_to(regions=[1])
+    assert sub_alt.is_region_subset is True
+    assert sub_alt.is_subset is True
+    assert sub_alt.to_full_dataset().is_region_subset is False
+
+    # 4. from_vcf on chr2 non-zero offset
+    alt_vcf = ds.with_alt_splicing(gtf_bed, from_vcf(vcf))
+    out_vcf = alt_vcf[1, :]
+    assert _first_seq(out_vcf[0, 0]) != _first_seq(out_vcf[1, 0])
+
+    # 5. from_spliceai2_tsv with jxn_gain skipping exon 1 on chr2
+    sa2_tsv = tmp_path / "mc.spliceai2.tsv"
+    sa2_tsv.write_text(
+        "\n".join(
+            [
+                "chrom\tpos\tref\talt\tjxn_gain_delta_score_0\tjxn_gain_ref_score_0\tjxn_gain_alt_score_0\tjxn_gain_donor_dist_0\tjxn_gain_acceptor_dist_0",
+                "chr2\t1060\tA\tG\t0.99\t0.01\t0.999\t0\t261",
+            ]
+        )
+        + "\n"
+    )
+    alt_sa2 = ds.with_alt_splicing(gtf_bed, from_spliceai2_tsv(sa2_tsv))
+    out_sa2 = alt_sa2[1, :]
+    # S0 hap0 gets jxn_gain (1059 -> 1320), skipping exon 1 -> len = 60 + 80 = 140
+    assert len(_first_seq(out_sa2[0, 0])) == 140
+    # S1 hap0 has no variant -> canonical -> len = 60 + 60 + 80 = 200
+    assert len(_first_seq(out_sa2[1, 0])) == 200
+
+    # 6. from_table(coord_space="genomic") for junctions on both + and - strands
+    jxn_df = pl.DataFrame(
+        {
+            "chrom": ["chr2", "chr2"],
+            "intron_start": pl.Series([1060, 1220], dtype=pl.Int32),
+            "intron_end": pl.Series([1160, 1320], dtype=pl.Int32),
+            "condition": ["agnostic", "agnostic"],
+            "score": pl.Series([8.0, 8.0], dtype=pl.Float32),
+        }
+    )
+    jxn_meta = SpliceMetadata(
+        model_id="genomic-jxn",
+        score_scale=ScoreScale.LOGIT,
+        coord_space="genomic",
+    )
+    alt_jxn = ds.with_alt_splicing(
+        gtf_bed, from_table(jxn_df, kind="junctions", metadata=jxn_meta)
+    )
+    # '+' strand tx2_p: both introns spliced -> 60 + 60 + 80 = 200
+    assert len(alt_jxn[1, 0][0].tobytes()) == 200
+    # '-' strand tx2_m: both introns spliced -> 80 + 60 + 60 = 200
+    assert len(alt_jxn[2, 0][0].tobytes()) == 200
+
+    # 7. predict_splicing -> from_zarr (when zarr installed) / from_table round-trip (sites + junctions)
+    import importlib.util
+
+    if importlib.util.find_spec("zarr") is not None:
+        zarr_out = tmp_path / "roundtrip.zarr"
+        predict_splicing(ds, _DummyJxnPredictor(), zarr_out, format="zarr")
+        zsrc = from_zarr(zarr_out)
+        zpreds = zsrc.fetch(
+            np.array([[1, 1000, 1400]], dtype=np.int32),
+            contig_names=ds.contigs,
+            samples=ds.samples,
+            ploidy=2,
+        )
+        assert len(zpreds) == 4
+        assert zpreds[0].junctions is not None
+        assert zpreds[0].junctions.intron_starts.tolist() == [1060, 1220]
+        assert zpreds[0].sites is not None
+
+    pq_out = tmp_path / "roundtrip.parquet"
+    predict_splicing(ds, _DummyJxnPredictor(), pq_out, format="parquet")
+    pq_df = pl.read_parquet(pq_out)
+    assert {"intron_start", "intron_end", "score", "donor"}.issubset(pq_df.columns)
+
+
+class _DummyJxnPredictor:
+    def __init__(self) -> None:
+        self._meta = SpliceMetadata(
+            model_id="dummy-jxn",
+            score_scale=ScoreScale.LOGIT,
+            conditions=("agnostic",),
+            coord_space="genomic",
+        )
+
+    @property
+    def metadata(self) -> SpliceMetadata:
+        return self._meta
+
+    @property
+    def context_flank(self) -> int:
+        return 0
+
+    def predict(self, seqs, strands, *, conditions=None):
+        from genvarloader._splicing._ir import JunctionEdges, SiteSignals
+
+        out = []
+        for _ in seqs:
+            donor = np.zeros((1, 2), dtype=np.float32)
+            donor[0, :] = 5.0
+            sites = SiteSignals(
+                donor=donor,
+                positions=np.array([1059, 1219], dtype=np.int32),
+            )
+            jxns = JunctionEdges(
+                intron_starts=np.array([1060, 1220], dtype=np.int32),
+                intron_ends=np.array([1160, 1320], dtype=np.int32),
+                scores=np.array([[6.0, 6.0]], dtype=np.float32),
+            )
+            out.append(
+                SplicePrediction(metadata=self._meta, sites=sites, junctions=jxns)
+            )
+        return out

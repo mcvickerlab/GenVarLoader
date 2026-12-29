@@ -299,10 +299,13 @@ class GeneRegSplicePredictor:
                     else None
                 )
 
+                using_dag_marginals = (
+                    self._use_dag_marginals
+                    and getattr(out, "dag_mu_intron", None) is not None
+                )
                 raw_pair_tensor = (
                     getattr(out, "dag_mu_intron", None)
-                    if self._use_dag_marginals
-                    and getattr(out, "dag_mu_intron", None) is not None
+                    if using_dag_marginals
                     else getattr(out, "pair_logits", None)
                 )
                 donor_pos_t = getattr(out, "donor_pos", None)
@@ -396,6 +399,9 @@ class GeneRegSplicePredictor:
                         kept_scores = pair_scores_np[i, di[keep], ai[keep]].astype(
                             np.float32, copy=True
                         )
+                        if using_dag_marginals:
+                            p = np.clip(kept_scores, 1e-6, 1.0 - 1e-6)
+                            kept_scores = np.log(p / (1.0 - p)).astype(np.float32)
                         junctions = JunctionEdges(
                             intron_starts=kept_starts,
                             intron_ends=kept_ends,

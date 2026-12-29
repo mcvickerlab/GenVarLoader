@@ -186,12 +186,137 @@ def test_svar3_source_missing_field_raises_with_available(
     assert "HAP_DG" in str(exc_info.value)
 
 
-def test_svar3_source_missing_preset_or_field_map_raises(
+def test_svar3_source_auto_detects_openspliceai(
     mini_svar3: tuple[Path, Path],
 ) -> None:
     svar3_path, _ = mini_svar3
-    with pytest.raises(ValueError, match="preset.*field_map"):
+    src = Svar3SpliceSource(svar3_path)
+    assert src.metadata.model_id == "svar3:openspliceai"
+    assert src.metadata.conditions == ("agnostic",)
+    regions = np.array([[0, 0, 100]], dtype=np.int32)
+    preds = src.fetch(regions, contig_names=["chr1"], samples=["S0", "S1"], ploidy=2)
+    assert len(preds) == 4
+    assert preds[0].deltas is not None and preds[0].deltas.table.height == 4
+
+
+def test_svar3_source_auto_detect_unknown_fields_raises(tmp_path: Path) -> None:
+    vcf = tmp_path / "unknown.vcf"
+    vcf.write_text(
+        "\n".join(
+            [
+                "##fileformat=VCFv4.2",
+                "##contig=<ID=chr1,length=120>",
+                '##INFO=<ID=FOO,Number=1,Type=Float,Description="unrelated">',
+                '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0",
+                "chr1\t20\t.\tA\tG\t.\t.\tFOO=1.0\tGT\t1|0",
+            ]
+        )
+        + "\n"
+    )
+    gz = _bgzip_and_index(vcf)
+    svar3_path = tmp_path / "unknown.svar3"
+    SparseVar3.from_vcf(svar3_path, gz, info_fields=["FOO"], overwrite=True)
+    with pytest.raises(ValueError, match="auto-detect.*FOO"):
         Svar3SpliceSource(svar3_path)
+
+
+def test_svar3_source_spliceai2_preset_and_autodetect(tmp_path: Path) -> None:
+    vcf = tmp_path / "sa2.vcf"
+    vcf.write_text(
+        "\n".join(
+            [
+                "##fileformat=VCFv4.2",
+                "##contig=<ID=chr1,length=120>",
+                '##INFO=<ID=donor_gain_delta_score_0,Number=1,Type=Float,Description="dg">',
+                '##INFO=<ID=donor_gain_dist_0,Number=1,Type=Integer,Description="dg pos">',
+                '##INFO=<ID=donor_loss_delta_score_0,Number=1,Type=Float,Description="dl">',
+                '##INFO=<ID=donor_loss_dist_0,Number=1,Type=Integer,Description="dl pos">',
+                '##INFO=<ID=acceptor_gain_delta_score_0,Number=1,Type=Float,Description="ag">',
+                '##INFO=<ID=acceptor_gain_dist_0,Number=1,Type=Integer,Description="ag pos">',
+                '##INFO=<ID=acceptor_loss_delta_score_0,Number=1,Type=Float,Description="al">',
+                '##INFO=<ID=acceptor_loss_dist_0,Number=1,Type=Integer,Description="al pos">',
+                '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0",
+                "chr1\t20\t.\tA\tG\t.\t.\tdonor_gain_delta_score_0=0.7;donor_gain_dist_0=2;donor_loss_delta_score_0=0.4;donor_loss_dist_0=-1;acceptor_gain_delta_score_0=0.5;acceptor_gain_dist_0=3;acceptor_loss_delta_score_0=0.2;acceptor_loss_dist_0=0\tGT\t1|0",
+            ]
+        )
+        + "\n"
+    )
+    gz = _bgzip_and_index(vcf)
+    svar3_path = tmp_path / "sa2.svar3"
+    SparseVar3.from_vcf(
+        svar3_path,
+        gz,
+        info_fields=[
+            "donor_gain_delta_score_0",
+            "donor_gain_dist_0",
+            "donor_loss_delta_score_0",
+            "donor_loss_dist_0",
+            "acceptor_gain_delta_score_0",
+            "acceptor_gain_dist_0",
+            "acceptor_loss_delta_score_0",
+            "acceptor_loss_dist_0",
+        ],
+        overwrite=True,
+    )
+    src = Svar3SpliceSource(svar3_path)
+    assert src.metadata.model_id == "svar3:spliceai2"
+    src_explicit = Svar3SpliceSource(svar3_path, preset="spliceai2")
+    regions = np.array([[0, 0, 100]], dtype=np.int32)
+    preds = src_explicit.fetch(regions, contig_names=["chr1"], samples=["S0"], ploidy=2)
+    df0 = preds[0].deltas.table  # type: ignore[union-attr]
+    by_ev = dict(zip(df0["event_type"].to_list(), df0["delta_score"].to_list()))
+    assert by_ev["donor_gain"] == pytest.approx(0.7)
+    assert by_ev["donor_loss"] == pytest.approx(-0.4)
+    assert by_ev["acceptor_gain"] == pytest.approx(0.5)
+    assert by_ev["acceptor_loss"] == pytest.approx(-0.2)
+
+
+def test_svar3_source_pangolin_preset_discovers_tissues(tmp_path: Path) -> None:
+    vcf = tmp_path / "pang.vcf"
+    vcf.write_text(
+        "\n".join(
+            [
+                "##fileformat=VCFv4.2",
+                "##contig=<ID=chr1,length=120>",
+                '##INFO=<ID=PANGOLIN_HEART_GAIN,Number=1,Type=Float,Description="hg">',
+                '##INFO=<ID=PANGOLIN_HEART_GAIN_POS,Number=1,Type=Integer,Description="hgp">',
+                '##INFO=<ID=PANGOLIN_LIVER_LOSS,Number=1,Type=Float,Description="ll">',
+                '##INFO=<ID=PANGOLIN_LIVER_LOSS_POS,Number=1,Type=Integer,Description="llp">',
+                '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0",
+                "chr1\t25\t.\tA\tG\t.\t.\tPANGOLIN_HEART_GAIN=0.6;PANGOLIN_HEART_GAIN_POS=4;PANGOLIN_LIVER_LOSS=0.8;PANGOLIN_LIVER_LOSS_POS=-2\tGT\t1|0",
+            ]
+        )
+        + "\n"
+    )
+    gz = _bgzip_and_index(vcf)
+    svar3_path = tmp_path / "pang.svar3"
+    SparseVar3.from_vcf(
+        svar3_path,
+        gz,
+        info_fields=[
+            "PANGOLIN_HEART_GAIN",
+            "PANGOLIN_HEART_GAIN_POS",
+            "PANGOLIN_LIVER_LOSS",
+            "PANGOLIN_LIVER_LOSS_POS",
+        ],
+        overwrite=True,
+    )
+    src = Svar3SpliceSource(svar3_path, preset="pangolin")
+    assert src.metadata.conditions == ("HEART", "LIVER")
+    regions = np.array([[0, 0, 100]], dtype=np.int32)
+    preds = src.fetch(regions, contig_names=["chr1"], samples=["S0"], ploidy=2)
+    df0 = preds[0].deltas.table  # type: ignore[union-attr]
+    rows = {
+        (r["condition"], r["event_type"]): (r["delta_score"], r["delta_pos"])
+        for r in df0.iter_rows(named=True)
+    }
+    assert rows[("HEART", "donor_gain")][0] == pytest.approx(0.6)
+    assert rows[("HEART", "donor_gain")][1] == 4
+    assert rows[("LIVER", "donor_loss")][0] == pytest.approx(-0.8)
+    assert rows[("LIVER", "donor_loss")][1] == -2
 
 
 def test_svar3_source_from_dataset(mini_svar3: tuple[Path, Path]) -> None:

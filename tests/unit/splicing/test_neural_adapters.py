@@ -172,13 +172,15 @@ def test_genereg_adapter_emits_sites_and_junctions() -> None:
     assert p1.sites.donor[0, 1] == pytest.approx(4.0)
     assert p1.sites.acceptor[0, 5] == pytest.approx(3.5)
 
-    # DAG marginals switch
+    # DAG marginals switch: probabilities are converted to logits so ScoreScale.LOGIT stays accurate
     pred_dag = GeneRegSplicePredictor(model, context_flank=2, use_dag_marginals=True)
     out_dag = pred_dag.predict([seqs[0]], np.array([1], dtype=np.int8))
     assert out_dag[0].junctions is not None
-    np.testing.assert_allclose(
-        out_dag[0].junctions.scores, np.array([[0.8, 0.3]], dtype=np.float32)
-    )
+    expected_logits = np.log(
+        np.array([0.8, 0.3], dtype=np.float32)
+        / (1.0 - np.array([0.8, 0.3], dtype=np.float32))
+    )[None, :]
+    np.testing.assert_allclose(out_dag[0].junctions.scores, expected_logits, atol=1e-6)
 
 
 class _MockSpliceAI2Model:

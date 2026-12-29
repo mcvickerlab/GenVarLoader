@@ -15,7 +15,13 @@ from .._flat import _Flat as FlatRagged
 from .._types import Idx, StrIdx
 from ._coords import AltSpliceMap, lift_ref_to_hap
 from ._decoder import ViterbiDecoder
-from ._ir import SplicedIsoforms, SplicePrediction, VariantDeltas
+from ._ir import (
+    JunctionEdges,
+    SiteSignals,
+    SplicedIsoforms,
+    SplicePrediction,
+    VariantDeltas,
+)
 from ._protocols import SpliceDecoder, SplicePredictionSource, SplicePredictor
 
 if TYPE_CHECKING:
@@ -336,49 +342,215 @@ def _lift_exon_boundaries(
     return arr_s, arr_e
 
 
-def _intersect_deltas_for_hap(
-    deltas: VariantDeltas,
-    var_starts: NDArray[np.int32],
-    var_ilens: NDArray[np.int32],
+def _lift_genomic_prediction_to_hap(
+    pred: SplicePrediction,
     tx_start: int,
     tx_end: int,
+    var_starts: NDArray[np.int32],
+    var_ilens: NDArray[np.int32],
+    hap_len: int,
     *,
     reverse: bool,
-) -> VariantDeltas:
-    """Filter genomic ``VariantDeltas`` to variants present on this haplotype and lift coords."""
-    df = deltas.table
-    if df.height == 0 or var_starts.size == 0:
-        return VariantDeltas(table=df.head(0))
+    filter_active_variants: bool,
+) -> SplicePrediction:
+    """Lift a genomic-space ``SplicePrediction`` into 5'->3' haplotype coords ``[0, hap_len)``."""
+    if pred.metadata.coord_space != "genomic":
+        return pred
 
-    # Match genomic 0-based variant positions against active var_starts.
-    active_pos = set(int(p) for p in var_starts.tolist())
-    sub = df.filter(pl.col("pos").is_in(list(active_pos)))
-    if sub.height == 0:
-        return VariantDeltas(table=sub)
+    new_deltas = pred.deltas
+    if pred.deltas is not None:
+        df = pred.deltas.table
+        if filter_active_variants and var_starts.size == 0:
+            new_deltas = VariantDeltas(table=df.head(0))
+        elif df.height > 0:
+            if filter_active_variants:
+                active_pos = [int(p) for p in var_starts.tolist()]
+                df = df.filter(pl.col("pos").is_in(active_pos))
+            if df.height == 0:
+                new_deltas = VariantDeltas(table=df)
+            else:
+                has_jxn_cols = (
+                    "donor_pos" in df.columns and "acceptor_pos" in df.columns
+                )
+                pos_arr = df["pos"].to_numpy().astype(np.int32)
+                dp_arr = df["delta_pos"].to_numpy().astype(np.int32)
+                target_genomic = (pos_arr + dp_arr).astype(np.int32)
+                lifted_site = lift_ref_to_hap(
+                    target_genomic,
+                    var_starts,
+                    var_ilens,
+                    tx_start,
+                    tx_end,
+                    reverse=reverse,
+                )
+                if has_jxn_cols:
+                    ev_list = df["event_type"].to_list()
+                    is_jxn = np.fromiter(
+                        (e in ("jxn_gain", "jxn_loss") for e in ev_list),
+                        dtype=bool,
+                        count=df.height,
+                    )
+                    d_raw = (
+                        df["donor_pos"]
+                        .fill_null(-1)
+                        .to_numpy()
+                        .astype(np.int32, copy=False)
+                    )
+                    a_raw = (
+                        df["acceptor_pos"]
+                        .fill_null(-1)
+                        .to_numpy()
+                        .astype(np.int32, copy=False)
+                    )
+                    lifted_d = lift_ref_to_hap(
+                        d_raw,
+                        var_starts,
+                        var_ilens,
+                        tx_start,
+                        tx_end,
+                        reverse=reverse,
+                    )
+                    lifted_a = lift_ref_to_hap(
+                        a_raw,
+                        var_starts,
+                        var_ilens,
+                        tx_start,
+                        tx_end,
+                        reverse=reverse,
+                    )
+                    keep_jxn = (
+                        is_jxn
+                        & (lifted_d >= 0)
+                        & (lifted_a >= 0)
+                        & (lifted_d < lifted_a)
+                        & (lifted_a < hap_len)
+                    )
+                    keep_site = (~is_jxn) & (lifted_site >= 0) & (lifted_site < hap_len)
+                    keep = keep_jxn | keep_site
+                    if not np.any(keep):
+                        new_deltas = VariantDeltas(table=df.head(0))
+                    else:
+                        new_pos_all = np.where(is_jxn, lifted_d, lifted_site).astype(
+                            np.int32
+                        )
+                        sub_kept = df.filter(pl.Series(keep))
+                        kept_pos = new_pos_all[keep]
+                        kept_d = np.where(is_jxn[keep], lifted_d[keep], -1).astype(
+                            np.int32
+                        )
+                        kept_a = np.where(is_jxn[keep], lifted_a[keep], -1).astype(
+                            np.int32
+                        )
+                        zeros = np.zeros(kept_pos.shape[0], dtype=np.int32)
+                        new_deltas = VariantDeltas(
+                            table=sub_kept.with_columns(
+                                pl.Series("pos", kept_pos, dtype=pl.Int32),
+                                pl.Series("delta_pos", zeros, dtype=pl.Int32),
+                                pl.Series("donor_pos", kept_d, dtype=pl.Int32),
+                                pl.Series("acceptor_pos", kept_a, dtype=pl.Int32),
+                            )
+                        )
+                else:
+                    keep = (lifted_site >= 0) & (lifted_site < hap_len)
+                    if not np.any(keep):
+                        new_deltas = VariantDeltas(table=df.head(0))
+                    else:
+                        sub_kept = df.filter(pl.Series(keep))
+                        lifted_kept = lifted_site[keep]
+                        zeros = np.zeros(lifted_kept.shape[0], dtype=np.int32)
+                        new_deltas = VariantDeltas(
+                            table=sub_kept.with_columns(
+                                pl.Series("pos", lifted_kept, dtype=pl.Int32),
+                                pl.Series("delta_pos", zeros, dtype=pl.Int32),
+                            )
+                        )
 
-    pos_arr = sub["pos"].to_numpy().astype(np.int32)
-    dp_arr = sub["delta_pos"].to_numpy().astype(np.int32)
-    target_genomic = (pos_arr + dp_arr).astype(np.int32)
-    lifted = lift_ref_to_hap(
-        target_genomic,
-        var_starts,
-        var_ilens,
-        tx_start,
-        tx_end,
-        reverse=reverse,
-    )
-    keep = lifted >= 0
-    if not np.any(keep):
-        return VariantDeltas(table=sub.head(0))
-
-    sub_kept = sub.filter(pl.Series(keep))
-    lifted_kept = lifted[keep]
-    zeros = np.zeros(lifted_kept.shape[0], dtype=np.int32)
-    return VariantDeltas(
-        table=sub_kept.with_columns(
-            pl.Series("pos", lifted_kept, dtype=pl.Int32),
-            pl.Series("delta_pos", zeros, dtype=pl.Int32),
+    new_sites = pred.sites
+    if pred.sites is not None and pred.sites.positions is not None:
+        sites = pred.sites
+        assert sites.positions is not None
+        lifted_pos = lift_ref_to_hap(
+            sites.positions,
+            var_starts,
+            var_ilens,
+            tx_start,
+            tx_end,
+            reverse=reverse,
         )
+        keep_idx = np.flatnonzero((lifted_pos >= 0) & (lifted_pos < hap_len))
+        if keep_idx.size > 0:
+            order = keep_idx[np.argsort(lifted_pos[keep_idx], kind="mergesort")]
+        else:
+            order = keep_idx
+        new_pos = lifted_pos[order].astype(np.int32, copy=False)
+        new_sites = SiteSignals(
+            donor=sites.donor[:, order] if sites.donor is not None else None,
+            acceptor=sites.acceptor[:, order] if sites.acceptor is not None else None,
+            splice_any=(
+                sites.splice_any[:, order] if sites.splice_any is not None else None
+            ),
+            donor_usage=(
+                sites.donor_usage[:, order] if sites.donor_usage is not None else None
+            ),
+            acceptor_usage=(
+                sites.acceptor_usage[:, order]
+                if sites.acceptor_usage is not None
+                else None
+            ),
+            intron_retention=(
+                sites.intron_retention[:, order]
+                if sites.intron_retention is not None
+                else None
+            ),
+            positions=new_pos,
+        )
+
+    new_junctions = pred.junctions
+    if pred.junctions is not None:
+        jxn = pred.junctions
+        if jxn.intron_starts.size > 0:
+            if reverse:
+                gen_d = jxn.intron_ends.astype(np.int32, copy=False)
+                gen_a = (jxn.intron_starts - np.int32(1)).astype(np.int32, copy=False)
+            else:
+                gen_d = (jxn.intron_starts - np.int32(1)).astype(np.int32, copy=False)
+                gen_a = jxn.intron_ends.astype(np.int32, copy=False)
+            lifted_d = lift_ref_to_hap(
+                gen_d,
+                var_starts,
+                var_ilens,
+                tx_start,
+                tx_end,
+                reverse=reverse,
+            )
+            lifted_a = lift_ref_to_hap(
+                gen_a,
+                var_starts,
+                var_ilens,
+                tx_start,
+                tx_end,
+                reverse=reverse,
+            )
+            new_s = (lifted_d + np.int32(1)).astype(np.int32, copy=False)
+            new_e = lifted_a.astype(np.int32, copy=False)
+            keep_j = (
+                (lifted_d >= 0)
+                & (lifted_a >= 0)
+                & (new_s > 0)
+                & (new_s < new_e)
+                & (new_e < hap_len)
+            )
+            new_junctions = JunctionEdges(
+                intron_starts=new_s[keep_j].copy(),
+                intron_ends=new_e[keep_j].copy(),
+                scores=jxn.scores[:, keep_j].copy(),
+            )
+
+    return SplicePrediction(
+        metadata=replace(pred.metadata, coord_space="haplotype"),
+        sites=new_sites,
+        junctions=new_junctions,
+        deltas=new_deltas,
     )
 
 
@@ -574,23 +746,16 @@ def _run_alt_splice_decode(
                 for s_i in range(n_s):
                     for p_i in range(ploidy):
                         h_idx = (t * n_s + s_i) * ploidy + p_i
-                        if (
-                            base_pred.deltas is not None
-                            and base_pred.metadata.coord_space == "genomic"
-                        ):
-                            h_deltas = _intersect_deltas_for_hap(
-                                base_pred.deltas,
-                                var_starts_per_hap[h_idx],
-                                var_ilens_per_hap[h_idx],
+                        if base_pred.metadata.coord_space == "genomic":
+                            h_pred = _lift_genomic_prediction_to_hap(
+                                base_pred,
                                 tx_s,
                                 tx_e,
+                                var_starts_per_hap[h_idx],
+                                var_ilens_per_hap[h_idx],
+                                len(hap_seqs[h_idx]),
                                 reverse=rev,
-                            )
-                            h_pred = SplicePrediction(
-                                metadata=base_pred.metadata,
-                                sites=base_pred.sites,
-                                junctions=base_pred.junctions,
-                                deltas=h_deltas,
+                                filter_active_variants=True,
                             )
                         else:
                             h_pred = base_pred
@@ -601,7 +766,27 @@ def _run_alt_splice_decode(
                 raise ValueError(
                     f"Per-haplotype source returned {len(fetched)} predictions, expected {expected}."
                 )
-            preds_per_hap = fetched
+            preds_per_hap = []
+            for t in range(n_tx):
+                tx_s = int(tx_starts[t])
+                tx_e = int(tx_ends[t])
+                rev = rc_neg and int(strands[t]) == -1
+                for s_i in range(n_s):
+                    for p_i in range(ploidy):
+                        h_idx = (t * n_s + s_i) * ploidy + p_i
+                        h_pred = fetched[h_idx]
+                        if h_pred.metadata.coord_space == "genomic":
+                            h_pred = _lift_genomic_prediction_to_hap(
+                                h_pred,
+                                tx_s,
+                                tx_e,
+                                var_starts_per_hap[h_idx],
+                                var_ilens_per_hap[h_idx],
+                                len(hap_seqs[h_idx]),
+                                reverse=rev,
+                                filter_active_variants=False,
+                            )
+                        preds_per_hap.append(h_pred)
 
     # 2. Decode each (tx, sample, ploid, cond)
     out_seqs: list[bytes] = []
@@ -834,13 +1019,9 @@ def getitem_alt_spliced(
         query_haps, flat_idx, reg_arr, is_svar3, ploidy
     )
 
-    # Extract contig metadata
+    # Extract contig metadata (pass full contig table so regions_arr[:, 0] indexes cleanly)
     contigs = list(reference.contigs)
     tx_contig_idxs = view.full_regions[disk_reg, 0].astype(np.int32)
-    tx_contig_names = [
-        contigs[int(ci)] if 0 <= int(ci) < len(contigs) else str(int(ci))
-        for ci in tx_contig_idxs
-    ]
 
     # Slice transcript span [tx_start, tx_end) + variant-aware flanks from reg_hap_bytes
     raw_data = np.asarray(raw_haps.data)
@@ -958,7 +1139,7 @@ def getitem_alt_spliced(
         tx_starts=tx_starts,
         tx_ends=tx_ends,
         tx_contig_idxs=tx_contig_idxs,
-        tx_contig_names=tx_contig_names,
+        tx_contig_names=contigs,
         tx_ref_ex_s=tx_ref_ex_s,
         tx_ref_ex_e=tx_ref_ex_e,
         var_starts_per_hap=var_starts_per_hap,
@@ -1011,10 +1192,6 @@ def getitem_ref_alt_spliced(
     all_regions = bed_to_regions(ref_ds.full_bed, reference.c_map)
     tx_contig_idxs = all_regions[tx_to_reg, 0].astype(np.int32)
     contigs = list(reference.contigs)
-    tx_contig_names = [
-        contigs[int(ci)] if 0 <= int(ci) < len(contigs) else str(int(ci))
-        for ci in tx_contig_idxs
-    ]
 
     tx_ref_ex_s: list[NDArray[np.int32]] = []
     tx_ref_ex_e: list[NDArray[np.int32]] = []
@@ -1061,7 +1238,7 @@ def getitem_ref_alt_spliced(
         tx_starts=tx_starts,
         tx_ends=tx_ends,
         tx_contig_idxs=tx_contig_idxs,
-        tx_contig_names=tx_contig_names,
+        tx_contig_names=contigs,
         tx_ref_ex_s=tx_ref_ex_s,
         tx_ref_ex_e=tx_ref_ex_e,
         var_starts_per_hap=[empty_i32] * n_tx,

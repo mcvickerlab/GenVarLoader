@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -34,12 +35,67 @@ _STANDARD_SPLICEAI_MAP: dict[str, str] = {
     "dp_al": "INFO/DP_AL",
 }
 
+_SPLICEAI2_FIELD_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "ds_dg": (
+        "INFO/donor_gain_delta_score_0",
+        "FORMAT/donor_gain_delta_score_0",
+        "donor_gain_delta_score_0",
+    ),
+    "dp_dg": (
+        "INFO/donor_gain_dist_0",
+        "FORMAT/donor_gain_dist_0",
+        "donor_gain_dist_0",
+    ),
+    "ds_dl": (
+        "INFO/donor_loss_delta_score_0",
+        "FORMAT/donor_loss_delta_score_0",
+        "donor_loss_delta_score_0",
+    ),
+    "dp_dl": (
+        "INFO/donor_loss_dist_0",
+        "FORMAT/donor_loss_dist_0",
+        "donor_loss_dist_0",
+    ),
+    "ds_ag": (
+        "INFO/acceptor_gain_delta_score_0",
+        "FORMAT/acceptor_gain_delta_score_0",
+        "acceptor_gain_delta_score_0",
+    ),
+    "dp_ag": (
+        "INFO/acceptor_gain_dist_0",
+        "FORMAT/acceptor_gain_dist_0",
+        "acceptor_gain_dist_0",
+    ),
+    "ds_al": (
+        "INFO/acceptor_loss_delta_score_0",
+        "FORMAT/acceptor_loss_delta_score_0",
+        "acceptor_loss_delta_score_0",
+    ),
+    "dp_al": (
+        "INFO/acceptor_loss_dist_0",
+        "FORMAT/acceptor_loss_dist_0",
+        "acceptor_loss_dist_0",
+    ),
+}
+
+_PANGOLIN_FIELD_RE = re.compile(
+    r"^(?:(?:INFO|FORMAT)/)?PANGOLIN_(.+)_(GAIN_POS|LOSS_POS|GAIN|LOSS)$",
+    re.IGNORECASE,
+)
+
 _PRESETS: dict[PresetName, dict[str, str]] = {
     "openspliceai": dict(_STANDARD_SPLICEAI_MAP),
     "spliceai": dict(_STANDARD_SPLICEAI_MAP),
-    "spliceai2": dict(_STANDARD_SPLICEAI_MAP),
-    "pangolin": dict(_STANDARD_SPLICEAI_MAP),
+    "spliceai2": {},
+    "pangolin": {},
 }
+
+_AUTO_DETECT_ORDER: tuple[PresetName, ...] = (
+    "spliceai2",
+    "pangolin",
+    "openspliceai",
+    "spliceai",
+)
 
 _EVENT_SPECS: tuple[tuple[str, str, str], ...] = (
     ("ds_dg", "dp_dg", "donor_gain"),
@@ -84,6 +140,89 @@ def _resolve_field_key(spec: str, available: Mapping[str, Any]) -> str | None:
     if len(matches) == 1:
         return matches[0]
     return None
+
+
+def _discover_spliceai2_fields(available: Mapping[str, Any]) -> dict[str, str]:
+    """Discover SpliceAI2 delta-score and distance fields in ``available``."""
+    resolved: dict[str, str] = {}
+    for logical_key, candidates in _SPLICEAI2_FIELD_CANDIDATES.items():
+        for spec in candidates:
+            actual = _resolve_field_key(spec, available)
+            if actual is not None:
+                resolved[logical_key] = actual
+                break
+    return resolved
+
+
+def _discover_pangolin_fields(
+    available: Mapping[str, Any],
+) -> tuple[dict[str, dict[str, str]], tuple[str, ...]]:
+    """Discover tissue-prefixed Pangolin fields grouped by ordered tissue name."""
+    per_tissue: dict[str, dict[str, str]] = {}
+    suffix_to_key = {
+        "GAIN": "ds_dg",
+        "GAIN_POS": "dp_dg",
+        "LOSS": "ds_dl",
+        "LOSS_POS": "dp_dl",
+    }
+    for key in sorted(available.keys()):
+        m = _PANGOLIN_FIELD_RE.match(key)
+        if m is None:
+            continue
+        tissue = m.group(1)
+        suffix = m.group(2).upper()
+        logical_key = suffix_to_key[suffix]
+        per_tissue.setdefault(tissue, {})[logical_key] = key
+    tissues = tuple(per_tissue.keys())
+    return per_tissue, tissues
+
+
+def _resolve_preset_from_store(
+    preset: PresetName, available: Mapping[str, Any]
+) -> tuple[dict[str, str], dict[str, dict[str, str]] | None, tuple[str, ...] | None]:
+    """Resolve a preset against ``store.available_fields``.
+
+    Returns ``(flat_field_map, tissue_field_maps, discovered_conditions)``.
+    Raises ``ValueError`` if required fields for that preset are missing.
+    """
+    if preset == "spliceai2":
+        discovered = _discover_spliceai2_fields(available)
+        req_score_keys = ("ds_dg", "ds_dl", "ds_ag", "ds_al")
+        missing = [k for k in req_score_keys if k not in discovered]
+        if missing:
+            raise ValueError(
+                f"Missing required SpliceAI2 splicing fields in .svar3 store: {missing}. "
+                f"Available fields: {sorted(available.keys())}."
+            )
+        return discovered, None, None
+
+    if preset == "pangolin":
+        per_tissue, tissues = _discover_pangolin_fields(available)
+        if not tissues:
+            raise ValueError(
+                "No Pangolin tissue fields matching PANGOLIN_{tissue}_{GAIN,LOSS,GAIN_POS,LOSS_POS} "
+                f"found in .svar3 store. Available fields: {sorted(available.keys())}."
+            )
+        flat: dict[str, str] = {}
+        for t_map in per_tissue.values():
+            for fk in t_map.values():
+                flat[fk] = fk
+        return flat, per_tissue, tissues
+
+    resolved_map: dict[str, str] = {}
+    missing_std: list[str] = []
+    for logical_key, spec in _PRESETS[preset].items():
+        actual = _resolve_field_key(spec, available)
+        if actual is None:
+            missing_std.append(f"{logical_key} ({spec})")
+        else:
+            resolved_map[logical_key] = actual
+    if missing_std:
+        raise ValueError(
+            f"Missing required splicing fields in .svar3 store: {missing_std}. "
+            f"Available fields: {sorted(available.keys())}."
+        )
+    return resolved_map, None, None
 
 
 def _is_missing_int(value: Any, dtype: np.dtype[Any]) -> bool:
@@ -135,10 +274,6 @@ class Svar3SpliceSource:
     ) -> None:
         from genoray import SparseVar3
 
-        if preset is None and field_map is None:
-            raise ValueError(
-                "Either preset or field_map must be provided for Svar3SpliceSource."
-            )
         if preset is not None and preset not in _PRESETS:
             raise ValueError(
                 f"Unknown preset {preset!r}. Expected one of {sorted(_PRESETS)}."
@@ -151,39 +286,82 @@ class Svar3SpliceSource:
                     f"Valid keys: {sorted(_VALID_LOGICAL_KEYS)}."
                 )
 
-        requested_map: dict[str, str] = {}
-        if preset is not None:
-            requested_map.update(_PRESETS[preset])
-        if field_map is not None:
-            requested_map.update(field_map)
-
         base_store = store if isinstance(store, SparseVar3) else SparseVar3(store)
         available = base_store.available_fields
 
+        tissue_field_maps: dict[str, dict[str, str]] | None = None
+        discovered_conditions: tuple[str, ...] | None = None
+        detected_preset = preset
         resolved_map: dict[str, str] = {}
-        missing: list[str] = []
-        for logical_key, spec in requested_map.items():
-            actual = _resolve_field_key(spec, available)
-            if actual is None:
-                missing.append(f"{logical_key} ({spec})")
-            else:
-                resolved_map[logical_key] = actual
 
-        if missing:
-            raise ValueError(
-                f"Missing required splicing fields in .svar3 store: {missing}. "
-                f"Available fields: {sorted(available.keys())}."
+        if preset is None and field_map is None:
+            for cand in _AUTO_DETECT_ORDER:
+                try:
+                    resolved_map, tissue_field_maps, discovered_conditions = (
+                        _resolve_preset_from_store(cand, available)
+                    )
+                    detected_preset = cand
+                    break
+                except ValueError:
+                    continue
+            if detected_preset is None:
+                raise ValueError(
+                    "Could not auto-detect a splicing preset from .svar3 store fields "
+                    f"{sorted(available.keys())}. Tried presets: {list(_AUTO_DETECT_ORDER)}."
+                )
+        elif preset is not None and field_map is None:
+            resolved_map, tissue_field_maps, discovered_conditions = (
+                _resolve_preset_from_store(preset, available)
             )
+        else:
+            requested_map: dict[str, str] = {}
+            if preset is not None:
+                base_map, tissue_field_maps, discovered_conditions = (
+                    _resolve_preset_from_store(preset, available)
+                )
+                if tissue_field_maps is None:
+                    requested_map.update(base_map)
+            assert field_map is not None
+            requested_map.update(field_map)
 
-        unique_keys = list(dict.fromkeys(resolved_map.values()))
+            missing: list[str] = []
+            for logical_key, spec in requested_map.items():
+                actual = _resolve_field_key(spec, available)
+                if actual is None:
+                    missing.append(f"{logical_key} ({spec})")
+                else:
+                    resolved_map[logical_key] = actual
+
+            if missing:
+                raise ValueError(
+                    f"Missing required splicing fields in .svar3 store: {missing}. "
+                    f"Available fields: {sorted(available.keys())}."
+                )
+
+        if tissue_field_maps is not None:
+            unique_keys = list(
+                dict.fromkeys(
+                    fk for t_map in tissue_field_maps.values() for fk in t_map.values()
+                )
+            )
+        else:
+            unique_keys = list(dict.fromkeys(resolved_map.values()))
         self._store: SparseVar3 = base_store.with_fields(unique_keys)
         self._store_contigs: set[str] = set(self._store.contigs)
         self._field_map: dict[str, str] = resolved_map
+        self._tissue_field_maps: dict[str, dict[str, str]] | None = tissue_field_maps
         self._site_anchor: SiteAnchor = site_anchor
-        self._conditions: tuple[str, ...] = (
-            ("agnostic",) if conditions is None else tuple(conditions)
+        if conditions is not None:
+            self._conditions: tuple[str, ...] = tuple(conditions)
+        elif discovered_conditions is not None:
+            self._conditions = discovered_conditions
+        else:
+            self._conditions = ("agnostic",)
+        model_id = (
+            f"svar3:{detected_preset}"
+            if detected_preset is not None
+            else "svar3:custom"
         )
-        model_id = f"svar3:{preset}" if preset is not None else "svar3:custom"
         self._metadata = SpliceMetadata(
             model_id=model_id,
             score_scale=ScoreScale.PROBABILITY,
@@ -272,12 +450,30 @@ class Svar3SpliceSource:
         if n_total == 0:
             return out
 
-        active_events = [
-            (self._field_map[ds_key], self._field_map.get(dp_key), event_type)
-            for ds_key, dp_key, event_type in _EVENT_SPECS
-            if ds_key in self._field_map
-        ]
-        if not active_events:
+        active_events_by_cond: list[tuple[str, str, str | None, str]] = []
+        if self._tissue_field_maps is not None:
+            for cond in active_conditions:
+                t_map = self._tissue_field_maps.get(cond)
+                if t_map is None:
+                    continue
+                for ds_key, dp_key, event_type in _EVENT_SPECS:
+                    if ds_key in t_map:
+                        active_events_by_cond.append(
+                            (cond, t_map[ds_key], t_map.get(dp_key), event_type)
+                        )
+        else:
+            for ds_key, dp_key, event_type in _EVENT_SPECS:
+                if ds_key in self._field_map:
+                    for cond in active_conditions:
+                        active_events_by_cond.append(
+                            (
+                                cond,
+                                self._field_map[ds_key],
+                                self._field_map.get(dp_key),
+                                event_type,
+                            )
+                        )
+        if not active_events_by_cond:
             return out
 
         cids = regions[:, 0]
@@ -322,7 +518,12 @@ class Svar3SpliceSource:
                         for v_idx in range(start, end):
                             v_pos = int(pos_arr[v_idx])
                             v_alt = _decode_allele(allele_arr[v_idx])
-                            for score_key, pos_key, event_type in active_events:
+                            for (
+                                cond,
+                                score_key,
+                                pos_key,
+                                event_type,
+                            ) in active_events_by_cond:
                                 score_arr = data[score_key]
                                 raw_val = float(score_arr[v_idx])
                                 if not np.isfinite(raw_val):
@@ -341,16 +542,15 @@ class Svar3SpliceSource:
                                     ):
                                         delta_pos = int(raw_pos)
 
-                                for cond in active_conditions:
-                                    chroms.append(contig_name)
-                                    poss.append(v_pos)
-                                    refs.append("")
-                                    alts.append(v_alt)
-                                    strands.append("+")
-                                    conds.append(cond)
-                                    events.append(event_type)
-                                    d_scores.append(delta_score)
-                                    d_poss.append(delta_pos)
+                                chroms.append(contig_name)
+                                poss.append(v_pos)
+                                refs.append("")
+                                alts.append(v_alt)
+                                strands.append("+")
+                                conds.append(cond)
+                                events.append(event_type)
+                                d_scores.append(delta_score)
+                                d_poss.append(delta_pos)
 
                         if chroms:
                             df = pl.DataFrame(

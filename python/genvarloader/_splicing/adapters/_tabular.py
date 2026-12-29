@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -853,16 +854,221 @@ class _ZarrSource:
         return preds
 
 
-def from_zarr(path: str | Path) -> SplicePredictionSource:
-    """Open a standard Zarr group containing splicing ``SiteSignals`` arrays.
+@dataclass(frozen=True, slots=True)
+class _ColumnarZarrSource:
+    """Reader for columnar Zarr groups produced by ``predict_splicing(..., format='zarr')``."""
 
-    Lazy-imports ``zarr`` and raises an actionable ``ImportError`` if absent.
-    Expects ``group.attrs["metadata"]`` carrying serialized
-    :class:`SpliceMetadata` fields with canonical
-    ``site_anchor="exonic_boundary"`` and one or more channel arrays named from
-    ``("donor", "acceptor", "splice_any", "donor_usage", "acceptor_usage",
-    "intron_retention")`` shaped ``(B, S, P, C, L)`` (or ``(B, C, L)`` when
-    ``group.attrs["is_sample_agnostic"]`` is ``True``).
+    _metadata: SpliceMetadata
+    _deltas: pl.DataFrame | None
+    _sites: pl.DataFrame | None
+    _junctions: pl.DataFrame | None
+    _is_sample_agnostic: bool
+
+    @property
+    def metadata(self) -> SpliceMetadata:
+        return self._metadata
+
+    @property
+    def is_sample_agnostic(self) -> bool:
+        return self._is_sample_agnostic
+
+    def _slice_cell(
+        self,
+        df: pl.DataFrame | None,
+        chrom: str,
+        start: int,
+        end: int,
+        sample: str | None,
+        ploid: int | None,
+        conditions: Sequence[str] | None,
+        *,
+        is_junction: bool,
+    ) -> pl.DataFrame | None:
+        if df is None:
+            return None
+        if is_junction:
+            mask = (
+                (pl.col("chrom") == chrom)
+                & (pl.col("intron_start") >= start)
+                & (pl.col("intron_end") <= end)
+            )
+        else:
+            mask = (
+                (pl.col("chrom") == chrom)
+                & (pl.col("pos") >= start)
+                & (pl.col("pos") < end)
+            )
+        if sample is not None and "sample" in df.columns:
+            mask = mask & (pl.col("sample") == sample)
+        if ploid is not None and "ploid" in df.columns:
+            mask = mask & (pl.col("ploid") == ploid)
+        if conditions is not None and "condition" in df.columns:
+            mask = mask & pl.col("condition").is_in(list(conditions))
+        return df.filter(mask)
+
+    def fetch(
+        self,
+        regions: NDArray[np.int32],
+        contig_names: Sequence[str],
+        samples: Sequence[str],
+        ploidy: int,
+        *,
+        conditions: Sequence[str] | None = None,
+    ) -> list[SplicePrediction]:
+        active_conditions = (
+            tuple(conditions) if conditions is not None else self._metadata.conditions
+        )
+        meta = (
+            self._metadata
+            if active_conditions == self._metadata.conditions
+            else SpliceMetadata(
+                model_id=self._metadata.model_id,
+                score_scale=self._metadata.score_scale,
+                conditions=active_conditions,
+                coord_space=self._metadata.coord_space,
+                site_anchor=self._metadata.site_anchor,
+                assembly=self._metadata.assembly,
+                annotation_version=self._metadata.annotation_version,
+            )
+        )
+
+        preds: list[SplicePrediction] = []
+        for i in range(regions.shape[0]):
+            contig_idx = int(regions[i, 0])
+            start = int(regions[i, 1])
+            end = int(regions[i, 2])
+            chrom = contig_names[contig_idx]
+            if self._is_sample_agnostic:
+                s_sub = self._slice_cell(
+                    self._sites,
+                    chrom,
+                    start,
+                    end,
+                    None,
+                    None,
+                    conditions,
+                    is_junction=False,
+                )
+                j_sub = self._slice_cell(
+                    self._junctions,
+                    chrom,
+                    start,
+                    end,
+                    None,
+                    None,
+                    conditions,
+                    is_junction=True,
+                )
+                d_sub = self._slice_cell(
+                    self._deltas,
+                    chrom,
+                    start,
+                    end,
+                    None,
+                    None,
+                    conditions,
+                    is_junction=False,
+                )
+                preds.append(
+                    SplicePrediction(
+                        metadata=meta,
+                        sites=(
+                            _build_site_signals(s_sub, active_conditions)
+                            if s_sub is not None
+                            else None
+                        ),
+                        junctions=(
+                            _build_junction_edges(j_sub, active_conditions)
+                            if j_sub is not None
+                            else None
+                        ),
+                        deltas=VariantDeltas(d_sub) if d_sub is not None else None,
+                    )
+                )
+            else:
+                for sample in samples:
+                    for p in range(ploidy):
+                        s_sub = self._slice_cell(
+                            self._sites,
+                            chrom,
+                            start,
+                            end,
+                            sample,
+                            p,
+                            conditions,
+                            is_junction=False,
+                        )
+                        j_sub = self._slice_cell(
+                            self._junctions,
+                            chrom,
+                            start,
+                            end,
+                            sample,
+                            p,
+                            conditions,
+                            is_junction=True,
+                        )
+                        d_sub = self._slice_cell(
+                            self._deltas,
+                            chrom,
+                            start,
+                            end,
+                            sample,
+                            p,
+                            conditions,
+                            is_junction=False,
+                        )
+                        preds.append(
+                            SplicePrediction(
+                                metadata=meta,
+                                sites=(
+                                    _build_site_signals(s_sub, active_conditions)
+                                    if s_sub is not None
+                                    else None
+                                ),
+                                junctions=(
+                                    _build_junction_edges(j_sub, active_conditions)
+                                    if j_sub is not None
+                                    else None
+                                ),
+                                deltas=(
+                                    VariantDeltas(d_sub) if d_sub is not None else None
+                                ),
+                            )
+                        )
+        return preds
+
+
+def _read_zarr_subgroup_df(grp: Any) -> pl.DataFrame:
+    cols: dict[str, pl.Series] = {}
+    for key in grp.keys():
+        arr = np.asarray(grp[key][:])
+        if arr.dtype.kind in ("U", "S", "O"):
+            cols[key] = pl.Series(
+                key,
+                [
+                    v.decode("utf-8", errors="replace")
+                    if isinstance(v, bytes)
+                    else str(v)
+                    for v in arr.tolist()
+                ],
+                dtype=pl.String,
+            )
+        else:
+            cols[key] = pl.Series(key, arr)
+    return pl.DataFrame(cols)
+
+
+def from_zarr(path: str | Path) -> SplicePredictionSource:
+    """Open a Zarr group containing splicing predictions.
+
+    Supports both:
+    - Dense channel-array layout with arrays named from
+      ``("donor", "acceptor", "splice_any", "donor_usage", "acceptor_usage",
+      "intron_retention")`` shaped ``(B, S, P, C, L)`` (or ``(B, C, L)`` when
+      ``group.attrs["is_sample_agnostic"]`` is ``True``).
+    - Columnar layout written by :func:`predict_splicing` with subgroups
+      ``deltas``, ``sites``, and/or ``junctions``.
     """
     try:
         import zarr  # type: ignore[import-not-found]
@@ -877,6 +1083,8 @@ def from_zarr(path: str | Path) -> SplicePredictionSource:
         raise ValueError(f"Zarr group at {path} is missing 'metadata' attr.")
 
     raw_meta = grp.attrs["metadata"]
+    if isinstance(raw_meta, str):
+        raw_meta = json.loads(raw_meta)
     metadata = SpliceMetadata(
         model_id=str(raw_meta["model_id"]),
         score_scale=ScoreScale(raw_meta["score_scale"]),
@@ -892,20 +1100,40 @@ def from_zarr(path: str | Path) -> SplicePredictionSource:
             "convert arrays to canonical SiteAnchor.EXONIC_BOUNDARY before storing."
         )
     channels = tuple(ch for ch in _SITE_SIGNAL_COLUMNS if ch in grp)
-    if not channels:
-        raise ValueError(
-            f"Zarr group at {path} contains no recognized site signal arrays."
+    if channels:
+        is_sample_agnostic = bool(grp.attrs.get("is_sample_agnostic", False))
+        sample_names = (
+            tuple(str(s) for s in grp.attrs["samples"])
+            if "samples" in grp.attrs
+            else None
         )
-    is_sample_agnostic = bool(grp.attrs.get("is_sample_agnostic", False))
-    sample_names = (
-        tuple(str(s) for s in grp.attrs["samples"]) if "samples" in grp.attrs else None
+        return _ZarrSource(
+            _metadata=metadata,
+            _group=grp,
+            _channels=channels,
+            _is_sample_agnostic=is_sample_agnostic,
+            _sample_names=sample_names,
+        )
+
+    deltas_df = _read_zarr_subgroup_df(grp["deltas"]) if "deltas" in grp else None
+    sites_df = _read_zarr_subgroup_df(grp["sites"]) if "sites" in grp else None
+    jxn_df = _read_zarr_subgroup_df(grp["junctions"]) if "junctions" in grp else None
+    if deltas_df is None and sites_df is None and jxn_df is None:
+        raise ValueError(
+            f"Zarr group at {path} contains no recognized site signal arrays "
+            "or columnar ('deltas', 'sites', 'junctions') subgroups."
+        )
+    has_sample = any(
+        df is not None and "sample" in df.columns
+        for df in (deltas_df, sites_df, jxn_df)
     )
-    return _ZarrSource(
+    is_sample_agnostic = bool(grp.attrs.get("is_sample_agnostic", not has_sample))
+    return _ColumnarZarrSource(
         _metadata=metadata,
-        _group=grp,
-        _channels=channels,
+        _deltas=deltas_df,
+        _sites=sites_df,
+        _junctions=jxn_df,
         _is_sample_agnostic=is_sample_agnostic,
-        _sample_names=sample_names,
     )
 
 

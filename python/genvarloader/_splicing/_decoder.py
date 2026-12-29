@@ -558,12 +558,21 @@ class ViterbiDecoder:
         # Mode 1: Junction-native (and hybrid with SiteSignals.intron_retention)
         if prediction.junctions is not None:
             jxn = prediction.junctions
+            scale = prediction.metadata.score_scale
             scores_row = jxn.scores[condition_idx]
             valid_edges: list[tuple[int, int, float]] = []
             for e in range(jxn.intron_starts.shape[0]):
-                sc = float(scores_row[e])
-                if not math.isfinite(sc):
+                raw_sc = float(scores_row[e])
+                if not math.isfinite(raw_sc):
                     continue
+                if scale in (ScoreScale.PROBABILITY, ScoreScale.USAGE):
+                    sc = _logit_scalar(raw_sc)
+                elif scale is ScoreScale.LOG2_ODDS:
+                    sc = (raw_sc - self.log2_odds_offset) / max(
+                        self.log2_odds_temp, _EPS
+                    )
+                else:
+                    sc = raw_sc
                 d = int(jxn.intron_starts[e]) - 1
                 a = int(jxn.intron_ends[e])
                 intron_len = a - d - 1
@@ -727,6 +736,9 @@ class ViterbiDecoder:
                 acceptor_probs[p] = self.ref_site_prior
 
         exon_psi_deltas: dict[int, float] = {}
+        jxn_deltas: dict[
+            tuple[int, int], list[tuple[float, float | None, float | None]]
+        ] = {}
         if prediction.deltas is not None:
             cond_name = prediction.metadata.conditions[condition_idx]
             rows = _filter_deltas_for_condition(prediction.deltas, cond_name)
@@ -736,9 +748,6 @@ class ViterbiDecoder:
             for row in rows:
                 ev = str(row["event_type"])
                 d_score = float(row["delta_score"])  # type: ignore[arg-type]
-                pos = int(row["pos"]) + int(row["delta_pos"])  # type: ignore[arg-type]
-                if not (0 <= pos < tx_len):
-                    continue
                 ref_s_raw = row.get("ref_score")
                 alt_s_raw = row.get("alt_score")
                 ref_s = (
@@ -747,6 +756,26 @@ class ViterbiDecoder:
                 alt_s = (
                     float(alt_s_raw) if isinstance(alt_s_raw, (int, float)) else None
                 )
+                if ev in ("jxn_gain", "jxn_loss"):
+                    dp_raw = row.get("donor_pos")
+                    ap_raw = row.get("acceptor_pos")
+                    if isinstance(dp_raw, (int, np.integer)) and isinstance(
+                        ap_raw, (int, np.integer)
+                    ):
+                        jd = int(dp_raw)
+                        ja = int(ap_raw)
+                        intron_len = ja - jd - 1
+                        if (
+                            0 <= jd < ja < tx_len
+                            and self.min_intron_len <= intron_len <= self.max_intron_len
+                        ):
+                            jxn_deltas.setdefault((jd, ja), []).append(
+                                (d_score, ref_s, alt_s)
+                            )
+                    continue
+                pos = int(row["pos"]) + int(row["delta_pos"])  # type: ignore[arg-type]
+                if not (0 <= pos < tx_len):
+                    continue
                 if ev in ("donor_gain", "donor_loss"):
                     site_deltas.setdefault((True, pos), []).append(
                         (d_score, ref_s, alt_s)
@@ -783,6 +812,9 @@ class ViterbiDecoder:
         acceptor_list = sorted(acceptor_probs.keys())
         node_set.update(donor_list)
         node_set.update(acceptor_list)
+        for jd, ja in jxn_deltas:
+            node_set.add(jd)
+            node_set.add(ja)
         nodes = sorted(node_set)
         pos_to_idx = {p: i for i, p in enumerate(nodes)}
         m = len(nodes)
@@ -803,6 +835,27 @@ class ViterbiDecoder:
                 if ir_lookup is not None:
                     sc -= self.ir_weight * ir_lookup.mean(d + 1, a)
                 edge_scores[di, pos_to_idx[a]] = np.float32(sc)
+
+        # Apply jxn_gain / jxn_loss deltas directly onto intron edges.
+        for (jd, ja), items in jxn_deltas.items():
+            di = pos_to_idx[jd]
+            ai = pos_to_idx[ja]
+            existing = float(edge_scores[di, ai])
+            is_ref = (jd, ja) in ref_junctions
+            if math.isfinite(existing):
+                base_p = _sigmoid_scalar(existing)
+            else:
+                base_p = self.ref_site_prior if is_ref else _EPS
+            new_p = _combine_deltas(base_p, items, self.delta_combine)
+            sum_abs = abs(sum(d for d, _, _ in items))
+            if is_ref or math.isfinite(existing) or sum_abs >= self.delta_threshold:
+                sc = _logit_scalar(new_p)
+                if not math.isfinite(existing):
+                    if is_ref:
+                        sc += self.ref_anchor_bonus
+                    if ir_lookup is not None:
+                        sc -= self.ir_weight * ir_lookup.mean(jd + 1, ja)
+                edge_scores[di, ai] = np.float32(sc)
 
         # Apply exon_psi deltas to skipping edges (prev_donor -> next_acceptor).
         if exon_psi_deltas and self.exon_psi_weight != 0.0:

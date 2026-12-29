@@ -125,7 +125,7 @@ class PairDataset:
         *,
         table: pl.DataFrame | None = None,
     ):
-        if dataset.is_spliced:
+        if dataset.is_spliced or dataset._alt_splice is not None:
             raise ValueError("PairDataset does not support spliced datasets.")
         n_regions, n_samples = dataset.shape
         self.dataset = dataset

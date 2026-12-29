@@ -1485,12 +1485,18 @@ class Dataset:
     @property
     def is_subset(self) -> bool:
         """Whether the dataset is a subset."""
-        return self._idxer.is_subset
+        return self._idxer.is_subset or (
+            self._alt_splice is not None
+            and self._alt_splice.map.row_subset_idxs is not None
+        )
 
     @property
     def is_region_subset(self) -> bool:
         """Whether the dataset's regions are a subset (see :meth:`subset_to`)."""
-        return self._idxer.region_subset_idxs is not None
+        return (self._idxer.region_subset_idxs is not None) or (
+            self._alt_splice is not None
+            and self._alt_splice.map.row_subset_idxs is not None
+        )
 
     @property
     def is_sample_subset(self) -> bool:
@@ -1877,12 +1883,15 @@ class Dataset:
         self, r_idx: NDArray[np.integer], s_idx: NDArray[np.integer]
     ) -> tuple[NDArray[np.integer], NDArray[np.integer]]:
         """Map row and sample positions in this dataset to those of the full dataset."""
-        if self._sp_idxer is None:
-            rows = self._idxer.region_subset_idxs
-            samples = self._idxer.sample_subset_idxs
-        else:
+        if self._sp_idxer is not None:
             rows = self._sp_idxer.map.row_subset_idxs
             samples = self._sp_idxer.dsi.sample_subset_idxs
+        elif self._alt_splice is not None:
+            rows = self._alt_splice.map.row_subset_idxs
+            samples = self._idxer.sample_subset_idxs
+        else:
+            rows = self._idxer.region_subset_idxs
+            samples = self._idxer.sample_subset_idxs
         if rows is not None:
             r_idx = rows[r_idx]
         if samples is not None:

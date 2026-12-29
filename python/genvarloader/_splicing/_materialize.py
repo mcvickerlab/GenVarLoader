@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -175,11 +174,56 @@ def _pad_with_flanks(
     return out
 
 
+def _junctions_to_frame(
+    pred: SplicePrediction,
+    *,
+    region_idx: int,
+    sample: str,
+    ploid: int,
+    chrom: str,
+    strand_str: str,
+) -> pl.DataFrame | None:
+    jxn = pred.junctions
+    if jxn is None or jxn.intron_starts.size == 0:
+        return None
+    conds = pred.metadata.conditions
+    n_cond = len(conds)
+    n_edges = int(jxn.intron_starts.shape[0])
+    total = n_cond * n_edges
+    return pl.DataFrame(
+        {
+            "region_idx": pl.Series(
+                np.full(total, region_idx, dtype=np.int32), dtype=pl.Int32
+            ),
+            "sample": pl.Series([sample] * total, dtype=pl.String),
+            "ploid": pl.Series(np.full(total, ploid, dtype=np.int32), dtype=pl.Int32),
+            "chrom": pl.Series([chrom] * total, dtype=pl.String),
+            "intron_start": pl.Series(
+                np.tile(np.asarray(jxn.intron_starts, dtype=np.int32), n_cond),
+                dtype=pl.Int32,
+            ),
+            "intron_end": pl.Series(
+                np.tile(np.asarray(jxn.intron_ends, dtype=np.int32), n_cond),
+                dtype=pl.Int32,
+            ),
+            "strand": pl.Series([strand_str] * total, dtype=pl.String),
+            "condition": pl.Series(
+                [c for c in conds for _ in range(n_edges)], dtype=pl.String
+            ),
+            "score": pl.Series(
+                np.asarray(jxn.scores, dtype=np.float32).reshape(-1),
+                dtype=pl.Float32,
+            ),
+        }
+    )
+
+
 def _write_zarr(
     out_path: Path,
     metadata: SpliceMetadata,
     delta_frames: list[pl.DataFrame],
     site_frames: list[pl.DataFrame],
+    junction_frames: list[pl.DataFrame],
 ) -> None:
     try:
         import zarr
@@ -190,35 +234,25 @@ def _write_zarr(
         ) from exc
 
     root = zarr.open_group(str(out_path), mode="w")
-    root.attrs["metadata"] = json.dumps(
-        {
-            "model_id": metadata.model_id,
-            "score_scale": metadata.score_scale.value,
-            "conditions": list(metadata.conditions),
-            "coord_space": metadata.coord_space,
-            "site_anchor": metadata.site_anchor.value,
-            "assembly": metadata.assembly,
-            "annotation_version": metadata.annotation_version,
-        }
-    )
+    root.attrs["metadata"] = {
+        "model_id": metadata.model_id,
+        "score_scale": metadata.score_scale.value,
+        "conditions": list(metadata.conditions),
+        "coord_space": metadata.coord_space,
+        "site_anchor": metadata.site_anchor.value,
+        "assembly": metadata.assembly,
+        "annotation_version": metadata.annotation_version,
+    }
 
-    if delta_frames:
-        df = pl.concat(delta_frames, how="vertical")
-        grp = root.create_group("deltas")
-        for col in df.columns:
-            series = df[col]
-            if series.dtype == pl.String:
-                values = series.to_list()
-                arr = (
-                    np.asarray(values, dtype=str) if values else np.empty(0, dtype="U1")
-                )
-                grp.create_dataset(col, data=arr)
-            else:
-                grp.create_dataset(col, data=series.to_numpy())
-
-    if site_frames:
-        df = pl.concat(site_frames, how="vertical")
-        grp = root.create_group("sites")
+    for group_name, frames in (
+        ("deltas", delta_frames),
+        ("sites", site_frames),
+        ("junctions", junction_frames),
+    ):
+        if not frames:
+            continue
+        df = pl.concat(frames, how="vertical")
+        grp = root.create_group(group_name)
         for col in df.columns:
             series = df[col]
             if series.dtype == pl.String:
@@ -259,7 +293,7 @@ def predict_splicing(
         )
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
-    if ds.is_spliced:
+    if ds.is_spliced or ds._alt_splice is not None:
         raise ValueError("predict_splicing requires an unspliced Dataset.")
 
     out = Path(out_path)
@@ -289,6 +323,7 @@ def predict_splicing(
 
     delta_frames: list[pl.DataFrame] = []
     site_frames: list[pl.DataFrame] = []
+    junction_frames: list[pl.DataFrame] = []
     last_meta = predictor.metadata
 
     for r_start in range(0, n_regions, batch_size):
@@ -356,17 +391,33 @@ def predict_splicing(
                         )
                         if s_df is not None and s_df.height > 0:
                             site_frames.append(s_df)
+                    if pred.junctions is not None:
+                        j_df = _junctions_to_frame(
+                            pred,
+                            region_idx=global_r,
+                            sample=sample,
+                            ploid=p_idx,
+                            chrom=chrom,
+                            strand_str=strand_str,
+                        )
+                        if j_df is not None and j_df.height > 0:
+                            junction_frames.append(j_df)
 
     if format == "parquet":
-        if delta_frames:
-            out_df = pl.concat(delta_frames, how="vertical")
-        elif site_frames:
-            out_df = pl.concat(site_frames, how="vertical")
+        parts = [
+            pl.concat(fs, how="vertical")
+            for fs in (delta_frames, site_frames, junction_frames)
+            if fs
+        ]
+        if len(parts) == 1:
+            out_df = parts[0]
+        elif parts:
+            out_df = pl.concat(parts, how="diagonal")
         else:
             out_df = pl.DataFrame(schema=_EMPTY_MATERIALIZED_DELTA_SCHEMA)
         out_df.write_parquet(out)
     else:
-        _write_zarr(out, last_meta, delta_frames, site_frames)
+        _write_zarr(out, last_meta, delta_frames, site_frames, junction_frames)
 
     return out
 

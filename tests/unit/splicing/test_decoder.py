@@ -400,6 +400,93 @@ class TestHybridAndDeltaModes:
         np.testing.assert_array_equal(starts[0], [0, 320])
         np.testing.assert_array_equal(ends[0], [60, 400])
 
+    def test_jxn_gain_introduces_novel_intron_and_jxn_loss_suppresses(self) -> None:
+        hap_seq, es, ee = _make_3exon_hap()
+        # Novel intron skipping exon 1 via jxn_gain (donor=59, acceptor=320)
+        df_gain = pl.DataFrame(
+            {
+                "chrom": ["chr1"],
+                "pos": pl.Series([59], dtype=pl.Int32),
+                "ref": ["G"],
+                "alt": ["A"],
+                "strand": ["+"],
+                "condition": ["agnostic"],
+                "event_type": ["jxn_gain"],
+                "delta_score": pl.Series([0.99], dtype=pl.Float32),
+                "delta_pos": pl.Series([0], dtype=pl.Int32),
+                "donor_pos": pl.Series([59], dtype=pl.Int32),
+                "acceptor_pos": pl.Series([320], dtype=pl.Int32),
+                "ref_score": pl.Series([0.01], dtype=pl.Float32),
+                "alt_score": pl.Series([0.999], dtype=pl.Float32),
+            }
+        )
+        pred_gain = SplicePrediction(
+            metadata=SpliceMetadata(
+                model_id="spliceai2", score_scale=ScoreScale.PROBABILITY
+            ),
+            deltas=VariantDeltas(df_gain),
+        )
+        seqs, _, starts, ends = ViterbiDecoder().decode(
+            hap_seq, es, ee, pred_gain, top_k=1
+        )
+        assert seqs[0] == hap_seq[0:60] + hap_seq[320:400]
+        np.testing.assert_array_equal(starts[0], [0, 320])
+        np.testing.assert_array_equal(ends[0], [60, 400])
+
+        # Suppress intron 0 (donor=59, acceptor=160) via jxn_loss -> retained intron 0
+        df_loss = pl.DataFrame(
+            {
+                "chrom": ["chr1"],
+                "pos": pl.Series([59], dtype=pl.Int32),
+                "ref": ["G"],
+                "alt": ["A"],
+                "strand": ["+"],
+                "condition": ["agnostic"],
+                "event_type": ["jxn_loss"],
+                "delta_score": pl.Series([-0.99], dtype=pl.Float32),
+                "delta_pos": pl.Series([0], dtype=pl.Int32),
+                "donor_pos": pl.Series([59], dtype=pl.Int32),
+                "acceptor_pos": pl.Series([160], dtype=pl.Int32),
+                "ref_score": pl.Series([0.99], dtype=pl.Float32),
+                "alt_score": pl.Series([0.001], dtype=pl.Float32),
+            }
+        )
+        pred_loss = SplicePrediction(
+            metadata=SpliceMetadata(
+                model_id="spliceai2", score_scale=ScoreScale.PROBABILITY
+            ),
+            deltas=VariantDeltas(df_loss),
+        )
+        seqs2, _, starts2, ends2 = ViterbiDecoder().decode(
+            hap_seq, es, ee, pred_loss, top_k=1
+        )
+        # With intron 0 (59 -> 160) suppressed, the best remaining path skips exon 1 (59 -> 320)
+        assert seqs2[0] == hap_seq[0:60] + hap_seq[320:400]
+        np.testing.assert_array_equal(starts2[0], [0, 320])
+        np.testing.assert_array_equal(ends2[0], [60, 400])
+
+    def test_junction_edges_respect_probability_score_scale(self) -> None:
+        hap_seq, es, ee = _make_3exon_hap()
+        # Probability 0.001 must convert to negative logit (~-6.9) and lose to pass_score=0.0
+        jxn = JunctionEdges(
+            intron_starts=np.array([60, 220], dtype=np.int32),
+            intron_ends=np.array([160, 320], dtype=np.int32),
+            scores=np.array([[0.001, 0.95]], dtype=np.float32),
+        )
+        pred = SplicePrediction(
+            metadata=SpliceMetadata(
+                model_id="prob-jxn", score_scale=ScoreScale.PROBABILITY
+            ),
+            junctions=jxn,
+        )
+        seqs, _, starts, ends = ViterbiDecoder(pass_score=0.0).decode(
+            hap_seq, es, ee, pred, top_k=1
+        )
+        # Intron 0 (p=0.001) retained; intron 1 (p=0.95) spliced
+        assert seqs[0] == hap_seq[0:220] + hap_seq[320:400]
+        np.testing.assert_array_equal(starts[0], [0, 320])
+        np.testing.assert_array_equal(ends[0], [220, 400])
+
 
 class TestScalesAndEdgeCases:
     def test_log2_odds_maxentscan_calibration(self) -> None:
