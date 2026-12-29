@@ -782,8 +782,149 @@ def test_sample_indexing_negative_and_string_names(alt_splice_env):
     assert len(_to_bytes(last_sample[0, 0])) == 90
 
     s0 = alt_ds[:, "S0"]
+    assert s0.shape == (1, 2, None)
     assert len(_to_bytes(s0[0, 0])) == 87
     assert len(_to_bytes(s0[0, 1])) == 90
+
+    # List of string sample names
+    both = alt_ds[:, ["S0", "S1"]]
+    assert both.shape == (1, 2, 2, None)
+    assert len(_to_bytes(both[0, 0, 0])) == 87
+    assert len(_to_bytes(both[0, 1, 0])) == 90
+
+    # Scalar str on sample-subsetted dataset preserves squeeze_s=True
+    sub_s0 = alt_ds.subset_to(samples=["S0"])[:, "S0"]
+    assert sub_s0.shape == (1, 2, None)
+    assert len(_to_bytes(sub_s0[0, 0])) == 87
+
+    # Empty sample slice does not raise IndexError
+    empty_s = alt_ds[:, []]
+    assert empty_s.shape == (1, 0, 2, None)
+
+
+def test_flank_indel_preserves_exact_flank_len_and_alignment(tmp_path: Path):
+    # 220 bp contig: TX1 [20, 190) (len 170) with context_flank=10.
+    # Insert 3 bp at 0-based 14 (1-based POS=15) in left flank [10, 20),
+    # and delete 2 bp at 0-based [195, 197) (1-based POS=195 anchor) in right flank [190, 200).
+    ref_seq = "A" * 20 + _make_ref_seq()[10:180] + "A" * 30
+    assert len(ref_seq) == 220
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(f">chr1\n{ref_seq}\n")
+    ref = gvl.Reference.from_path(fasta)
+
+    vcf = tmp_path / "flank_indels.vcf"
+    vcf.write_text(
+        "\n".join(
+            [
+                "##fileformat=VCFv4.2",
+                "##contig=<ID=chr1,length=220>",
+                '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0",
+                f"chr1\t15\t.\t{ref_seq[14]}\t{ref_seq[14]}TTT\t.\t.\t.\tGT\t1|0",
+                f"chr1\t195\t.\t{ref_seq[194:197]}\t{ref_seq[194]}\t.\t.\t.\tGT\t1|0",
+            ]
+        )
+        + "\n"
+    )
+    gz = _bgzip_and_index(vcf)
+    svar3_path = tmp_path / "flank_indels.svar3"
+    SparseVar3.from_vcf(svar3_path, gz, overwrite=True)
+
+    bed = pl.DataFrame(
+        {"chrom": ["chr1"], "chromStart": [20], "chromEnd": [190], "strand": ["+"]}
+    )
+    gtf = pl.DataFrame(
+        {
+            "chrom": ["chr1", "chr1", "chr1"],
+            "chromStart": [20, 90, 160],
+            "chromEnd": [50, 120, 190],
+            "strand": ["+", "+", "+"],
+            "transcript_id": ["TX1", "TX1", "TX1"],
+            "exon_number": [1, 2, 3],
+        }
+    )
+    ds = gvl.Dataset.from_svar3(svar3_path, bed, ref)
+    flank = 10
+    pred = FakePredictor(
+        donors={29: [0.95], 99: [0.95]},
+        acceptors={70: [0.95], 140: [0.95]},
+        conditions=("heart",),
+        context_flank=flank,
+    )
+    out = ds.with_alt_splicing(gtf, pred, top_k=1)[:]
+    # Both haplotypes must have exact inner len 170 + 2 * flank = 190
+    assert len(pred.last_seqs[0]) == 170 + 2 * flank
+    assert len(pred.last_seqs[1]) == 170 + 2 * flank
+    # Left flank anchored to tx_s carries the inserted TTT; right flank is N-padded to exact flank
+    assert b"TTT" in pred.last_seqs[0][:flank]
+    assert pred.last_seqs[0][flank:-flank] == pred.last_seqs[1][flank:-flank]
+    assert pred.last_seqs[0][-2:] == b"NN"
+    # Spliced exon output matches canonical 30C + 30G + 30T despite flank indels
+    expected = (b"C" * 30) + (b"G" * 30) + (b"T" * 30)
+    assert _to_bytes(out[0, 0, 0]) == expected
+    assert _to_bytes(out[0, 0, 1]) == expected
+
+
+def test_boundary_deletion_does_not_swallow_transcript_into_flank(tmp_path: Path):
+    # TX1 [20, 190) with context_flank=10. Deletions cover tx_s - 1 (0-based 19)
+    # and tx_e (0-based 190) without swallowing inner transcript bases into flanks.
+    ref_seq = "A" * 20 + _make_ref_seq()[10:180] + "A" * 30
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(f">chr1\n{ref_seq}\n")
+    ref = gvl.Reference.from_path(fasta)
+
+    vcf = tmp_path / "bdel.vcf"
+    vcf.write_text(
+        "\n".join(
+            [
+                "##fileformat=VCFv4.2",
+                "##contig=<ID=chr1,length=220>",
+                '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS0",
+                # 1-based POS=19 (0-based anchor 18) deletes 0-based [19, 20) == tx_s - 1
+                f"chr1\t19\t.\t{ref_seq[18:20]}\t{ref_seq[18]}\t.\t.\t.\tGT\t1|0",
+                # 1-based POS=190 (0-based anchor 189) deletes 0-based [190, 191) == tx_e
+                f"chr1\t190\t.\t{ref_seq[189:191]}\t{ref_seq[189]}\t.\t.\t.\tGT\t1|0",
+            ]
+        )
+        + "\n"
+    )
+    gz = _bgzip_and_index(vcf)
+    svar3_path = tmp_path / "bdel.svar3"
+    SparseVar3.from_vcf(svar3_path, gz, overwrite=True)
+
+    bed = pl.DataFrame(
+        {"chrom": ["chr1"], "chromStart": [20], "chromEnd": [190], "strand": ["+"]}
+    )
+    gtf = pl.DataFrame(
+        {
+            "chrom": ["chr1", "chr1", "chr1"],
+            "chromStart": [20, 90, 160],
+            "chromEnd": [50, 120, 190],
+            "strand": ["+", "+", "+"],
+            "transcript_id": ["TX1", "TX1", "TX1"],
+            "exon_number": [1, 2, 3],
+        }
+    )
+    ds = gvl.Dataset.from_svar3(svar3_path, bed, ref)
+    flank = 10
+    pred = FakePredictor(
+        donors={29: [0.95], 99: [0.95]},
+        acceptors={70: [0.95], 140: [0.95]},
+        conditions=("heart",),
+        context_flank=flank,
+    )
+    out = ds.with_alt_splicing(gtf, pred, top_k=1)[:]
+    assert len(pred.last_seqs[0]) == 170 + 2 * flank
+    # Inner transcript is untouched (starts with C*30, ends with T*30)
+    inner_h0 = pred.last_seqs[0][flank:-flank]
+    assert inner_h0.startswith(b"C" * 30)
+    assert inner_h0.endswith(b"T" * 30)
+    # Flanks contain no swallowed transcript bases (only N-pad and A)
+    assert set(pred.last_seqs[0][:flank]).issubset({ord("N"), ord("A")})
+    assert set(pred.last_seqs[0][-flank:]).issubset({ord("N"), ord("A")})
+    expected = (b"C" * 30) + (b"G" * 30) + (b"T" * 30)
+    assert _to_bytes(out[0, 0, 0]) == expected
 
 
 def test_lazy_imports_clean_subprocess():

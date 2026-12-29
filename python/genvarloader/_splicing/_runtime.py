@@ -51,6 +51,71 @@ def _extract_ref_slice(
     return (b"N" * left_pad) + core + (b"N" * right_pad)
 
 
+def _ref_boundary_to_hap_offset(
+    g: int,
+    eff_s: int,
+    eff_e: int,
+    vs: NDArray[np.int32],
+    vi: NDArray[np.int32],
+    hap_len: int,
+) -> int:
+    """Map a genomic boundary coordinate ``g`` to its haplotype offset.
+
+    Uses VCF-normalized ``(start, ilen)`` semantics for half-open ``[q_s, q_e)``
+    within a haplotype spanning ``[eff_s, eff_e)``. A deletion covering ``g``
+    collapses cleanly to the haplotype offset of that deletion's start, keeping
+    adjacent half-open spans strictly contiguous and non-overlapping.
+    """
+    if g <= eff_s:
+        return 0
+    if g >= eff_e:
+        return hap_len
+
+    if vs.shape[0] > 1 and not bool(np.all(vs[:-1] <= vs[1:])):
+        order = np.argsort(vs, kind="mergesort")
+        vs = vs[order]
+        vi = vi[order]
+
+    cum_ilen = 0
+    max_del_end = eff_s
+    n_vars = vs.shape[0]
+
+    for i in range(n_vars):
+        il = int(vi[i])
+        if il == 0:
+            continue
+        s = int(vs[i])
+        if il > 0:
+            if s < eff_s or s >= eff_e:
+                continue
+            if s < g:
+                cum_ilen += il
+            else:
+                break
+        else:
+            d_start = s + 1
+            d_end = s + 1 - il
+            if d_end <= eff_s or d_start >= eff_e:
+                continue
+            if d_start < eff_s:
+                d_start = eff_s
+            if d_end > eff_e:
+                d_end = eff_e
+            eff_del_s = d_start if d_start > max_del_end else max_del_end
+            if d_start <= g < d_end:
+                pos = (eff_del_s - eff_s) + cum_ilen
+                return max(0, min(pos, hap_len))
+            if d_end <= g:
+                if d_end > eff_del_s:
+                    cum_ilen -= d_end - eff_del_s
+                    max_del_end = d_end
+            else:
+                break
+
+    pos = (g - eff_s) + cum_ilen
+    return max(0, min(pos, hap_len))
+
+
 def _slice_hap_span(
     reg_hap_bytes: bytes,
     vs: NDArray[np.int32],
@@ -65,16 +130,9 @@ def _slice_hap_span(
         return b""
     if q_s == eff_s and q_e == eff_e:
         return reg_hap_bytes
-    bounds = lift_ref_to_hap(
-        np.array([q_s, q_e - 1], dtype=np.int32),
-        vs,
-        vi,
-        eff_s,
-        eff_e,
-        reverse=False,
-    )
-    ls = int(bounds[0]) if int(bounds[0]) >= 0 else 0
-    le = int(bounds[1]) + 1 if int(bounds[1]) >= 0 else len(reg_hap_bytes)
+    hap_len = len(reg_hap_bytes)
+    ls = _ref_boundary_to_hap_offset(q_s, eff_s, eff_e, vs, vi, hap_len)
+    le = _ref_boundary_to_hap_offset(q_e, eff_s, eff_e, vs, vi, hap_len)
     if ls >= le:
         return b""
     return reg_hap_bytes[ls:le]
@@ -407,9 +465,10 @@ def _parse_sample_idx(
     s2i_map: Any = None,
     sample_subset_idxs: NDArray[np.integer] | None = None,
 ) -> tuple[NDArray[np.intp], tuple[int, ...] | None, bool]:
-    from .._dataset._indexing import is_str_arr, s2i
+    from .._dataset._indexing import _stridx_uses_names, s2i
 
-    if s2i_map is not None and (isinstance(idx_s, str) or is_str_arr(idx_s)):
+    scalar_str = isinstance(idx_s, str)
+    if s2i_map is not None and _stridx_uses_names(idx_s, s2i_map):
         resolved = s2i(idx_s, s2i_map)
         if sample_subset_idxs is not None:
             from .._dataset._indexing import _global_input_idxs_to_subset_positions
@@ -420,6 +479,9 @@ def _parse_sample_idx(
                 int(len(s2i_map.keys)),
                 "Sample",
             )
+        if scalar_str:
+            val = int(np.asarray(resolved).reshape(-1)[0])
+            return np.array([val], dtype=np.intp), None, True
         idx_s = resolved
 
     if isinstance(idx_s, (int, np.integer)):
@@ -685,6 +747,27 @@ def getitem_alt_spliced(
     ploidy = int(haps.stored_ploidy)
     flank = alt.context_flank
 
+    if n_tx == 0 or n_s == 0:
+        lead_shape = (
+            (*out_reshape_tx, n_s, ploidy)
+            if out_reshape_tx is not None
+            else (n_tx, n_s, ploidy)
+        )
+        n_c = len(alt.conditions)
+        return _wrap_alt_splice_output(
+            [],
+            np.zeros((n_tx, n_s, ploidy, n_c, alt.top_k), dtype=np.float32),
+            [],
+            [],
+            leading_shape=lead_shape,
+            n_c=n_c,
+            top_k=alt.top_k,
+            flat_output=view.flat_output,
+            squeeze_tx=squeeze_tx,
+            squeeze_s=squeeze_s,
+            has_sample_axis=True,
+        )
+
     full_map = alt.map.to_full()
     tx_to_reg = full_map.tx_to_region[tx_abs_idxs]
     tx_spans = full_map.tx_spans[tx_abs_idxs]
@@ -836,6 +919,22 @@ def getitem_alt_spliced(
                 )
                 left_flank_seq = left_pad_ref + left_hap_seq
                 right_flank_seq = right_hap_seq + right_pad_ref
+                if flank > 0:
+                    # Anchor left flank to tx_s and right flank to tx_e so flank
+                    # indels never shift predictor trim offsets relative to hap_seq.
+                    if len(left_flank_seq) > flank:
+                        left_flank_seq = left_flank_seq[-flank:]
+                    elif len(left_flank_seq) < flank:
+                        left_flank_seq = (
+                            b"N" * (flank - len(left_flank_seq))
+                        ) + left_flank_seq
+
+                    if len(right_flank_seq) > flank:
+                        right_flank_seq = right_flank_seq[:flank]
+                    elif len(right_flank_seq) < flank:
+                        right_flank_seq = right_flank_seq + (
+                            b"N" * (flank - len(right_flank_seq))
+                        )
 
                 if rev:
                     inner_5p = _revcomp_bytes(inner)
