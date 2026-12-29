@@ -1,5 +1,6 @@
 # ruff: noqa: E402  cap_threads() must run before the first rust parallel call
 import importlib.metadata
+from typing import Any
 
 from ._threads import cap_threads
 
@@ -57,19 +58,32 @@ _LAZY_GPU = {
     "translate_on_device",
 }
 
+_LAZY_SPLICING = {
+    "splicing",
+    "SplicedIsoforms",
+    "ViterbiDecoder",
+    "Svar3SpliceSource",
+}
 
-def __getattr__(name: str):
+
+def __getattr__(name: str) -> Any:
     if name in _LAZY_GPU:
         from . import _gpu
 
         value = getattr(_gpu, name)
         globals()[name] = value
         return value
+    if name in _LAZY_SPLICING:
+        from . import _splicing
+
+        value = _splicing if name == "splicing" else getattr(_splicing, name)
+        globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__():
-    return sorted(set(globals()) | _LAZY_GPU)
+    return sorted(set(globals()) | _LAZY_GPU | _LAZY_SPLICING)
 
 
 __all__ = [
@@ -106,12 +120,15 @@ __all__ = [
     "Repeat5p",
     "Repeat5pNormalized",
     "SitesSchema",
+    "SplicedIsoforms",
     "StratifiedSampler",
     "StreamingDataset",
     "StrIdx",
+    "Svar3SpliceSource",
     "Table",
     "VarWindowOpt",
     "VariantsOpt",
+    "ViterbiDecoder",
     "WindowPayload",
     "build_haplotypes",
     "build_windows",
@@ -123,6 +140,7 @@ __all__ = [
     "migrate_svar_link",
     "read_bedlike",
     "sites_vcf_to_table",
+    "splicing",
     "to_nested_tensor",
     "translate_on_device",
     "update",

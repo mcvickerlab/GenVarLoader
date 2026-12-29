@@ -9,7 +9,7 @@ functions in this module take it explicitly and don't depend on a full
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, cast, overload
+from typing import TYPE_CHECKING, Literal, cast, overload
 
 import numpy as np
 from numpy.typing import NDArray
@@ -36,6 +36,9 @@ from ._ref import Ref
 from ._splice import SplicePlan, build_splice_plan
 from ._tracks import Tracks
 
+if TYPE_CHECKING:
+    from .._splicing._runtime import _AltSpliceState
+
 
 @dataclass(frozen=True, slots=True)
 class QueryView:
@@ -59,6 +62,8 @@ class QueryView:
     flat_output: bool = False
     landmarks: Landmarks | None = None
     """Landmarks whose positions are returned last (SVAR3 haplotypes only)."""
+    alt_splice: _AltSpliceState | None = None
+    """Optional alternative-splicing configuration (see :meth:`Dataset.with_alt_splicing`)."""
 
     @property
     def full_shape(self) -> tuple[int, int]:
@@ -88,6 +93,11 @@ def getitem(
     ]
 ):
     """Top-level eager query. Dispatches to the (un)spliced helpers and then applies the shape-massaging steps (pad / to_numpy, reshape, squeeze)."""
+    if view.alt_splice is not None:
+        from .._splicing._runtime import getitem_alt_spliced
+
+        return getitem_alt_spliced(view, idx, view.alt_splice)  # type: ignore[return-value]
+
     if is_str_arr(idx) and view.idxer.r2i_map is None:
         raise ValueError("Cannot query regions by name because no region name was set.")
 

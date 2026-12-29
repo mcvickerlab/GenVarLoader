@@ -47,6 +47,12 @@ if TYPE_CHECKING:
     import seqpro as sp
 
     from .._gpu._loader import DeviceDataLoader
+    from .._splicing._protocols import (
+        SpliceDecoder,
+        SplicePredictionSource,
+        SplicePredictor,
+    )
+    from .._splicing._runtime import _AltSpliceState
     from ._recipe import Svar3Recipe, WrittenRecipe
 
 if TORCH_AVAILABLE:
@@ -685,8 +691,89 @@ class Dataset:
                 f" {self.output_length!r}; call with_len('ragged')."
             )
 
+    def _check_alt_splicing(self) -> None:
+        if self._alt_splice is None:
+            return
+        if self._sp_idxer is not None:
+            raise ValueError(
+                "with_alt_splicing is incompatible with static splice_info."
+                " Disable splice_info with with_settings(splice_info=False)"
+                " or clear alt splicing with with_alt_splicing(None)."
+            )
+        if self._tracks is not None and bool(self._tracks.active_tracks):
+            raise ValueError(
+                "with_alt_splicing is incompatible with active tracks."
+                " Disable tracks with with_tracks(False)"
+                " or clear alt splicing with with_alt_splicing(None)."
+            )
+        if isinstance(self.output_length, int):
+            raise ValueError(
+                "with_alt_splicing is incompatible with fixed integer output_length"
+                f" ({self.output_length}). Use with_len('ragged') or"
+                " clear alt splicing with with_alt_splicing(None)."
+            )
+        if self.jitter > 0:
+            raise ValueError(
+                f"with_alt_splicing is incompatible with jitter > 0 (got {self.jitter})."
+                " Set jitter=0 or clear alt splicing with with_alt_splicing(None)."
+            )
+        if not self.deterministic:
+            raise ValueError(
+                "with_alt_splicing requires deterministic=True."
+                " Set deterministic=True or clear alt splicing with with_alt_splicing(None)."
+            )
+        opt = _hap_opt(self._seqs)
+        if opt.device is not None or opt.deferred:
+            raise ValueError(
+                "with_alt_splicing is incompatible with HapOpt(device=...) or"
+                " HapOpt(deferred=True). Clear them before enabling alt splicing."
+            )
+        if self._seqs_kind != "haplotypes":
+            raise ValueError(
+                "with_alt_splicing requires sequence_type='haplotypes'"
+                f" (got {self._seqs_kind!r})."
+            )
+
+    def with_alt_splicing(
+        self,
+        gtf_bed: str | Path | pl.DataFrame | None,
+        predictions: "SplicePredictor | SplicePredictionSource | str | Path | None" = None,
+        *,
+        condition: str | Sequence[str] | None = None,
+        top_k: int = 1,
+        decoder: "SpliceDecoder | None" = None,
+        transcript_col: str = "transcript_id",
+        exon_order_col: str = "exon_number",
+        region_id_col: str | None = None,
+    ) -> Self:
+        """Enable or disable dynamic alternative splicing over haplotype sequences.
+
+        Pass ``gtf_bed=None`` to clear alternative splicing and restore the
+        unspliced dataset view.
+        """
+        if gtf_bed is None:
+            return replace(self, _alt_splice=None)
+
+        from .._splicing._runtime import build_alt_splice_state
+
+        state = build_alt_splice_state(
+            gtf_bed,
+            self._full_bed,
+            predictions,
+            condition=condition,
+            top_k=top_k,
+            decoder=decoder,
+            transcript_col=transcript_col,
+            exon_order_col=exon_order_col,
+            region_id_col=region_id_col,
+        )
+        out = replace(self, _alt_splice=state)
+        out._check_alt_splicing()
+        return out
+
     def _check_valid_state(self):
         self._check_translate()
+        self._check_alt_splicing()
         if self.is_spliced:
             if self.jitter > 0:
                 raise RuntimeError(
@@ -796,6 +883,12 @@ class Dataset:
                     f" {output_length!r}; clear it with"
                     " with_seqs(HapOpt(translate=False, ...)) first."
                 )
+            if self._alt_splice is not None and isinstance(output_length, int):
+                raise ValueError(
+                    "with_alt_splicing is incompatible with fixed integer output_length"
+                    f" ({output_length}). Use with_len('ragged') or"
+                    " clear alt splicing with with_alt_splicing(None)."
+                )
             return ArrayDataset(
                 path=self.path,
                 output_length=output_length,
@@ -820,6 +913,7 @@ class Dataset:
                 parallel=self.parallel,
                 _recipe=self._recipe,
                 _landmarks=self._landmarks,
+                _alt_splice=self._alt_splice,
             )
         else:
             out = RaggedDataset(
@@ -846,6 +940,7 @@ class Dataset:
                 parallel=self.parallel,
                 _recipe=self._recipe,
                 _landmarks=self._landmarks,
+                _alt_splice=self._alt_splice,
             )
 
         out._check_valid_state()
@@ -1083,6 +1178,7 @@ class Dataset:
         )
         out = replace(self, _seqs=new_seqs, _seqs_kind=kind, _recon=new_recon)
         out._check_translate()
+        out._check_alt_splicing()
         return out
 
     def with_tracks(
@@ -1139,7 +1235,9 @@ class Dataset:
         new_recon = _build_reconstructor(
             self._seqs, new_tracks, self._seqs_kind, self.realign_tracks
         )
-        return replace(self, _tracks=new_tracks, _recon=new_recon)
+        out = replace(self, _tracks=new_tracks, _recon=new_recon)
+        out._check_alt_splicing()
+        return out
 
     def with_insertion_fill(
         self,
@@ -1178,7 +1276,9 @@ class Dataset:
         new_recon = _build_reconstructor(
             self._seqs, new_tracks, self._seqs_kind, self.realign_tracks
         )
-        return replace(self, _tracks=new_tracks, _recon=new_recon)
+        out = replace(self, _tracks=new_tracks, _recon=new_recon)
+        out._check_alt_splicing()
+        return out
 
     def with_landmarks(self, landmarks: str | ArrayLike | None) -> Self:
         """Also return where genomic coordinates ("landmarks") fall in each haplotype.
@@ -1379,16 +1479,24 @@ class Dataset:
     dataset built in memory (e.g. the dummy dataset)."""
     _landmarks: Landmarks | None = None
     """Landmarks whose positions are returned with the haplotypes (:meth:`with_landmarks`)."""
+    _alt_splice: "_AltSpliceState | None" = None
+    """Optional dynamic alternative-splicing configuration (:meth:`with_alt_splicing`)."""
 
     @property
     def is_subset(self) -> bool:
         """Whether the dataset is a subset."""
-        return self._idxer.is_subset
+        return self._idxer.is_subset or (
+            self._alt_splice is not None
+            and self._alt_splice.map.row_subset_idxs is not None
+        )
 
     @property
     def is_region_subset(self) -> bool:
         """Whether the dataset's regions are a subset (see :meth:`subset_to`)."""
-        return self._idxer.region_subset_idxs is not None
+        return (self._idxer.region_subset_idxs is not None) or (
+            self._alt_splice is not None
+            and self._alt_splice.map.row_subset_idxs is not None
+        )
 
     @property
     def is_sample_subset(self) -> bool:
@@ -1552,6 +1660,8 @@ class Dataset:
     @property
     def shape(self) -> tuple[int, int]:
         """Return the shape of the dataset: :code:`(n_rows, n_samples)`."""
+        if self._alt_splice is not None:
+            return (self._alt_splice.map.n_transcripts, self._idxer.n_samples)
         if self._sp_idxer is None:
             return self._idxer.shape
         else:
@@ -1560,6 +1670,11 @@ class Dataset:
     @property
     def full_shape(self) -> tuple[int, int]:
         """Return the full shape of the dataset, ignoring any subsetting: :code:`(n_rows, n_samples)`."""
+        if self._alt_splice is not None:
+            return (
+                self._alt_splice.map.to_full().n_transcripts,
+                self._idxer.full_shape[1],
+            )
         if self._sp_idxer is None:
             return self._idxer.full_shape
         else:
@@ -1732,6 +1847,11 @@ class Dataset:
         if regions is None and samples is None:
             return self
 
+        if self._alt_splice is not None:
+            new_alt = self._alt_splice.subset_to(regions)
+            idxer = self._idxer.subset_to(regions=None, samples=samples)
+            return replace(self, _idxer=idxer, _alt_splice=new_alt)
+
         if is_str_arr(regions) and self._idxer.r2i_map is None:
             raise ValueError(
                 "Cannot subset to regions by name because no region name was set."
@@ -1746,25 +1866,32 @@ class Dataset:
 
     def to_full_dataset(self) -> Self:
         """Return a full sized dataset, undoing any subsetting."""
+        new_alt = self._alt_splice.to_full() if self._alt_splice is not None else None
         if self._sp_idxer is None:
-            return replace(self, _idxer=self._idxer.to_full_dataset())
+            return replace(
+                self, _idxer=self._idxer.to_full_dataset(), _alt_splice=new_alt
+            )
         else:
             return replace(
                 self,
                 _idxer=self._idxer.to_full_dataset(),
                 _sp_idxer=self._sp_idxer.to_full_dataset(),
+                _alt_splice=new_alt,
             )
 
     def _to_full_idx(
         self, r_idx: NDArray[np.integer], s_idx: NDArray[np.integer]
     ) -> tuple[NDArray[np.integer], NDArray[np.integer]]:
         """Map row and sample positions in this dataset to those of the full dataset."""
-        if self._sp_idxer is None:
-            rows = self._idxer.region_subset_idxs
-            samples = self._idxer.sample_subset_idxs
-        else:
+        if self._sp_idxer is not None:
             rows = self._sp_idxer.map.row_subset_idxs
             samples = self._sp_idxer.dsi.sample_subset_idxs
+        elif self._alt_splice is not None:
+            rows = self._alt_splice.map.row_subset_idxs
+            samples = self._idxer.sample_subset_idxs
+        else:
+            rows = self._idxer.region_subset_idxs
+            samples = self._idxer.sample_subset_idxs
         if rows is not None:
             r_idx = rows[r_idx]
         if samples is not None:
@@ -1993,6 +2120,8 @@ class Dataset:
         """
         if self._landmarks is not None:
             self._check_landmarks()
+        if self._alt_splice is not None:
+            self._check_alt_splicing()
         if self._sp_idxer is not None:
             raise NotImplementedError(
                 "_output_bytes_per_instance is not implemented for spliced datasets."
@@ -2756,6 +2885,13 @@ class Dataset:
         """
         if self._landmarks is not None:
             self._check_landmarks()
+        if self._alt_splice is not None:
+            self._check_alt_splicing()
+            if mode == "double_buffered":
+                raise ValueError(
+                    "with_alt_splicing does not support to_dataloader(mode='double_buffered')."
+                    " Use mode=None or mode='buffered'."
+                )
         if device is not None:
             from .._gpu._deps import _require_gpu_extra
 
@@ -2859,6 +2995,8 @@ class Dataset:
             )
         if self._landmarks is not None:
             self._check_landmarks()
+        if self._alt_splice is not None:
+            self._check_alt_splicing()
 
         from ._query import QueryView, getitem
 
@@ -2886,6 +3024,7 @@ class Dataset:
             rc_neg=self.rc_neg,
             flat_output=self.output_format == "flat",
             landmarks=self._landmarks,
+            alt_splice=self._alt_splice,
         )
         if self.parallel == "auto":
             # Default policy: nothing to establish, so skip the scope entirely

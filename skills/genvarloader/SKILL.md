@@ -522,6 +522,31 @@ ref_ds = gvl.RefDataset(ref, bed, splice_info="transcript_id")
 seqs = ref_ds[:]  # Ragged[S1], one row per transcript
 ```
 
+## Alternative splicing haplotypes (`with_alt_splicing` & `genvarloader.splicing`)
+
+Dynamically reconstruct alternatively spliced haplotype sequences (dominant `k=1` or top-$k$ weighted `SplicedIsoforms`) on `Dataset` and `RefDataset` from any splicing predictor or precomputed source:
+
+```python
+import genvarloader as gvl
+
+# Chain onto an unspliced Dataset (or RefDataset)
+alt_ds = ds.with_alt_splicing(
+    gtf_bed,                      # exon-level BED/DataFrame (or None to clear)
+    predictions,                  # SplicePredictor, SplicePredictionSource, or Path
+    condition=None,               # str, Sequence[str], or None for all conditions
+    top_k=1,                      # 1 -> Ragged/FlatRagged; >1 -> SplicedIsoforms
+    decoder=None,                 # defaults to gvl.ViterbiDecoder()
+    transcript_col="transcript_id",
+    exon_order_col="exon_number",
+    region_id_col=None,
+)
+```
+
+- **Path auto-dispatch:** `.svar3` → `Svar3SpliceSource`, `.vcf`/`.vcf.gz`/`.bcf` → `from_vcf`, `.spliceai2` → `from_spliceai2_tsv`, `.zarr` → `from_zarr`. For generic Parquet/TSV/CSV tables, pass `gvl.splicing.from_table(path, kind=..., metadata=...)` explicitly.
+- **Lazy exports:** top-level `gvl.splicing`, `gvl.SplicedIsoforms`, `gvl.ViterbiDecoder`, `gvl.Svar3SpliceSource`; all optional predictor adapters (`GeneRegSplicePredictor`, `SpliceAI2Predictor`, `OpenSpliceAIPredictor`, `PangolinPredictor`, `MaxEntScanPredictor`) are lazy-imported under `genvarloader.splicing`.
+- **Guards:** incompatible with static `splice_info`, active tracks, fixed integer `output_length`, `jitter > 0`, `deterministic=False`, `HapOpt(device=...)`/`HapOpt(deferred=True)`, and `to_dataloader(mode="double_buffered")`.
+- **Narrow BED flanks (SVAR1/2):** outer flanks extending past the BED row are padded from `ds.reference` (with N-padding past contig bounds) and emit a one-time `UserWarning`.
+
 ## Site-only variants (e.g. ClinVar)
 
 Use `gvl.sites_vcf_to_table(vcf)` → `pl.DataFrame` (bi-allelic SNPs only), then wrap an `ArrayDataset[AnnotatedHaps, ...]` with `gvl.DatasetWithSites(ds, sites, max_variants_per_region=1)`. Returns `(wt_haps, mut_haps, flags[, tracks])`; flags encode applied / deleted-overlap / already-existing. See `_variants/_sitesonly.py`.
